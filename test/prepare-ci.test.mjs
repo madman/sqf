@@ -367,6 +367,54 @@ test("prepare-ci rejects unfilled template, duplicate keys, bad dates, and modif
     );
     assert.equal(r5.status, 2);
     assert.match(r5.stderr, /modified required ID set/);
+
+    // B10.3 R1: unknown input_set_version (with full IDs) must be rejected before creating out
+    writeJson(dir, "exp-unknown-ver.json", makeBaseExpectation({ input_set_version: "unknown-v99" }));
+    const r6 = runPrepareCi(
+      ["--expectation", "exp-unknown-ver.json", "--inventory", "inv.json", "--archives", "missing", "--out", "out6"],
+      dir,
+    );
+    assert.equal(r6.status, 2);
+    assert.equal(r6.stdout, "");
+    assert.match(r6.stderr, /unsupported version/);
+    assert.equal(readdirSync(dir).includes("out6"), false);
+
+    // B10.3 R1: unknown input_set_version + reduced primary_ids must be rejected before creating out
+    writeJson(
+      dir,
+      "exp-reduced.json",
+      makeBaseExpectation({ input_set_version: "unknown-v99", primary_ids: PRIMARY_IDS.slice(1) }),
+    );
+    const r7 = runPrepareCi(
+      ["--expectation", "exp-reduced.json", "--inventory", "inv.json", "--archives", "missing", "--out", "out7"],
+      dir,
+    );
+    assert.equal(r7.status, 2);
+    assert.equal(r7.stdout, "");
+    assert.match(r7.stderr, /unsupported version/);
+    assert.equal(readdirSync(dir).includes("out7"), false);
+
+    // B10.3 R1: reduced repeat_ids must be rejected before creating out
+    writeJson(dir, "exp-reduced-rep.json", makeBaseExpectation({ repeat_ids: REPEAT_IDS.slice(1) }));
+    const r8 = runPrepareCi(
+      ["--expectation", "exp-reduced-rep.json", "--inventory", "inv.json", "--archives", "missing", "--out", "out8"],
+      dir,
+    );
+    assert.equal(r8.status, 2);
+    assert.equal(r8.stdout, "");
+    assert.match(r8.stderr, /modified required ID set/);
+    assert.equal(readdirSync(dir).includes("out8"), false);
+
+    // B10.3 note: non-standard expectation.mode must be rejected before creating out
+    writeJson(dir, "exp-mode.json", makeBaseExpectation({ mode: "nonstandard" }));
+    const r9 = runPrepareCi(
+      ["--expectation", "exp-mode.json", "--inventory", "inv.json", "--archives", "missing", "--out", "out9"],
+      dir,
+    );
+    assert.equal(r9.status, 2);
+    assert.equal(r9.stdout, "");
+    assert.match(r9.stderr, /expected 'standard'/);
+    assert.equal(readdirSync(dir).includes("out9"), false);
   });
 });
 
@@ -452,7 +500,7 @@ test("prepare-ci enforces [start, end) window boundaries and control_sha/workflo
   });
 });
 
-test("prepare-ci detects missing repeat observation as incomplete", () => {
+test("prepare-ci detects missing repeat observation as incomplete and reports differences", () => {
   withTempDir((dir) => {
     makeSyntheticScenario(dir, { omitRepeat: "B07" });
     const res = runPrepareCi(
@@ -463,7 +511,57 @@ test("prepare-ci detects missing repeat observation as incomplete", () => {
     const parsed = JSON.parse(res.stdout);
     assert.equal(parsed.status, "incomplete");
     assert.equal(parsed.reason, "repeat_missing:B07");
+    assert.deepEqual(parsed.differences, [
+      {
+        run_id: RUN_ID,
+        attempt: ATTEMPT,
+        field: "observations/observations-repeat/B07.json",
+        expected: "B07",
+        actual: "missing",
+      },
+    ]);
     assert.deepEqual(readdirSync(join(dir, "out")), ["receipt.json"]);
+  });
+
+  // Corrupt primary record must not mask a missing repeat record (both presence checks run first)
+  withTempDir((dir) => {
+    const obsEntries = [{ name: "manifest.json", data: "{}\n" }];
+    for (const id of PRIMARY_IDS) {
+      obsEntries.push({
+        name: `observations/${id}.json`,
+        data: id === "B01" ? "{not-json" : JSON.stringify({ case_id: id, scenario: "demo" }),
+      });
+    }
+    for (const id of REPEAT_IDS) {
+      if (id === "B07") continue;
+      obsEntries.push({
+        name: `observations-repeat/${id}.json`,
+        data: JSON.stringify({ case_id: id, scenario: "demo_repeat" }),
+      });
+    }
+    makeSyntheticScenario(dir, { obsEntries });
+    const res = runPrepareCi(
+      ["--expectation", "expectation.json", "--inventory", "inventory.json", "--archives", "archives", "--out", "out"],
+      dir,
+    );
+    assert.equal(res.status, 0);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.status, "incomplete");
+    assert.equal(parsed.reason, "repeat_missing:B07");
+    assert.equal(parsed.differences[0].field, "observations/observations-repeat/B07.json");
+  });
+
+  // Differing mode in inventory is still reported as mismatch/mode_mismatch
+  withTempDir((dir) => {
+    makeSyntheticScenario(dir, { runOverride: { mode: "nonstandard" } });
+    const res = runPrepareCi(
+      ["--expectation", "expectation.json", "--inventory", "inventory.json", "--archives", "archives", "--out", "out"],
+      dir,
+    );
+    assert.equal(res.status, 0);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.status, "mismatch");
+    assert.equal(parsed.reason, "mode_mismatch");
   });
 });
 

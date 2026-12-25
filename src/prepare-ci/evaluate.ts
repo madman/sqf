@@ -101,24 +101,48 @@ function sortDifferences(diffs: readonly FieldDifference[]): FieldDifference[] {
   });
 }
 
-function validateObservationGroup(
+interface ObservationCheckIssue {
+  readonly status: "invalid" | "incomplete";
+  readonly reason: string;
+  readonly differences: readonly FieldDifference[];
+}
+
+function checkObservationPresence(
   fileMap: ReadonlyMap<string, ExtractedFile>,
   prefix: string,
   expectedIds: readonly string[],
   kind: "primary" | "repeat",
-): { status: "invalid" | "incomplete"; reason: string } | null {
-  // 1. Check presence of ALL required paths first.
+  run_id: string,
+  attempt: string,
+): ObservationCheckIssue | null {
   for (const id of expectedIds) {
     const expectedPath = `${prefix}${id}.json`;
     if (!fileMap.has(expectedPath)) {
       return {
         status: "incomplete",
         reason: `${kind}_missing:${id}`,
+        differences: [
+          {
+            run_id,
+            attempt,
+            field: expectedPath,
+            expected: id,
+            actual: "missing",
+          },
+        ],
       };
     }
   }
+  return null;
+}
 
-  // 2. Check for extra/unexpected files under the prefix.
+function validateObservationContents(
+  fileMap: ReadonlyMap<string, ExtractedFile>,
+  prefix: string,
+  expectedIds: readonly string[],
+  kind: "primary" | "repeat",
+): ObservationCheckIssue | null {
+  // Check for extra/unexpected files under the prefix.
   const expectedPathSet = new Set<string>(expectedIds.map((id) => `${prefix}${id}.json`));
   const sortedPaths = [...fileMap.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   for (const p of sortedPaths) {
@@ -129,48 +153,53 @@ function validateObservationGroup(
       return {
         status: "invalid",
         reason: `${kind}_extra:${label}`,
+        differences: [],
       };
     }
   }
 
-  // 3. Parse every record strictly and verify case_id / uniqueness / scenario separation.
+  // Parse every record strictly and verify case_id / uniqueness / scenario separation.
   const seenCaseIds = new Set<string>();
   for (const id of expectedIds) {
     const filePath = `${prefix}${id}.json`;
     const entry = fileMap.get(filePath);
     if (entry === undefined) {
-      return { status: "incomplete", reason: `${kind}_missing:${id}` };
+      return {
+        status: "incomplete",
+        reason: `${kind}_missing:${id}`,
+        differences: [],
+      };
     }
     let parsed;
     try {
       parsed = parseStrictJsonBytes(entry.bytes);
     } catch (err: unknown) {
       if (err instanceof JsonParseError) {
-        return { status: "invalid", reason: `${kind}_json_invalid:${id}` };
+        return { status: "invalid", reason: `${kind}_json_invalid:${id}`, differences: [] };
       }
       throw err;
     }
     if (!(parsed instanceof Map)) {
-      return { status: "invalid", reason: `${kind}_schema_invalid:${id}` };
+      return { status: "invalid", reason: `${kind}_schema_invalid:${id}`, differences: [] };
     }
     const caseId = parsed.get("case_id");
     if (typeof caseId !== "string" || caseId.length === 0) {
-      return { status: "invalid", reason: `${kind}_schema_invalid:${id}` };
+      return { status: "invalid", reason: `${kind}_schema_invalid:${id}`, differences: [] };
     }
     if (caseId !== id) {
-      return { status: "invalid", reason: `case_id_mismatch:${id}` };
+      return { status: "invalid", reason: `case_id_mismatch:${id}`, differences: [] };
     }
     if (seenCaseIds.has(caseId)) {
-      return { status: "invalid", reason: `duplicate_id:${caseId}` };
+      return { status: "invalid", reason: `duplicate_id:${caseId}`, differences: [] };
     }
     seenCaseIds.add(caseId);
 
     const scenario = parsed.get("scenario");
     if (kind === "repeat" && scenario !== "demo_repeat") {
-      return { status: "invalid", reason: `repeat_scenario_invalid:${id}` };
+      return { status: "invalid", reason: `repeat_scenario_invalid:${id}`, differences: [] };
     }
     if (kind === "primary" && scenario === "demo_repeat") {
-      return { status: "invalid", reason: `repeat_in_primary:${id}` };
+      return { status: "invalid", reason: `repeat_in_primary:${id}`, differences: [] };
     }
   }
 
@@ -585,8 +614,60 @@ export function evaluatePrepareCi(
   // Sort deterministically by POSIX path
   extractedFiles.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
-  // Step 4: Match primary_ids and repeat_ids sets against extracted observations files.
-  const primaryIssue = validateObservationGroup(
+  // Step 4: Check presence of ALL required primary AND repeat paths first,
+  // so a corrupt primary record never masks a missing repeat record.
+  const primaryMissing = checkObservationPresence(
+    fileMap,
+    PRIMARY_PREFIX,
+    expectation.primary_ids,
+    "primary",
+    selectedRun.run_id,
+    selectedRun.attempt,
+  );
+  if (primaryMissing !== null) {
+    return makeFailure(
+      expectation,
+      inventory,
+      expectationSha256,
+      inventorySha256,
+      primaryMissing.status,
+      primaryMissing.reason,
+      {
+        run_id: selectedRun.run_id,
+        attempt: selectedRun.attempt,
+        differences: primaryMissing.differences,
+        archives: archiveChecks,
+      },
+    );
+  }
+
+  const repeatMissing = checkObservationPresence(
+    fileMap,
+    REPEAT_PREFIX,
+    expectation.repeat_ids,
+    "repeat",
+    selectedRun.run_id,
+    selectedRun.attempt,
+  );
+  if (repeatMissing !== null) {
+    return makeFailure(
+      expectation,
+      inventory,
+      expectationSha256,
+      inventorySha256,
+      repeatMissing.status,
+      repeatMissing.reason,
+      {
+        run_id: selectedRun.run_id,
+        attempt: selectedRun.attempt,
+        differences: repeatMissing.differences,
+        archives: archiveChecks,
+      },
+    );
+  }
+
+  // Validate extras, JSON syntax, case_id, uniqueness, and scenario separation.
+  const primaryIssue = validateObservationContents(
     fileMap,
     PRIMARY_PREFIX,
     expectation.primary_ids,
@@ -603,12 +684,13 @@ export function evaluatePrepareCi(
       {
         run_id: selectedRun.run_id,
         attempt: selectedRun.attempt,
+        differences: primaryIssue.differences,
         archives: archiveChecks,
       },
     );
   }
 
-  const repeatIssue = validateObservationGroup(
+  const repeatIssue = validateObservationContents(
     fileMap,
     REPEAT_PREFIX,
     expectation.repeat_ids,
@@ -625,6 +707,7 @@ export function evaluatePrepareCi(
       {
         run_id: selectedRun.run_id,
         attempt: selectedRun.attempt,
+        differences: repeatIssue.differences,
         archives: archiveChecks,
       },
     );

@@ -275,19 +275,25 @@ export function decodeExpectationBytes(bytes: Uint8Array): Expectation {
   const ref = requireNonEmptyString(obj.get("ref"), "expectation.ref");
   const event = requireNonEmptyString(obj.get("event"), "expectation.event");
   const mode = requireNonEmptyString(obj.get("mode"), "expectation.mode");
+  if (mode !== "standard") {
+    throw new PrepareCiDecodeError(`expectation.mode: expected 'standard', got '${mode}'`);
+  }
   const control_sha = requireHex64(obj.get("control_sha"), "expectation.control_sha");
   const candidate_sha = requireHex64(obj.get("candidate_sha"), "expectation.candidate_sha");
   const input_set_version = requireNonEmptyString(
     obj.get("input_set_version"),
     "expectation.input_set_version",
   );
+  if (input_set_version !== PILOT_INPUT_SET_VERSION) {
+    throw new PrepareCiDecodeError(
+      `expectation.input_set_version: unsupported version '${input_set_version}' (expected '${PILOT_INPUT_SET_VERSION}')`,
+    );
+  }
   const primary_ids = requireUniqueIdArray(obj.get("primary_ids"), "expectation.primary_ids");
   const repeat_ids = requireUniqueIdArray(obj.get("repeat_ids"), "expectation.repeat_ids");
 
-  if (input_set_version === PILOT_INPUT_SET_VERSION) {
-    assertExactIdSet(primary_ids, APPROVED_PILOT_PRIMARY_IDS, "expectation.primary_ids");
-    assertExactIdSet(repeat_ids, APPROVED_PILOT_REPEAT_IDS, "expectation.repeat_ids");
-  }
+  assertExactIdSet(primary_ids, APPROVED_PILOT_PRIMARY_IDS, "expectation.primary_ids");
+  assertExactIdSet(repeat_ids, APPROVED_PILOT_REPEAT_IDS, "expectation.repeat_ids");
 
   const recordedRaw = obj.get("recorded_at");
   const startRaw = obj.get("start");

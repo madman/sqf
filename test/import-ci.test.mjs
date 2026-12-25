@@ -549,3 +549,118 @@ test("import-ci B9.3 regressions: report contradictions, duplicates, not_run, no
     assert.equal(sDiffSha.diagnostics.includes("workflow_sha_mismatch"), true);
   });
 });
+
+test("import-ci B9.4 regressions: changed_repeat, incomplete_record, no_exec, no_reconcile, missing_list, wrong_list_type", () => {
+  withTempWorkspace((dir) => {
+    const runWithSelfConsistentControl = (name, mutate, primaryIds = ["B01"]) => {
+      const bundleDir = join(dir, name);
+      const runMeta = buildSyntheticH3Bundle(dir, name, "run-2");
+      mutate(bundleDir, runMeta);
+      writeJson(dir, `${name}-control.json`, makeControl({ "run-2": runMeta }, ["run-2"], primaryIds));
+      writeJson(dir, `${name}-case.json`, {
+        version: "b9.2-v1",
+        task_id: `T-${name}`,
+        deliveries: [{ delivery_id: "D1", run_id: "run-2", attempt: "1", directory: name }],
+      });
+      const res = runImportCi(
+        ["--control", `${name}-control.json`, "--case", `${name}-case.json`],
+        dir,
+      );
+      assert.equal(res.status, 0, res.stderr);
+      return JSON.parse(res.stdout).steps[0];
+    };
+
+    // P1-01: changed_repeat (repeat stdout differs from primary stdout)
+    const sChangedRep = runWithSelfConsistentControl("changed-repeat", (bDir, runMeta) => {
+      const p = join(bDir, "observations/observations-repeat/B01.json");
+      const rec = JSON.parse(readFileSync(p, "utf8"));
+      rec.stdout = '{"outcome":"Fail"}\n';
+      runMeta.files["observations/observations-repeat/B01.json"] = writeJson(
+        bDir,
+        "observations/observations-repeat/B01.json",
+        rec,
+      );
+    });
+    assert.equal(sChangedRep.integrity, "invalid");
+    assert.equal(sChangedRep.usable_for_cli, false);
+    assert.equal(sChangedRep.active_behavior, "unconfirmed");
+    assert.equal(sChangedRep.diagnostics.includes("repeat_mismatch"), true);
+
+    // P1-01: incomplete_record (primary B01 has incomplete_data=true)
+    const sIncomplete = runWithSelfConsistentControl("incomplete-record", (bDir, runMeta) => {
+      const p = join(bDir, "observations/observations/B01.json");
+      const rec = JSON.parse(readFileSync(p, "utf8"));
+      rec.incomplete_data = true;
+      runMeta.files["observations/observations/B01.json"] = writeJson(
+        bDir,
+        "observations/observations/B01.json",
+        rec,
+      );
+    });
+    assert.equal(sIncomplete.integrity, "invalid");
+    assert.equal(sIncomplete.usable_for_cli, false);
+    assert.equal(sIncomplete.active_behavior, "unconfirmed");
+    assert.equal(sIncomplete.counts.demo_executed, 0);
+    assert.equal(sIncomplete.diagnostics.includes("demo_not_executed:B01"), true);
+
+    // P1-01: no_exec (execution_status='partial' in observations/manifest.json)
+    const sNoExec = runWithSelfConsistentControl("no-exec", (bDir, runMeta) => {
+      const p = join(bDir, "observations/manifest.json");
+      const m = JSON.parse(readFileSync(p, "utf8"));
+      m.execution_status = "partial";
+      runMeta.files["observations/manifest.json"] = writeJson(bDir, "observations/manifest.json", m);
+    });
+    assert.equal(sNoExec.integrity, "invalid");
+    assert.equal(sNoExec.usable_for_cli, false);
+    assert.equal(sNoExec.active_behavior, "unconfirmed");
+    assert.equal(sNoExec.diagnostics.includes("execution_not_ok"), true);
+
+    // P1-01: no_reconcile (reconcile record REC-BASE is missing_artifact)
+    const sNoRec = runWithSelfConsistentControl(
+      "no-reconcile",
+      (bDir, runMeta) => {
+        const recPath = "observations/observations/REC-BASE.json";
+        const b01 = JSON.parse(readFileSync(join(bDir, "observations/observations/B01.json"), "utf8"));
+        runMeta.files[recPath] = writeJson(bDir, recPath, {
+          ...b01,
+          scenario: "reconcile",
+          case_id: "REC-BASE",
+          action: "reconcile",
+          technical_status: "missing_artifact",
+          exit_code: null,
+          stdout: "",
+        });
+        const rep = JSON.parse(readFileSync(join(bDir, "report/report.json"), "utf8"));
+        rep.received_ids = ["B01", "REC-BASE"];
+        runMeta.files["report/report.json"] = writeJson(bDir, "report/report.json", rep);
+      },
+      ["B01", "REC-BASE"],
+    );
+    assert.equal(sNoRec.integrity, "invalid");
+    assert.equal(sNoRec.usable_for_cli, false);
+    assert.equal(sNoRec.active_behavior, "unconfirmed");
+    assert.equal(sNoRec.diagnostics.includes("record_not_executed:REC-BASE"), true);
+
+    // P1-02: missing_list (received_ids deleted from report.json)
+    const sMissList = runWithSelfConsistentControl("missing-list", (bDir, runMeta) => {
+      const rep = JSON.parse(readFileSync(join(bDir, "report/report.json"), "utf8"));
+      delete rep.received_ids;
+      runMeta.files["report/report.json"] = writeJson(bDir, "report/report.json", rep);
+    });
+    assert.equal(sMissList.integrity, "invalid");
+    assert.equal(sMissList.usable_for_cli, false);
+    assert.equal(sMissList.active_behavior, "unconfirmed");
+    assert.equal(sMissList.diagnostics.includes("schema_invalid"), true);
+
+    // P1-02: wrong_list_type (missing_ids is a string instead of array)
+    const sWrongType = runWithSelfConsistentControl("wrong-list-type", (bDir, runMeta) => {
+      const rep = JSON.parse(readFileSync(join(bDir, "report/report.json"), "utf8"));
+      rep.missing_ids = "B01";
+      runMeta.files["report/report.json"] = writeJson(bDir, "report/report.json", rep);
+    });
+    assert.equal(sWrongType.integrity, "invalid");
+    assert.equal(sWrongType.usable_for_cli, false);
+    assert.equal(sWrongType.active_behavior, "unconfirmed");
+    assert.equal(sWrongType.diagnostics.includes("schema_invalid"), true);
+  });
+});

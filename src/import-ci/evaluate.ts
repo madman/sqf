@@ -284,6 +284,7 @@ function evaluateDelivery(
   let obsGithubSha: string | null = null;
   let obsGithubWorkflowSha: string | null = null;
   let obsWorkflowSha: string | null = null;
+  let obsExecutionStatus: string | null = null;
   let primaryCliRunId: string | null = null;
   let repeatCliRunId: string | null = null;
   let obsExpectedTgzSha: string | null = null;
@@ -348,6 +349,10 @@ function evaluateDelivery(
         bag.invalidCodes.add("schema_invalid");
       }
 
+      obsExecutionStatus = getString(obsManifestObj, "execution_status");
+      if (obsExecutionStatus === null) {
+        bag.invalidCodes.add("schema_invalid");
+      }
       primaryCliRunId = getString(obsManifestObj, "primary_cli_run_id");
       const rawRepeatId = getNullableString(obsManifestObj, "repeat_cli_run_id");
       if (primaryCliRunId === null || rawRepeatId === undefined) {
@@ -397,6 +402,9 @@ function evaluateDelivery(
       reportCandidateBehavior = getString(reportObj, "candidate_behavior");
       reportReceivedIds = getStringArray(reportObj, "received_ids");
       reportMissingIds = getStringArray(reportObj, "missing_ids");
+      if (reportReceivedIds === null || reportMissingIds === null) {
+        bag.invalidCodes.add("schema_invalid");
+      }
 
       const bindingRaw = reportObj.get("binding");
       if (!(bindingRaw instanceof Map)) {
@@ -517,7 +525,9 @@ function evaluateDelivery(
     readonly inputSha: string;
     readonly tgzSha: string | null;
     readonly exitCode: bigint | null;
+    readonly stdout: string | null;
     readonly stdoutTruncated: boolean | null;
+    readonly cliRunId: string | null;
   }
 
   let demoRecords = 0;
@@ -527,6 +537,7 @@ function evaluateDelivery(
   const primarySeenIds = new Set<string>();
   const primaryInputSha = new Map<string, string>();
   const primaryDemoChecks = new Map<string, DemoRecordCheck>();
+  const nonDemoRecordChecks = new Map<string, boolean>();
   const expectedCliRunId = primaryCliRunId ?? reportPrimaryCliRunId;
   const expectedRecordTgzSha = buildPackageSha ?? expectedTgzSha;
 
@@ -568,13 +579,15 @@ function evaluateDelivery(
         const exitCode = obj.get("exit_code");
         const stdout = obj.get("stdout");
         const stdoutTrunc = getBoolean(obj, "stdout_truncated");
+        const incompleteData = getBoolean(obj, "incomplete_data");
         const recTgzVal = getNullableString(obj, "tgz_sha256");
         const ok =
           techStatus === "ok" &&
           exitCode === 0n &&
           typeof stdout === "string" &&
           stdout.length > 0 &&
-          stdoutTrunc === false;
+          stdoutTrunc === false &&
+          incompleteData === false;
         if (ok) {
           demoExecuted += 1;
         }
@@ -583,12 +596,29 @@ function evaluateDelivery(
           inputSha,
           tgzSha: recTgzVal === undefined ? null : recTgzVal,
           exitCode: typeof exitCode === "bigint" ? exitCode : null,
+          stdout: typeof stdout === "string" ? stdout : null,
           stdoutTruncated: stdoutTrunc,
+          cliRunId: getString(obj, "cli_run_id"),
         });
-      } else if (scenario === "reconcile") {
-        reconcileRecords += 1;
-      } else if (scenario === "acceptance") {
-        acceptanceRecords += 1;
+      } else if (scenario === "reconcile" || scenario === "acceptance") {
+        if (scenario === "reconcile") {
+          reconcileRecords += 1;
+        } else {
+          acceptanceRecords += 1;
+        }
+        const techStatus = getString(obj, "technical_status");
+        const exitCode = obj.get("exit_code");
+        const stdout = obj.get("stdout");
+        const stdoutTrunc = getBoolean(obj, "stdout_truncated");
+        const incompleteData = getBoolean(obj, "incomplete_data");
+        const ok =
+          techStatus === "ok" &&
+          exitCode === 0n &&
+          typeof stdout === "string" &&
+          stdout.length > 0 &&
+          stdoutTrunc === false &&
+          incompleteData === false;
+        nonDemoRecordChecks.set(caseId, ok);
       } else {
         bag.invalidCodes.add("schema_invalid");
       }
@@ -661,19 +691,23 @@ function evaluateDelivery(
       const exitCode = obj.get("exit_code");
       const stdout = obj.get("stdout");
       const stdoutTrunc = getBoolean(obj, "stdout_truncated");
+      const incompleteData = getBoolean(obj, "incomplete_data");
       const recTgzVal = getNullableString(obj, "tgz_sha256");
       const ok =
         techStatus === "ok" &&
         exitCode === 0n &&
         typeof stdout === "string" &&
         stdout.length > 0 &&
-        stdoutTrunc === false;
+        stdoutTrunc === false &&
+        incompleteData === false;
       repeatDemoChecks.set(caseId, {
         ok,
         inputSha,
         tgzSha: recTgzVal === undefined ? null : recTgzVal,
         exitCode: typeof exitCode === "bigint" ? exitCode : null,
+        stdout: typeof stdout === "string" ? stdout : null,
         stdoutTruncated: stdoutTrunc,
+        cliRunId: getString(obj, "cli_run_id"),
       });
 
       const pSha = primaryInputSha.get(caseId);
@@ -711,11 +745,22 @@ function evaluateDelivery(
     }
   }
 
-  // 6b. For successful builds (non-H2), verify every primary demo record actually executed
-  // and has a matching executed repeat record. Do not hardcode any fixed count.
+  // 6b. For successful builds (non-H2), verify execution_status, every primary demo record
+  // (plus matching repeat stdout/exit_code/cli_run_id), and every non-demo record (reconcile/acceptance).
+  // Do not hardcode any fixed count.
   const buildSucceeded = buildStatus === "succeeded" && buildSelfCheckStatus === "passed";
   let allDemosVerifiedWithRepeat = demoRecords > 0;
+  let allNonDemosExecuted = true;
   if (buildSucceeded) {
+    if (obsManifestObj !== null && obsExecutionStatus !== "ok") {
+      bag.invalidCodes.add("execution_not_ok");
+    }
+    for (const [caseId, ok] of nonDemoRecordChecks.entries()) {
+      if (!ok) {
+        bag.invalidCodes.add(`record_not_executed:${caseId}`);
+        allNonDemosExecuted = false;
+      }
+    }
     for (const [caseId, pInfo] of primaryDemoChecks.entries()) {
       if (!pInfo.ok) {
         bag.invalidCodes.add(`demo_not_executed:${caseId}`);
@@ -734,9 +779,18 @@ function evaluateDelivery(
           rInfo.inputSha !== pInfo.inputSha ||
           rInfo.tgzSha !== pInfo.tgzSha ||
           rInfo.exitCode !== pInfo.exitCode ||
+          rInfo.stdout !== pInfo.stdout ||
           rInfo.stdoutTruncated !== pInfo.stdoutTruncated
         ) {
           bag.invalidCodes.add("repeat_mismatch");
+          allDemosVerifiedWithRepeat = false;
+        }
+        if (
+          pInfo.cliRunId !== null &&
+          rInfo.cliRunId !== null &&
+          pInfo.cliRunId === rInfo.cliRunId
+        ) {
+          bag.invalidCodes.add("cli_run_id_mismatch");
           allDemosVerifiedWithRepeat = false;
         }
       }
@@ -853,6 +907,8 @@ function evaluateDelivery(
     reportCandidateBehavior === "matches_expected" &&
     allPrimaryPresent &&
     allDemosVerifiedWithRepeat &&
+    allNonDemosExecuted &&
+    obsExecutionStatus === "ok" &&
     demoExecuted === demoRecords &&
     demoExecuted > 0;
 

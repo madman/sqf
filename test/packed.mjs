@@ -31,7 +31,8 @@ assert.ok(entries.includes("package/dist/cli.js"), "Missing package/dist/cli.js 
 const distRes = spawnSync(process.execPath, [distCli, "demo", sampleFile], { encoding: "utf8" });
 assert.equal(distRes.status, 0, distRes.stderr);
 
-// 3. Offline npx with fresh cache, Cyrillic + spaces path (N12)
+// 3. Offline npx with fresh cache, Cyrillic + spaces path (N12) + all B01-B09 byte-equality
+const fixtures = JSON.parse(readFileSync(resolve(process.cwd(), "fixtures/assessment_cases.json"), "utf8"));
 const workDir = mkdtempSync(join(tmpdir(), "sqf-pack-work-"));
 const cacheDir = mkdtempSync(join(tmpdir(), "sqf-npm-cache-"));
 try {
@@ -40,6 +41,7 @@ try {
   const inputPath = join(cyrillicDir, "B01.json");
   writeFileSync(inputPath, readFileSync(sampleFile));
 
+  let useNpx = true;
   const npxRes = spawnSync(
     "npx",
     ["--offline", "--yes", "--ignore-scripts", "--package", tgzPath, "sqf", "demo", inputPath],
@@ -49,9 +51,9 @@ try {
       encoding: "utf8",
     },
   );
-  // Note: npx --offline requires the tarball in a clean cache or direct file; verify behavior.
+  let runCase;
   if (npxRes.status !== 0) {
-    // Fallback check: install into isolated prefix with --offline --ignore-scripts
+    useNpx = false;
     const prefixDir = join(workDir, "prefix");
     mkdirSync(prefixDir, { recursive: true });
     const installRes = spawnSync(
@@ -65,17 +67,35 @@ try {
     );
     assert.equal(installRes.status, 0, `npm install fallback failed: ${installRes.stderr}`);
     const binPath = join(prefixDir, "node_modules/.bin/sqf");
-    const runRes = spawnSync(binPath, ["demo", inputPath], {
-      cwd: workDir,
-      encoding: "utf8",
-    });
-    assert.equal(runRes.status, 0, runRes.stderr);
-    assert.equal(runRes.stdout, distRes.stdout);
-    console.log("OK: packed tarball verified via isolated offline install (npx --offline rejected uncached file tarball).");
+    runCase = (file) => spawnSync(binPath, ["demo", file], { cwd: workDir, encoding: "utf8" });
+    const first = runCase(inputPath);
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(first.stdout, distRes.stdout);
   } else {
     assert.equal(npxRes.stdout, distRes.stdout);
-    console.log("OK: packed tarball verified via offline npx.");
+    runCase = (file) =>
+      spawnSync(
+        "npx",
+        ["--offline", "--yes", "--ignore-scripts", "--package", tgzPath, "sqf", "demo", file],
+        { cwd: workDir, env: { ...process.env, npm_config_cache: cacheDir }, encoding: "utf8" },
+      );
   }
+
+  for (const tc of fixtures.cases) {
+    const caseFile = join(cyrillicDir, `${tc.id}.json`);
+    writeFileSync(caseFile, JSON.stringify({ ...fixtures.defaults, ...tc.override }));
+    const dRes = spawnSync(process.execPath, [distCli, "demo", caseFile], { encoding: "utf8" });
+    const pRes = runCase(caseFile);
+    assert.equal(dRes.status, 0, `${tc.id} dist stderr: ${dRes.stderr}`);
+    assert.equal(pRes.status, 0, `${tc.id} packed stderr: ${pRes.stderr}`);
+    assert.equal(pRes.stdout, dRes.stdout, `${tc.id} packed output differs from dist`);
+  }
+
+  console.log(
+    useNpx
+      ? "OK: packed tarball verified via offline npx (B01-B09 byte-identical)."
+      : "OK: packed tarball verified via isolated offline install (B01-B09 byte-identical).",
+  );
 } finally {
   rmSync(workDir, { recursive: true, force: true });
   rmSync(cacheDir, { recursive: true, force: true });

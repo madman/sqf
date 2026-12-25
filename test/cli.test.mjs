@@ -59,6 +59,12 @@ test("CLI B01-B09 match expected contract, keys, and exit codes", () => {
       assert.equal(report.decision, null);
       assert.equal(typeof report.explanation, "string");
       assert.ok(report.explanation.length > 0);
+      if (tc.id === "B09") {
+        assert.ok(
+          report.explanation.includes("obs-1"),
+          `Expected B09 explanation to mention obs-1, got: ${report.explanation}`,
+        );
+      }
     });
   }
 });

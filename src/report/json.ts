@@ -55,7 +55,7 @@ function buildExplanation(input: DemoInput, result: AssessmentResult): string {
 
   switch (result.reason) {
     case "unresolved_threshold":
-      return `${header} Не задано обов’язковий поріг limit_ms для ${input.rule}@${input.rule_revision}. Порівняння не проводили (Resolution Issue).`;
+      return `${header} Не задано обов’язковий поріг limit_ms для ${input.rule}@${input.rule_revision}. Порівняння не проводили (Resolution Issue).${obs !== null ? ` Матеріал ${obs.id} не оцінювали.` : ""}`;
     case "not_evaluated":
       return `${header} Оцінювання не виконувалося (evaluated=false) для ${input.rule}@${input.rule_revision}. Порівняння пропущено.${obs !== null ? ` Матеріал ${obs.id} не оцінювали.` : ""}`;
     case "missing_observation":

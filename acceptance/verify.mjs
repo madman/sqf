@@ -8,7 +8,205 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+// Standalone strict JSON parser preserving exact integers as bigint.
+// Kept independent of src/ and dist/ per PR-003 reviewer isolation boundary.
+function parseExactJsonBytes(bytes) {
+  const text = utf8Decoder.decode(bytes);
+  let pos = 0;
+  const len = text.length;
+
+  function skipWs() {
+    while (pos < len) {
+      const c = text.charCodeAt(pos);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) pos += 1;
+      else break;
+    }
+  }
+
+  function parseString() {
+    const start = pos;
+    pos += 1;
+    while (pos < len) {
+      const c = text.charCodeAt(pos);
+      if (c === 0x22) {
+        pos += 1;
+        return JSON.parse(text.slice(start, pos));
+      }
+      if (c < 0x20) throw new Error(`Unescaped control character at offset ${pos}`);
+      if (c === 0x5c) {
+        pos += 1;
+        if (pos >= len) throw new Error(`Unterminated escape at offset ${pos}`);
+        const esc = text.charCodeAt(pos);
+        if (esc === 0x75) {
+          if (pos + 4 >= len) throw new Error(`Incomplete unicode escape at offset ${pos}`);
+          pos += 5;
+        } else if (
+          esc === 0x22 ||
+          esc === 0x5c ||
+          esc === 0x2f ||
+          esc === 0x62 ||
+          esc === 0x66 ||
+          esc === 0x6e ||
+          esc === 0x72 ||
+          esc === 0x74
+        ) {
+          pos += 1;
+        } else {
+          throw new Error(`Invalid escape at offset ${pos}`);
+        }
+      } else {
+        pos += 1;
+      }
+    }
+    throw new Error(`Unterminated string at offset ${start}`);
+  }
+
+  function parseInteger() {
+    const start = pos;
+    const first = text.charCodeAt(pos);
+    if (first === 0x2d) {
+      throw new Error(`Negative number or -0 not allowed at offset ${pos}`);
+    }
+    if (first === 0x30) {
+      pos += 1;
+      if (pos < len) {
+        const next = text.charCodeAt(pos);
+        if ((next >= 0x30 && next <= 0x39) || next === 0x2e || next === 0x65 || next === 0x45) {
+          throw new Error(`Invalid integer token at offset ${start}`);
+        }
+      }
+      return 0n;
+    }
+    if (first >= 0x31 && first <= 0x39) {
+      pos += 1;
+      while (pos < len) {
+        const c = text.charCodeAt(pos);
+        if (c >= 0x30 && c <= 0x39) pos += 1;
+        else if (c === 0x2e || c === 0x65 || c === 0x45) {
+          throw new Error(`Non-integer token not allowed at offset ${start}`);
+        } else break;
+      }
+      return BigInt(text.slice(start, pos));
+    }
+    throw new Error(`Invalid number at offset ${pos}`);
+  }
+
+  function parseObject() {
+    pos += 1;
+    skipWs();
+    const obj = Object.create(null);
+    const seen = new Set();
+    if (pos < len && text.charCodeAt(pos) === 0x7d) {
+      pos += 1;
+      return obj;
+    }
+    while (true) {
+      skipWs();
+      if (pos >= len || text.charCodeAt(pos) !== 0x22) {
+        throw new Error(`Expected object key at offset ${pos}`);
+      }
+      const key = parseString();
+      if (seen.has(key)) throw new Error(`Duplicate key: ${JSON.stringify(key)}`);
+      seen.add(key);
+      skipWs();
+      if (pos >= len || text.charCodeAt(pos) !== 0x3a) {
+        throw new Error(`Expected ':' at offset ${pos}`);
+      }
+      pos += 1;
+      skipWs();
+      obj[key] = parseValue();
+      skipWs();
+      if (pos >= len) throw new Error("Unterminated object");
+      const ch = text.charCodeAt(pos);
+      if (ch === 0x7d) {
+        pos += 1;
+        return obj;
+      }
+      if (ch === 0x2c) {
+        pos += 1;
+        continue;
+      }
+      throw new Error(`Expected ',' or '}' at offset ${pos}`);
+    }
+  }
+
+  function parseArray() {
+    pos += 1;
+    skipWs();
+    const arr = [];
+    if (pos < len && text.charCodeAt(pos) === 0x5d) {
+      pos += 1;
+      return arr;
+    }
+    while (true) {
+      skipWs();
+      arr.push(parseValue());
+      skipWs();
+      if (pos >= len) throw new Error("Unterminated array");
+      const ch = text.charCodeAt(pos);
+      if (ch === 0x5d) {
+        pos += 1;
+        return arr;
+      }
+      if (ch === 0x2c) {
+        pos += 1;
+        continue;
+      }
+      throw new Error(`Expected ',' or ']' at offset ${pos}`);
+    }
+  }
+
+  function parseValue() {
+    skipWs();
+    if (pos >= len) throw new Error("Unexpected end of JSON");
+    const c = text.charCodeAt(pos);
+    if (c === 0x7b) return parseObject();
+    if (c === 0x5b) return parseArray();
+    if (c === 0x22) return parseString();
+    if (text.startsWith("true", pos)) {
+      pos += 4;
+      return true;
+    }
+    if (text.startsWith("false", pos)) {
+      pos += 5;
+      return false;
+    }
+    if (text.startsWith("null", pos)) {
+      pos += 4;
+      return null;
+    }
+    if (c === 0x2d || (c >= 0x30 && c <= 0x39)) return parseInteger();
+    throw new Error(`Unexpected token at offset ${pos}`);
+  }
+
+  const value = parseValue();
+  skipWs();
+  if (pos !== len) throw new Error(`Trailing content at offset ${pos}`);
+  return value;
+}
+
+function serializeExactJson(value, indent = 2, depth = 0) {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "bigint") return value.toString(10);
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "null";
+  if (typeof value === "string") return JSON.stringify(value);
+  const pad = " ".repeat(indent * depth);
+  const nextPad = " ".repeat(indent * (depth + 1));
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "[]";
+    return `[\n${value.map((v) => `${nextPad}${serializeExactJson(v, indent, depth + 1)}`).join(",\n")}\n${pad}]`;
+  }
+  const keys = Object.keys(value);
+  if (keys.length === 0) return "{}";
+  return `{\n${keys
+    .map((k) => `${nextPad}${JSON.stringify(k)}: ${serializeExactJson(value[k], indent, depth + 1)}`)
+    .join(",\n")}\n${pad}}`;
+}
 
 function parseArgs(argv) {
   const args = {};
@@ -44,11 +242,35 @@ function readJsonIfExists(filePath) {
     return { exists: false, data: null, error: null };
   }
   try {
-    const raw = readFileSync(filePath, "utf8");
-    return { exists: true, data: JSON.parse(raw), error: null };
+    const bytes = readFileSync(filePath);
+    return { exists: true, data: parseExactJsonBytes(bytes), error: null };
   } catch (err) {
     return { exists: true, data: null, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+function readCliVersion(cliPath) {
+  if (!existsSync(cliPath)) {
+    return "unknown";
+  }
+  const cliDir = dirname(cliPath);
+  for (const candidate of [join(cliDir, "package.json"), join(dirname(cliDir), "package.json")]) {
+    if (existsSync(candidate)) {
+      try {
+        const pkg = JSON.parse(readFileSync(candidate, "utf8"));
+        if (typeof pkg.version === "string" && pkg.version.length > 0) {
+          return pkg.version;
+        }
+      } catch {
+        return "unknown";
+      }
+    }
+  }
+  return "unknown";
+}
+
+function isPlainObject(val) {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
 }
 
 function paramDiff(expected, actual) {
@@ -73,6 +295,15 @@ function indexById(items) {
 function sortById(items) {
   return [...items].sort((a, b) =>
     a.obligation_id < b.obligation_id ? -1 : a.obligation_id > b.obligation_id ? 1 : 0,
+  );
+}
+
+function writeReport(outDir, report) {
+  writeFileSync(join(outDir, "report.json"), serializeExactJson(report) + "\n", "utf8");
+  writeFileSync(
+    join(outDir, "status.txt"),
+    `scope_status=${report.scope_status}\nscope_reason=${report.scope_reason}\nreconcile_list_completeness=${report.reconcile_list_completeness ?? "none"}\n`,
+    "utf8",
   );
 }
 
@@ -106,11 +337,7 @@ function main() {
   const planPath = resolve(args.plan);
   const resultsPath = resolve(args.results);
   const cliPath = resolve(args.cli ?? join(process.cwd(), "dist", "cli.js"));
-
-  const pkgJsonPath = resolve(process.cwd(), "package.json");
-  const cliVersion = existsSync(pkgJsonPath)
-    ? JSON.parse(readFileSync(pkgJsonPath, "utf8")).version ?? "unknown"
-    : "unknown";
+  const cliVersion = readCliVersion(cliPath);
 
   if (existsSync(expectedPath)) copyFileSync(expectedPath, join(inputsDir, "expected.json"));
   if (existsSync(planPath)) copyFileSync(planPath, join(inputsDir, "plan.json"));
@@ -120,66 +347,171 @@ function main() {
   const planRead = readJsonIfExists(planPath);
   const resultsRead = readJsonIfExists(resultsPath);
 
-  const planObs = planRead.data?.obligations ?? [];
-  const planRevision = planRead.data?.revision ?? planObs[0]?.revision ?? null;
-  const resultEntries = resultsRead.data?.results ?? [];
+  const expectedObs =
+    isPlainObject(expectedRead.data) && Array.isArray(expectedRead.data.obligations)
+      ? expectedRead.data.obligations
+      : [];
+  const planObs =
+    isPlainObject(planRead.data) && Array.isArray(planRead.data.obligations)
+      ? planRead.data.obligations
+      : [];
+  const resultEntries =
+    isPlainObject(resultsRead.data) && Array.isArray(resultsRead.data.results)
+      ? resultsRead.data.results
+      : [];
+
+  const planRevision =
+    (isPlainObject(planRead.data) && typeof planRead.data.revision === "string"
+      ? planRead.data.revision
+      : null) ??
+    (planObs[0]?.revision ?? null);
+  const resultsHeaderRevision =
+    isPlainObject(resultsRead.data) && typeof resultsRead.data.revision === "string"
+      ? resultsRead.data.revision
+      : null;
 
   const sourceMeta = {
     expected_scope: {
-      origin: expectedRead.data?.origin ?? "independent-expected-scope",
-      revision: expectedRead.data?.revision ?? null,
-      limitations: expectedRead.data?.limitations ?? [],
+      origin:
+        (isPlainObject(expectedRead.data) && expectedRead.data.origin) ||
+        "independent-expected-scope",
+      revision:
+        isPlainObject(expectedRead.data) && typeof expectedRead.data.revision === "string"
+          ? expectedRead.data.revision
+          : null,
+      limitations:
+        isPlainObject(expectedRead.data) && Array.isArray(expectedRead.data.limitations)
+          ? expectedRead.data.limitations
+          : [],
       present: expectedRead.exists,
+      valid: expectedRead.exists && expectedRead.error === null,
     },
     plan: {
-      origin: planRead.data?.origin ?? "candidate-plan",
+      origin: (isPlainObject(planRead.data) && planRead.data.origin) || "candidate-plan",
       revision: planRevision,
-      limitations: planRead.data?.limitations ?? [],
+      limitations:
+        isPlainObject(planRead.data) && Array.isArray(planRead.data.limitations)
+          ? planRead.data.limitations
+          : [],
       present: planRead.exists,
+      valid: planRead.exists && planRead.error === null,
     },
     results: {
-      origin: resultsRead.data?.origin ?? "candidate-results",
-      revision: resultsRead.data?.revision ?? null,
-      limitations: resultsRead.data?.limitations ?? [],
+      origin: (isPlainObject(resultsRead.data) && resultsRead.data.origin) || "candidate-results",
+      revision: resultsHeaderRevision,
+      limitations:
+        isPlainObject(resultsRead.data) && Array.isArray(resultsRead.data.limitations)
+          ? resultsRead.data.limitations
+          : [],
       present: resultsRead.exists,
+      valid: resultsRead.exists && resultsRead.error === null,
     },
   };
 
-  // A02: validate independent expected scope first
-  let scopeStatus = "confirmed";
-  let scopeReason = "scope_matches_expected";
+  const limitations = [
+    "Scope verdict is limited strictly to the provided independent expected scope.",
+    "scope_status and reconcile_list_completeness are separate axes; scope_status='confirmed' does not imply absence of conflicts.",
+    "Full Discovery pipeline and action authorization are out of scope for PR-003.",
+    ...sourceMeta.expected_scope.limitations,
+    ...sourceMeta.plan.limitations,
+    ...sourceMeta.results.limitations,
+  ];
+
+  function buildBaseReport(scopeStatus, scopeReason, extras = {}) {
+    return {
+      mode: "acceptance",
+      cli_path: cliPath,
+      cli_version: cliVersion,
+      command: extras.command ?? null,
+      reconcile_exit_code: extras.reconcile_exit_code ?? null,
+      reconcile_list_completeness: extras.reconcile_list_completeness ?? null,
+      scope_status: scopeStatus,
+      scope_reason: scopeReason,
+      sources: sourceMeta,
+      bidirectional_diff: extras.bidirectional_diff ?? {
+        missing_from_plan: [],
+        extra_in_plan: [],
+        plan_parameter_mismatches: [],
+        missing_from_results: [],
+        extra_in_results: [],
+      },
+      current_results: extras.current_results ?? [],
+      stale_results: extras.stale_results ?? [],
+      limitations,
+      decision: null,
+    };
+  }
+
+  // Validate all three input sources before running reconcile or comparisons
   if (!expectedRead.exists) {
-    scopeStatus = "unconfirmed";
-    scopeReason = "expected_scope_missing";
-  } else if (expectedRead.error !== null) {
-    scopeStatus = "unconfirmed";
-    scopeReason = "expected_scope_invalid_json";
-  } else if (!Array.isArray(expectedRead.data?.obligations)) {
-    scopeStatus = "unconfirmed";
-    scopeReason = "expected_scope_invalid_shape";
-  } else if (
+    writeReport(outDir, buildBaseReport("unconfirmed", "expected_scope_missing"));
+    return 0;
+  }
+  if (expectedRead.error !== null) {
+    writeReport(outDir, buildBaseReport("unconfirmed", "expected_scope_invalid_json"));
+    return 0;
+  }
+  if (!isPlainObject(expectedRead.data) || !Array.isArray(expectedRead.data.obligations)) {
+    writeReport(outDir, buildBaseReport("unconfirmed", "expected_scope_invalid_shape"));
+    return 0;
+  }
+  if (
     expectedRead.data.obligations.length === 0 &&
     (typeof expectedRead.data.empty_justification !== "string" ||
       expectedRead.data.empty_justification.trim().length === 0)
   ) {
-    scopeStatus = "unconfirmed";
-    scopeReason = "expected_scope_empty_unjustified";
-  } else if (
+    writeReport(outDir, buildBaseReport("unconfirmed", "expected_scope_empty_unjustified"));
+    return 0;
+  }
+  if (
     typeof expectedRead.data.revision !== "string" ||
     expectedRead.data.revision.length === 0
   ) {
-    scopeStatus = "unconfirmed";
-    scopeReason = "expected_scope_missing_revision";
-  } else if (planRevision !== null && expectedRead.data.revision !== planRevision) {
-    scopeStatus = "unconfirmed";
-    scopeReason = "expected_scope_revision_mismatch";
+    writeReport(outDir, buildBaseReport("unconfirmed", "expected_scope_missing_revision"));
+    return 0;
   }
 
-  // Prepare reconcile input file combining plan obligations + results
+  if (!planRead.exists) {
+    writeReport(outDir, buildBaseReport("unconfirmed", "plan_missing"));
+    return 0;
+  }
+  if (planRead.error !== null) {
+    writeReport(outDir, buildBaseReport("unconfirmed", "plan_invalid_json"));
+    return 0;
+  }
+  if (!isPlainObject(planRead.data) || !Array.isArray(planRead.data.obligations)) {
+    writeReport(outDir, buildBaseReport("unconfirmed", "plan_invalid_shape"));
+    return 0;
+  }
+
+  if (!resultsRead.exists) {
+    writeReport(outDir, buildBaseReport("unconfirmed", "results_missing"));
+    return 0;
+  }
+  if (resultsRead.error !== null) {
+    writeReport(outDir, buildBaseReport("unconfirmed", "results_invalid_json"));
+    return 0;
+  }
+  if (!isPlainObject(resultsRead.data) || !Array.isArray(resultsRead.data.results)) {
+    writeReport(outDir, buildBaseReport("unconfirmed", "results_invalid_shape"));
+    return 0;
+  }
+
+  const targetRevision = expectedRead.data.revision;
+  if (planRevision !== null && targetRevision !== planRevision) {
+    writeReport(outDir, buildBaseReport("unconfirmed", "expected_scope_revision_mismatch"));
+    return 0;
+  }
+  if (resultsHeaderRevision !== null && resultsHeaderRevision !== targetRevision) {
+    writeReport(outDir, buildBaseReport("unconfirmed", "results_revision_mismatch"));
+    return 0;
+  }
+
+  // Prepare reconcile input file with exact bigint serialization
   const reconcileInputPath = join(outDir, "reconcile.input.json");
   writeFileSync(
     reconcileInputPath,
-    JSON.stringify({ obligations: planObs, results: resultEntries }, null, 2) + "\n",
+    serializeExactJson({ obligations: planObs, results: resultEntries }) + "\n",
     "utf8",
   );
 
@@ -189,14 +521,45 @@ function main() {
   if (cliRes.stderr) {
     writeFileSync(join(outDir, "reconcile.stderr.txt"), cliRes.stderr, "utf8");
   }
-  const reconcileReport = cliRes.status === 0 && cliRes.stdout ? JSON.parse(cliRes.stdout) : null;
 
-  // Bidirectional comparisons against independent expected scope
-  const expectedObs = Array.isArray(expectedRead.data?.obligations)
-    ? expectedRead.data.obligations
-    : [];
-  const targetRevision = expectedRead.data?.revision ?? planRevision;
+  if (cliRes.status !== 0) {
+    writeReport(
+      outDir,
+      buildBaseReport("error", "reconcile_cli_failed", {
+        command: command.join(" "),
+        reconcile_exit_code: cliRes.status,
+      }),
+    );
+    process.stderr.write(
+      `acceptance: reconcile CLI failed with exit code ${cliRes.status}\n`,
+    );
+    return 1;
+  }
 
+  let reconcileReport = null;
+  try {
+    reconcileReport = parseExactJsonBytes(Buffer.from(cliRes.stdout ?? "", "utf8"));
+  } catch {
+    reconcileReport = null;
+  }
+  if (
+    !isPlainObject(reconcileReport) ||
+    reconcileReport.mode !== "reconcile" ||
+    (reconcileReport.list_completeness !== "Complete" &&
+      reconcileReport.list_completeness !== "Incomplete")
+  ) {
+    writeReport(
+      outDir,
+      buildBaseReport("error", "reconcile_report_invalid", {
+        command: command.join(" "),
+        reconcile_exit_code: cliRes.status,
+      }),
+    );
+    process.stderr.write("acceptance: reconcile CLI returned an invalid report\n");
+    return 1;
+  }
+
+  // Bidirectional comparisons against independent expected scope using exact bigint values
   const expectedById = indexById(expectedObs);
   const planById = indexById(planObs);
 
@@ -230,7 +593,7 @@ function main() {
   const currentResults = [];
   const staleResults = [];
   for (const res of resultEntries) {
-    if (targetRevision !== null && res.revision !== targetRevision) {
+    if (res.revision !== targetRevision) {
       staleResults.push(res);
     } else {
       currentResults.push(res);
@@ -253,55 +616,40 @@ function main() {
     }
   }
 
-  if (scopeStatus === "confirmed") {
-    if (missingFromPlan.length > 0 || missingFromResults.length > 0 || planParameterMismatches.length > 0) {
-      scopeStatus = "gap_detected";
-      scopeReason =
-        missingFromPlan.length > 0 && missingFromResults.length > 0
-          ? "missing_from_plan_and_results"
-          : missingFromPlan.length > 0
-            ? "missing_from_plan"
-            : missingFromResults.length > 0
-              ? "missing_from_results"
-              : "plan_parameter_mismatch";
-    }
+  let scopeStatus = "confirmed";
+  let scopeReason = "scope_matches_expected";
+  if (
+    missingFromPlan.length > 0 ||
+    missingFromResults.length > 0 ||
+    planParameterMismatches.length > 0
+  ) {
+    scopeStatus = "gap_detected";
+    scopeReason =
+      missingFromPlan.length > 0 && missingFromResults.length > 0
+        ? "missing_from_plan_and_results"
+        : missingFromPlan.length > 0
+          ? "missing_from_plan"
+          : missingFromResults.length > 0
+            ? "missing_from_results"
+            : "plan_parameter_mismatch";
   }
 
-  const limitations = [
-    "Scope verdict is limited strictly to the provided independent expected scope.",
-    "Full Discovery pipeline and action authorization are out of scope for PR-003.",
-    ...(expectedRead.data?.limitations ?? []),
-    ...(planRead.data?.limitations ?? []),
-    ...(resultsRead.data?.limitations ?? []),
-  ];
-
-  const report = {
-    mode: "acceptance",
-    cli_version: cliVersion,
-    command: command.join(" "),
-    reconcile_exit_code: cliRes.status,
-    reconcile_list_completeness: reconcileReport?.list_completeness ?? null,
-    scope_status: scopeStatus,
-    scope_reason: scopeReason,
-    sources: sourceMeta,
-    bidirectional_diff: {
-      missing_from_plan: missingFromPlan,
-      extra_in_plan: extraInPlan,
-      plan_parameter_mismatches: planParameterMismatches,
-      missing_from_results: missingFromResults,
-      extra_in_results: extraInResults,
-    },
-    current_results: currentResults,
-    stale_results: staleResults,
-    limitations,
-    decision: null,
-  };
-
-  writeFileSync(join(outDir, "report.json"), JSON.stringify(report, null, 2) + "\n", "utf8");
-  writeFileSync(
-    join(outDir, "status.txt"),
-    `scope_status=${scopeStatus}\nscope_reason=${scopeReason}\nreconcile_list_completeness=${report.reconcile_list_completeness ?? "none"}\n`,
-    "utf8",
+  writeReport(
+    outDir,
+    buildBaseReport(scopeStatus, scopeReason, {
+      command: command.join(" "),
+      reconcile_exit_code: cliRes.status,
+      reconcile_list_completeness: reconcileReport.list_completeness,
+      bidirectional_diff: {
+        missing_from_plan: missingFromPlan,
+        extra_in_plan: extraInPlan,
+        plan_parameter_mismatches: planParameterMismatches,
+        missing_from_results: missingFromResults,
+        extra_in_results: extraInResults,
+      },
+      current_results: currentResults,
+      stale_results: staleResults,
+    }),
   );
   return 0;
 }

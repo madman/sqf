@@ -44,6 +44,7 @@ function getHeadSha() {
 }
 
 function writeBuildManifest(outDir, { sha, tgzPath, tgzSha, mode = "standard", runId = "1001", attempt = "1", selfCheck = "passed" }) {
+  mkdirSync(outDir, { recursive: true });
   const manifest = {
     schema_version: 1,
     repository: "madman/sqf",
@@ -77,7 +78,8 @@ test("Workflow static policy: reporting-only pull_request + workflow_dispatch, p
   assert.match(yml, /sparse-checkout:/);
   assert.match(yml, /test ! -e control\/ci\/pilot\/expectations\.json/);
   assert.match(yml, /--inputs control\/ci\/pilot\/inputs\.json/);
-  assert.match(yml, /GITHUB_WORKFLOW_SHA:/);
+  assert.match(yml, /GITHUB_WORKFLOW_SHA:\s*\$\{\{\s*github\.workflow_sha\s*\}\}/);
+  assert.match(yml, /GITHUB_SHA:\s*\$\{\{\s*github\.sha\s*\}\}/);
   assert.match(yml, /CONTROL_SHA:/);
   assert.doesNotMatch(yml, /\bsecrets\./);
 
@@ -269,11 +271,12 @@ test("B6.2-01 & B6.2-02: end-to-end CI-01, CI-04, CI-05, CI-06, CI-07, CI-08 on 
       "--expected-tgz-sha256", tgzInfo.sha256,
     ], { encoding: "utf8" });
     assert.equal(execRes06.status, 0, execRes06.stderr);
+    const bmCi06 = writeBuildManifest(join(tmp, "bm-ci06"), { sha, tgzPath, tgzSha: tgzInfo.sha256, mode: "ci06_stop_after_b03", runId: "2001", attempt: "1" });
     const verifyCi06 = join(tmp, "verify-ci06");
     const verifyRes06 = spawnSync(process.execPath, [
       VERIFY_SCRIPT,
       "--expectations", EXPECTATIONS,
-      "--build-manifest", buildManifestPath,
+      "--build-manifest", bmCi06,
       "--exec-dir", execCi06,
       "--out-dir", verifyCi06,
       "--expected-candidate-sha", sha,
@@ -301,7 +304,7 @@ test("B6.2-01 & B6.2-02: end-to-end CI-01, CI-04, CI-05, CI-06, CI-07, CI-08 on 
     const vRes06Bad = spawnSync(process.execPath, [
       VERIFY_SCRIPT,
       "--expectations", EXPECTATIONS,
-      "--build-manifest", buildManifestPath,
+      "--build-manifest", bmCi06,
       "--exec-dir", execCi06Bad,
       "--out-dir", verifyCi06Bad,
       "--expected-candidate-sha", sha,
@@ -403,10 +406,11 @@ test("B6.2-01 & B6.2-02: end-to-end CI-01, CI-04, CI-05, CI-06, CI-07, CI-08 on 
     assert.equal(JSON.parse(readFileSync(join(verifyCi05OnStd, "report.json"), "utf8")).experiment_status, "failed");
 
     // B6.3 review #2: real CI-05 run records foreign_tgz_check.rejected=true AND stale R156 -> passed
+    const bmCi05 = writeBuildManifest(join(tmp, "bm-ci05"), { sha, tgzPath, tgzSha: tgzInfo.sha256, mode: "ci05_stale_and_foreign", runId: "2001", attempt: "1" });
     const execCi05Real = join(tmp, "exec-ci05-real");
     const execRes05Real = spawnSync(process.execPath, [
       EXEC_SCRIPT,
-      "--build-manifest", buildManifestPath,
+      "--build-manifest", bmCi05,
       "--tgz", tgzPath,
       "--inputs", INPUTS_ONLY,
       "--out-dir", execCi05Real,
@@ -420,7 +424,7 @@ test("B6.2-01 & B6.2-02: end-to-end CI-01, CI-04, CI-05, CI-06, CI-07, CI-08 on 
     const vCi05Real = spawnSync(process.execPath, [
       VERIFY_SCRIPT,
       "--expectations", EXPECTATIONS,
-      "--build-manifest", buildManifestPath,
+      "--build-manifest", bmCi05,
       "--exec-dir", execCi05Real,
       "--out-dir", verifyCi05Real,
       "--expected-candidate-sha", sha,
@@ -434,6 +438,84 @@ test("B6.2-01 & B6.2-02: end-to-end CI-01, CI-04, CI-05, CI-06, CI-07, CI-08 on 
     assert.equal(repCi05Real.experiment_status, "passed");
     assert.equal(repCi05Real.foreign_tgz_check.rejected, true);
     assert.equal(repCi05Real.foreign_tgz_check.reason, "tgz_sha256_mismatch");
+
+    // B6.4 #3: equal foreign_sha256 === expected_sha256 MUST fail CI-05
+    const execCi05Equal = join(tmp, "exec-ci05-equal");
+    cpSync(execCi05Real, execCi05Equal, { recursive: true });
+    const m05Path = join(execCi05Equal, "manifest.json");
+    const m05 = JSON.parse(readFileSync(m05Path, "utf8"));
+    m05.foreign_tgz_check.foreign_sha256 = m05.foreign_tgz_check.expected_sha256;
+    writeFileSync(m05Path, JSON.stringify(m05, null, 2) + "\n", "utf8");
+    const verifyCi05Equal = join(tmp, "verify-ci05-equal");
+    const vCi05Equal = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", EXPECTATIONS,
+      "--build-manifest", bmCi05,
+      "--exec-dir", execCi05Equal,
+      "--out-dir", verifyCi05Equal,
+      "--expected-candidate-sha", sha,
+      "--expected-tgz-sha256", tgzInfo.sha256,
+      "--expected-run-id", "2001",
+      "--expected-attempt", "1",
+      "--mode", "ci05_stale_and_foreign",
+    ], { encoding: "utf8" });
+    assert.equal(vCi05Equal.status, 1);
+    assert.equal(JSON.parse(readFileSync(join(verifyCi05Equal, "report.json"), "utf8")).experiment_status, "failed");
+
+    // B6.4 #2: copying observations/B01..B09 into observations-repeat/ with only scenario renamed MUST be rejected
+    const execCopiedRepeat = join(tmp, "exec-copied-repeat");
+    cpSync(execDir1, execCopiedRepeat, { recursive: true });
+    for (let i = 1; i <= 9; i += 1) {
+      const id = `B0${i}`;
+      const src = JSON.parse(readFileSync(join(execCopiedRepeat, "observations", `${id}.json`), "utf8"));
+      src.scenario = "demo_repeat";
+      writeFileSync(join(execCopiedRepeat, "observations-repeat", `${id}.json`), JSON.stringify(src, null, 2) + "\n", "utf8");
+    }
+    const verifyCopiedRepeat = join(tmp, "verify-copied-repeat");
+    const vCopiedRepeat = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", EXPECTATIONS,
+      "--build-manifest", buildManifestPath,
+      "--exec-dir", execCopiedRepeat,
+      "--out-dir", verifyCopiedRepeat,
+      "--expected-candidate-sha", sha,
+      "--expected-tgz-sha256", tgzInfo.sha256,
+      "--expected-run-id", "2001",
+      "--expected-attempt", "1",
+      "--mode", "standard",
+    ], { encoding: "utf8" });
+    assert.equal(vCopiedRepeat.status, 1);
+    const repCopiedRepeat = JSON.parse(readFileSync(join(verifyCopiedRepeat, "report.json"), "utf8"));
+    assert.equal(repCopiedRepeat.repeat_check.status, "invalid_provenance");
+    assert.equal(repCopiedRepeat.evidence_usable, false);
+    assert.equal(repCopiedRepeat.experiment_status, "failed");
+
+    // B6.4 #1: tampered build-manifest run_id/attempt MUST fail BOTH standard AND ci08_skip_execution
+    const badBmPath = join(tmp, "build-manifest-bad.json");
+    const badBm = JSON.parse(readFileSync(buildManifestPath, "utf8"));
+    badBm.run_id = "123";
+    badBm.attempt = "77";
+    writeFileSync(badBmPath, JSON.stringify(badBm, null, 2) + "\n", "utf8");
+    for (const [m, skipped] of [["standard", "false"], ["ci08_skip_execution", "true"]]) {
+      const vDir = join(tmp, `verify-bad-bm-${m}`);
+      const vr = spawnSync(process.execPath, [
+        VERIFY_SCRIPT,
+        "--expectations", EXPECTATIONS,
+        "--build-manifest", badBmPath,
+        ...(skipped === "false" ? ["--exec-dir", execDir1] : []),
+        "--out-dir", vDir,
+        "--expected-candidate-sha", sha,
+        "--expected-tgz-sha256", tgzInfo.sha256,
+        "--expected-run-id", "2001",
+        "--expected-attempt", "1",
+        "--mode", m,
+        "--execution-skipped", skipped,
+      ], { encoding: "utf8" });
+      assert.equal(vr.status, 1, `Expected exit 1 for tampered build-manifest in ${m}`);
+      const rr = JSON.parse(readFileSync(join(vDir, "report.json"), "utf8"));
+      assert.equal(rr.experiment_status, "failed", m);
+      assert.equal(rr.evidence_usable, false, m);
+    }
 
     // CI-07: Tampering one captured response in attempt 2 exposes mismatch while attempt 1 stays intact
     const execAttempt2 = join(tmp, "exec-2");
@@ -464,11 +546,12 @@ test("B6.2-01 & B6.2-02: end-to-end CI-01, CI-04, CI-05, CI-06, CI-07, CI-08 on 
     assert.equal(JSON.parse(readFileSync(join(verifyDir1, "report.json"), "utf8")).candidate_behavior, "matches_expected");
 
     // CI-08: Execution skipped
+    const bmCi08 = writeBuildManifest(join(tmp, "bm-ci08"), { sha, tgzPath, tgzSha: tgzInfo.sha256, mode: "ci08_skip_execution", runId: "2001", attempt: "1" });
     const verifyCi08 = join(tmp, "verify-ci08");
     const vRes08 = spawnSync(process.execPath, [
       VERIFY_SCRIPT,
       "--expectations", EXPECTATIONS,
-      "--build-manifest", buildManifestPath,
+      "--build-manifest", bmCi08,
       "--out-dir", verifyCi08,
       "--expected-candidate-sha", sha,
       "--expected-tgz-sha256", tgzInfo.sha256,

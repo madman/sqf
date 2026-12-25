@@ -106,7 +106,8 @@ jobs:
         env:
           CANDIDATE_SHA: ${{ env.CANDIDATE_REF }}
           PILOT_MODE: ${{ env.RESOLVED_MODE }}
-          GITHUB_WORKFLOW_SHA: ${{ github.sha }}
+          GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          GITHUB_SHA: ${{ github.sha }}
           CONTROL_SHA: ${{ env.CONTROL_REF }}
           RUN_ID: ${{ github.run_id }}
           ATTEMPT: ${{ github.run_attempt }}
@@ -119,6 +120,7 @@ jobs:
             --mode "$PILOT_MODE" \
             --repository "$REPOSITORY" \
             --github-workflow-sha "$GITHUB_WORKFLOW_SHA" \
+            --github-sha "$GITHUB_SHA" \
             --control-sha "$CONTROL_SHA" \
             --baseline-sha "$CONTROL_SHA" \
             --verifier-sha "$CONTROL_SHA" \

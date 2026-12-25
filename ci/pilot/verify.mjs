@@ -9,6 +9,7 @@ import {
   isPlainObject,
   parseExactJsonBytes,
   serializeExactJson,
+  SHA256_RE,
   sha256Bytes,
 } from "./json.mjs";
 
@@ -587,6 +588,24 @@ function main() {
   if (expectedTgzSha && actualTgzSha && expectedTgzSha !== actualTgzSha) {
     bindingIssues.push(`tgz_sha256_mismatch:expected=${expectedTgzSha}:actual=${actualTgzSha}`);
   }
+  // B6.4 #1: Independently validate Build manifest even when Execution is skipped (CI-08)
+  if (buildManifest) {
+    if (typeof buildManifest.mode === "string" && buildManifest.mode !== mode) {
+      bindingIssues.push(`build_mode_mismatch:expected=${mode}:actual=${buildManifest.mode}`);
+    }
+    if (args["expected-candidate-sha"] && buildManifest.actual_candidate_sha !== args["expected-candidate-sha"]) {
+      bindingIssues.push(`build_candidate_sha_mismatch:expected=${args["expected-candidate-sha"]}:actual=${buildManifest.actual_candidate_sha ?? "null"}`);
+    }
+    if (args["expected-run-id"] && String(buildManifest.run_id) !== String(args["expected-run-id"])) {
+      bindingIssues.push(`build_run_id_mismatch:expected=${args["expected-run-id"]}:actual=${buildManifest.run_id ?? "null"}`);
+    }
+    if (args["expected-attempt"] && String(buildManifest.attempt) !== String(args["expected-attempt"])) {
+      bindingIssues.push(`build_attempt_mismatch:expected=${args["expected-attempt"]}:actual=${buildManifest.attempt ?? "null"}`);
+    }
+    if (args["expected-tgz-sha256"] && buildManifest.package && buildManifest.package.sha256 !== args["expected-tgz-sha256"]) {
+      bindingIssues.push(`build_tgz_sha256_mismatch:expected=${args["expected-tgz-sha256"]}:actual=${buildManifest.package.sha256 ?? "null"}`);
+    }
+  }
   if (execManifest && typeof execManifest.mode === "string" && execManifest.mode !== mode) {
     bindingIssues.push(`mode_mismatch:expected=${mode}:actual=${execManifest.mode}`);
   }
@@ -770,7 +789,10 @@ function main() {
     }
   }
 
-  // 2. Repeat byte-equality check for B01-B09 WITH full provenance, duplicate & extra ID checks
+  const primaryCliRunId = execManifest && isNonEmptyString(execManifest.primary_cli_run_id) ? execManifest.primary_cli_run_id : null;
+  const repeatCliRunId = execManifest && isNonEmptyString(execManifest.repeat_cli_run_id) ? execManifest.repeat_cli_run_id : null;
+
+  // 2. Repeat byte-equality check for B01-B09 WITH full provenance, distinct CLI run IDs, duplicate & extra ID checks
   const repeatMismatches = [];
   const repeatDuplicateIds = [];
   const repeatExtraIds = [];
@@ -779,6 +801,11 @@ function main() {
   if (executionSkipped || repeatLoad.records.length === 0) {
     repeatStatus = "not_available";
   } else {
+    if (!primaryCliRunId || !repeatCliRunId) {
+      repeatBindingIssues.push("repeat_missing_cli_run_id");
+    } else if (primaryCliRunId === repeatCliRunId) {
+      repeatBindingIssues.push("repeat_cli_run_id_not_distinct");
+    }
     for (const pe of repeatLoad.parseErrors) {
       repeatBindingIssues.push(`repeat_corrupt_file:${pe.file}`);
     }
@@ -813,6 +840,15 @@ function main() {
       const second = secondList[0];
       if (second.scenario !== "demo_repeat") {
         repeatBindingIssues.push(`repeat:${tc.id}:invalid_scenario:${second.scenario ?? "null"}`);
+      }
+      if (primaryCliRunId && first.cli_run_id !== primaryCliRunId) {
+        repeatBindingIssues.push(`primary:${tc.id}:cli_run_id_mismatch:${first.cli_run_id ?? "null"}`);
+      }
+      if (repeatCliRunId && second.cli_run_id !== repeatCliRunId) {
+        repeatBindingIssues.push(`repeat:${tc.id}:cli_run_id_mismatch:${second.cli_run_id ?? "null"}`);
+      }
+      if (first.cli_run_id && second.cli_run_id && first.cli_run_id === second.cli_run_id) {
+        repeatBindingIssues.push(`repeat:${tc.id}:cli_run_id_reused_from_primary`);
       }
       const bIssues = validateBinding(second, { ...baseBinding, input_sha256: expectedInputSha });
       if (bIssues.length > 0) {
@@ -1001,13 +1037,21 @@ function main() {
   }
 
   const foreignTgzCheck = execManifest?.foreign_tgz_check ?? null;
-  const foreignTgzRejected =
-    Boolean(
-      foreignTgzCheck &&
-        foreignTgzCheck.attempted === true &&
-        foreignTgzCheck.rejected === true &&
-        foreignTgzCheck.reason === "tgz_sha256_mismatch",
-    );
+  const targetExpectedTgzSha = expectedTgzSha ?? actualTgzSha;
+  const foreignTgzRejected = Boolean(
+    foreignTgzCheck &&
+      foreignTgzCheck.attempted === true &&
+      foreignTgzCheck.rejected === true &&
+      foreignTgzCheck.gate_status === "digest_mismatch" &&
+      foreignTgzCheck.reason === "tgz_sha256_mismatch" &&
+      typeof foreignTgzCheck.expected_sha256 === "string" &&
+      SHA256_RE.test(foreignTgzCheck.expected_sha256) &&
+      typeof foreignTgzCheck.foreign_sha256 === "string" &&
+      SHA256_RE.test(foreignTgzCheck.foreign_sha256) &&
+      targetExpectedTgzSha !== null &&
+      foreignTgzCheck.expected_sha256 === targetExpectedTgzSha &&
+      foreignTgzCheck.foreign_sha256 !== foreignTgzCheck.expected_sha256,
+  );
 
   let experimentStatus = "inconclusive";
   if (bindingIssues.length > 0 || conflictingRecords.length > 0) {
@@ -1067,8 +1111,11 @@ function main() {
       requested_candidate_sha: expectedCandidateSha,
       actual_candidate_sha: actualCandidateSha,
       github_workflow_sha: buildManifest?.github_workflow_sha ?? execManifest?.github_workflow_sha ?? null,
+      github_sha: buildManifest?.github_sha ?? execManifest?.github_sha ?? null,
       workflow_sha: buildManifest?.workflow_sha ?? execManifest?.workflow_sha ?? null,
       control_sha: buildManifest?.control_sha ?? execManifest?.control_sha ?? null,
+      primary_cli_run_id: primaryCliRunId,
+      repeat_cli_run_id: repeatCliRunId,
       baseline_sha: buildManifest?.baseline_sha ?? execManifest?.baseline_sha ?? null,
       verifier_sha: buildManifest?.verifier_sha ?? execManifest?.verifier_sha ?? null,
       expected_tgz_sha256: expectedTgzSha,

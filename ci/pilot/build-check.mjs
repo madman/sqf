@@ -54,6 +54,7 @@ function parseArgs(argv) {
       token === "--repository" ||
       token === "--workflow-sha" ||
       token === "--github-workflow-sha" ||
+      token === "--github-sha" ||
       token === "--control-sha" ||
       token === "--baseline-sha" ||
       token === "--verifier-sha" ||
@@ -321,6 +322,7 @@ function main() {
     actual_candidate_sha: actualHead,
     workflow_sha: args["github-workflow-sha"] ?? args["workflow-sha"] ?? null,
     github_workflow_sha: args["github-workflow-sha"] ?? args["workflow-sha"] ?? null,
+    github_sha: args["github-sha"] ?? null,
     control_sha: args["control-sha"] ?? args["workflow-sha"] ?? null,
     baseline_sha: args["baseline-sha"] ?? null,
     verifier_sha: args["verifier-sha"] ?? null,

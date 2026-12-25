@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -280,6 +281,7 @@ function makeObservationBase({
   caseId,
   runId,
   attempt,
+  cliRunId,
   action,
   inputSha256,
 }) {
@@ -292,6 +294,7 @@ function makeObservationBase({
     case_id: caseId,
     run_id: runId,
     attempt,
+    cli_run_id: cliRunId,
     action,
     input_sha256: inputSha256,
   };
@@ -331,6 +334,8 @@ function buildManifest({
   mode,
   runId,
   attempt,
+  primaryCliRunId,
+  repeatCliRunId,
   inputSetVersion,
   buildManifest,
   candidateSha,
@@ -351,11 +356,14 @@ function buildManifest({
     mode,
     run_id: runId,
     attempt,
+    primary_cli_run_id: primaryCliRunId ?? null,
+    repeat_cli_run_id: repeatCliRunId ?? null,
     input_set_version: inputSetVersion,
     repository: buildManifest?.repository ?? "madman/sqf",
     requested_candidate_sha: buildManifest?.requested_candidate_sha ?? null,
     actual_candidate_sha: candidateSha,
     github_workflow_sha: buildManifest?.github_workflow_sha ?? buildManifest?.workflow_sha ?? null,
+    github_sha: buildManifest?.github_sha ?? null,
     workflow_sha: buildManifest?.workflow_sha ?? null,
     control_sha: buildManifest?.control_sha ?? buildManifest?.workflow_sha ?? null,
     baseline_sha: buildManifest?.baseline_sha ?? null,
@@ -422,6 +430,8 @@ function main() {
 
   const startedAt = new Date().toISOString();
   const commands = [];
+  const primaryCliRunId = randomUUID();
+  const repeatCliRunId = randomUUID();
 
   const gate = verifyArtifactGate(tgzPath, expectedTgzSha);
   let execStatus = gate.ok ? "ok" : gate.status;
@@ -444,6 +454,7 @@ function main() {
           caseId: tc.id,
           runId,
           attempt,
+          cliRunId: primaryCliRunId,
           action: "demo",
           inputSha256: sha256Bytes(payloadBytes),
         }),
@@ -467,6 +478,8 @@ function main() {
           mode,
           runId,
           attempt,
+          primaryCliRunId,
+          repeatCliRunId: null,
           inputSetVersion,
           buildManifest: buildManifestObj,
           candidateSha,
@@ -547,6 +560,7 @@ function main() {
         caseId: tc.id,
         runId,
         attempt,
+        cliRunId: primaryCliRunId,
         action: "demo",
         inputSha256: sha256Bytes(payloadBytes),
       });
@@ -598,6 +612,7 @@ function main() {
           caseId: tc.id,
           runId,
           attempt,
+          cliRunId: repeatCliRunId,
           action: "demo",
           inputSha256: sha256Bytes(payloadBytes),
         });
@@ -623,6 +638,7 @@ function main() {
         caseId: rc.id,
         runId,
         attempt,
+        cliRunId: primaryCliRunId,
         action: "reconcile",
         inputSha256: sha256Bytes(payloadBytes),
       });
@@ -670,6 +686,7 @@ function main() {
         caseId: ac.id,
         runId,
         attempt,
+        cliRunId: primaryCliRunId,
         action: "acceptance-reconcile",
         inputSha256: sha256Bytes(payloadBytes),
       });
@@ -716,6 +733,8 @@ function main() {
         mode,
         runId,
         attempt,
+        primaryCliRunId,
+        repeatCliRunId: execStatus === "partial" ? null : repeatCliRunId,
         inputSetVersion,
         buildManifest: buildManifestObj,
         candidateSha,

@@ -62,3 +62,13 @@
 | CI-05 (`ci05_stale_and_foreign`) | [51835492044](https://github.com/madman/sqf/actions/runs/51835492044) | `passed` / `matches_expected` | `foreign_tgz_rejected=true`, `evidence_usable=true`, `distinct_cli_ids=true`, `binding_issues=[]`, `decision=null` |
 | CI-06 (`ci06_stop_after_b03`) | [51835495845](https://github.com/madman/sqf/actions/runs/51835495845) | `passed` / `incomplete` | `evidence_usable=false`, `expectations_visible=false`, `binding_issues=[]`, `decision=null` |
 | CI-08 (`ci08_skip_execution`) | [51835499536](https://github.com/madman/sqf/actions/runs/51835499536) | `passed` / `not_observed` | `evidence_usable=false`, `github_workflow_sha=c292ab8`, `binding_issues=[]`, `decision=null` |
+
+### Зовнішній запис звірки відсутнього запуску (CI-08, B6.6)
+
+- **Ідентифікатор очікування:** `EXP-CI08-MISSING-RUN-01`
+- **Очікуваний кандидат:** `cb2c0a01c4cdc263851e0960b082b5b4204e5354aff1ee2160cc92b55f007bd0` (на ревізії workflow `c292ab8`)
+- **Очікуваний сценарій (ознака відмінності від фактичних запусків):** `mode=ci02_boundary` (окремий запуск, який **навмисно не стартував** у фінальній серії; фактично стартували лише 5 режимів: `standard`, `ci04_scope_gap`, `ci05_stale_and_foreign`, `ci06_stop_after_b03`, `ci08_skip_execution`)
+- **Часовий інтервал звірки:** `2026-12-25T19:19:00Z` – `2026-12-25T19:27:20Z` (UTC)
+- **Хто і коли звірив Actions:** виконавець за дорученням власника (`madman`), `2026-12-25T19:27:20Z` через `gh run list --workflow sqf-pilot.yml --limit 20`
+- **Фактично знайдені запуски у вікні (5 із 6 очікуваних):** `51835484084` (`19:19:47Z`), `51835487844` (`19:19:49Z`), `51835492044` (`19:19:51Z`), `51835495845` (`19:19:53Z`), `51835499536` (`19:19:55Z`).
+- **Результат звірки:** запуск `EXP-CI08-MISSING-RUN-01` (`mode=ci02_boundary` на `c292ab8`) **не знайдено** (`missing_run`, run ID відсутній). Підтверджено зовнішнє виявлення відсутнього запуску поза самим workflow.

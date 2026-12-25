@@ -212,6 +212,9 @@ function evaluateDelivery(
   let buildStatus: string | null = null;
   let buildSelfCheckStatus: string | null = null;
   let buildPackageSha: string | null = null;
+  let buildGithubSha: string | null = null;
+  let buildGithubWorkflowSha: string | null = null;
+  let buildWorkflowSha: string | null = null;
 
   const buildFile = delivery.files.get("build/build-manifest.json");
   if (buildFile !== undefined) {
@@ -239,8 +242,12 @@ function evaluateDelivery(
       checkStringField(buildObj, "run_id", runId, "run_id_mismatch", bag);
       checkStringField(buildObj, "attempt", runControl.attempt, "attempt_mismatch", bag);
 
-      // Keep github_sha and github_workflow_sha separate from candidate head; validate presence only.
-      if (getString(buildObj, "github_sha") === null || getString(buildObj, "github_workflow_sha") === null) {
+      // Keep github_sha and github_workflow_sha separate from candidate head; validate presence
+      // and cross-check across the three documents later.
+      buildGithubSha = getString(buildObj, "github_sha");
+      buildGithubWorkflowSha = getString(buildObj, "github_workflow_sha");
+      buildWorkflowSha = getString(buildObj, "workflow_sha");
+      if (buildGithubSha === null || buildGithubWorkflowSha === null) {
         bag.invalidCodes.add("schema_invalid");
       }
 
@@ -274,6 +281,9 @@ function evaluateDelivery(
   // 3. Parse and cross-check observations/manifest.json
   let obsManifestObj: JsonObject | null = null;
   let obsManifestRunId: string | null = null;
+  let obsGithubSha: string | null = null;
+  let obsGithubWorkflowSha: string | null = null;
+  let obsWorkflowSha: string | null = null;
   let primaryCliRunId: string | null = null;
   let repeatCliRunId: string | null = null;
   let obsExpectedTgzSha: string | null = null;
@@ -331,10 +341,10 @@ function evaluateDelivery(
       checkStringField(obsManifestObj, "run_id", runId, "run_id_mismatch", bag);
       checkStringField(obsManifestObj, "attempt", runControl.attempt, "attempt_mismatch", bag);
 
-      if (
-        getString(obsManifestObj, "github_sha") === null ||
-        getString(obsManifestObj, "github_workflow_sha") === null
-      ) {
+      obsGithubSha = getString(obsManifestObj, "github_sha");
+      obsGithubWorkflowSha = getString(obsManifestObj, "github_workflow_sha");
+      obsWorkflowSha = getString(obsManifestObj, "workflow_sha");
+      if (obsGithubSha === null || obsGithubWorkflowSha === null) {
         bag.invalidCodes.add("schema_invalid");
       }
 
@@ -374,6 +384,9 @@ function evaluateDelivery(
   let reportMissingIds: string[] | null = null;
   let reportPrimaryCliRunId: string | null = null;
   let reportRepeatCliRunId: string | null = null;
+  let reportGithubSha: string | null = null;
+  let reportGithubWorkflowSha: string | null = null;
+  let reportWorkflowSha: string | null = null;
 
   const reportFile = delivery.files.get("report/report.json");
   if (reportFile !== undefined) {
@@ -434,10 +447,10 @@ function evaluateDelivery(
         checkStringField(bindingRaw, "run_id", runId, "run_id_mismatch", bag);
         checkStringField(bindingRaw, "attempt", runControl.attempt, "attempt_mismatch", bag);
 
-        if (
-          getString(bindingRaw, "github_sha") === null ||
-          getString(bindingRaw, "github_workflow_sha") === null
-        ) {
+        reportGithubSha = getString(bindingRaw, "github_sha");
+        reportGithubWorkflowSha = getString(bindingRaw, "github_workflow_sha");
+        reportWorkflowSha = getString(bindingRaw, "workflow_sha");
+        if (reportGithubSha === null || reportGithubWorkflowSha === null) {
           bag.invalidCodes.add("schema_invalid");
         }
 
@@ -476,13 +489,44 @@ function evaluateDelivery(
     }
   }
 
+  // 4b. Cross-check workflow / github SHAs across documents (independent of candidate_sha/head).
+  // Skip when observations/manifest belongs to a foreign run_id to avoid spurious secondary codes.
+  const obsBelongsToRun = obsManifestObj !== null && obsManifestRunId === runId;
+  const checkCrossDocSha = (values: readonly (string | null)[], code: string): void => {
+    const present = values.filter((v): v is string => v !== null);
+    if (present.length >= 2 && new Set(present).size > 1) {
+      bag.invalidCodes.add(code);
+    }
+  };
+  checkCrossDocSha(
+    [buildGithubSha, obsBelongsToRun ? obsGithubSha : null, reportGithubSha],
+    "github_sha_mismatch",
+  );
+  checkCrossDocSha(
+    [buildGithubWorkflowSha, obsBelongsToRun ? obsGithubWorkflowSha : null, reportGithubWorkflowSha],
+    "workflow_sha_mismatch",
+  );
+  checkCrossDocSha(
+    [buildWorkflowSha, obsBelongsToRun ? obsWorkflowSha : null, reportWorkflowSha],
+    "workflow_sha_mismatch",
+  );
+
   // 5. Parse and validate primary observations
+  interface DemoRecordCheck {
+    readonly ok: boolean;
+    readonly inputSha: string;
+    readonly tgzSha: string | null;
+    readonly exitCode: bigint | null;
+    readonly stdoutTruncated: boolean | null;
+  }
+
   let demoRecords = 0;
   let demoExecuted = 0;
   let reconcileRecords = 0;
   let acceptanceRecords = 0;
   const primarySeenIds = new Set<string>();
   const primaryInputSha = new Map<string, string>();
+  const primaryDemoChecks = new Map<string, DemoRecordCheck>();
   const expectedCliRunId = primaryCliRunId ?? reportPrimaryCliRunId;
   const expectedRecordTgzSha = buildPackageSha ?? expectedTgzSha;
 
@@ -524,15 +568,23 @@ function evaluateDelivery(
         const exitCode = obj.get("exit_code");
         const stdout = obj.get("stdout");
         const stdoutTrunc = getBoolean(obj, "stdout_truncated");
-        if (
+        const recTgzVal = getNullableString(obj, "tgz_sha256");
+        const ok =
           techStatus === "ok" &&
           exitCode === 0n &&
           typeof stdout === "string" &&
           stdout.length > 0 &&
-          stdoutTrunc === false
-        ) {
+          stdoutTrunc === false;
+        if (ok) {
           demoExecuted += 1;
         }
+        primaryDemoChecks.set(caseId, {
+          ok,
+          inputSha,
+          tgzSha: recTgzVal === undefined ? null : recTgzVal,
+          exitCode: typeof exitCode === "bigint" ? exitCode : null,
+          stdoutTruncated: stdoutTrunc,
+        });
       } else if (scenario === "reconcile") {
         reconcileRecords += 1;
       } else if (scenario === "acceptance") {
@@ -576,6 +628,7 @@ function evaluateDelivery(
   // 6. Parse and validate repeat observations
   let repeatRecords = 0;
   const repeatSeenIds = new Set<string>();
+  const repeatDemoChecks = new Map<string, DemoRecordCheck>();
   const expectedRepeatCliRunId = repeatCliRunId ?? reportRepeatCliRunId;
 
   for (const relPath of sortedPaths) {
@@ -604,6 +657,25 @@ function evaluateDelivery(
       } else {
         repeatSeenIds.add(caseId);
       }
+      const techStatus = getString(obj, "technical_status");
+      const exitCode = obj.get("exit_code");
+      const stdout = obj.get("stdout");
+      const stdoutTrunc = getBoolean(obj, "stdout_truncated");
+      const recTgzVal = getNullableString(obj, "tgz_sha256");
+      const ok =
+        techStatus === "ok" &&
+        exitCode === 0n &&
+        typeof stdout === "string" &&
+        stdout.length > 0 &&
+        stdoutTrunc === false;
+      repeatDemoChecks.set(caseId, {
+        ok,
+        inputSha,
+        tgzSha: recTgzVal === undefined ? null : recTgzVal,
+        exitCode: typeof exitCode === "bigint" ? exitCode : null,
+        stdoutTruncated: stdoutTrunc,
+      });
+
       const pSha = primaryInputSha.get(caseId);
       if (pSha !== undefined && pSha !== inputSha) {
         bag.invalidCodes.add("repeat_mismatch");
@@ -639,13 +711,66 @@ function evaluateDelivery(
     }
   }
 
-  // 7. Cross-check received_ids / missing_ids in report.json against actually observed primary records
+  // 6b. For successful builds (non-H2), verify every primary demo record actually executed
+  // and has a matching executed repeat record. Do not hardcode any fixed count.
+  const buildSucceeded = buildStatus === "succeeded" && buildSelfCheckStatus === "passed";
+  let allDemosVerifiedWithRepeat = demoRecords > 0;
+  if (buildSucceeded) {
+    for (const [caseId, pInfo] of primaryDemoChecks.entries()) {
+      if (!pInfo.ok) {
+        bag.invalidCodes.add(`demo_not_executed:${caseId}`);
+        allDemosVerifiedWithRepeat = false;
+      }
+      const rInfo = repeatDemoChecks.get(caseId);
+      if (rInfo === undefined) {
+        bag.missingCodes.add(`repeat_missing:${caseId}`);
+        allDemosVerifiedWithRepeat = false;
+      } else {
+        if (!rInfo.ok) {
+          bag.invalidCodes.add(`repeat_not_executed:${caseId}`);
+          allDemosVerifiedWithRepeat = false;
+        }
+        if (
+          rInfo.inputSha !== pInfo.inputSha ||
+          rInfo.tgzSha !== pInfo.tgzSha ||
+          rInfo.exitCode !== pInfo.exitCode ||
+          rInfo.stdoutTruncated !== pInfo.stdoutTruncated
+        ) {
+          bag.invalidCodes.add("repeat_mismatch");
+          allDemosVerifiedWithRepeat = false;
+        }
+      }
+    }
+    for (const caseId of repeatDemoChecks.keys()) {
+      if (!primaryDemoChecks.has(caseId)) {
+        // Only treat as extra_id if it is not an expected primary ID missing from disk (e.g. I-07).
+        if (!expectedPrimarySet.has(caseId)) {
+          bag.invalidCodes.add("extra_id");
+        }
+        allDemosVerifiedWithRepeat = false;
+      }
+    }
+  }
+
+  // 7. Cross-check received_ids / missing_ids in report.json for uniqueness and bidirectional agreement
   if (reportReceivedIds !== null && reportMissingIds !== null) {
     const reportRecSet = new Set<string>(reportReceivedIds);
     const reportMissSet = new Set<string>(reportMissingIds);
 
+    // Duplicates inside report arrays are internal contradictions (invalid).
+    if (reportRecSet.size !== reportReceivedIds.length || reportMissSet.size !== reportMissingIds.length) {
+      bag.invalidCodes.add("report_disagrees");
+    }
+    // Same ID listed as both received and missing is an internal contradiction (invalid).
     for (const id of reportRecSet) {
-      if (!primarySeenIds.has(id)) {
+      if (reportMissSet.has(id)) {
+        bag.invalidCodes.add("report_disagrees");
+      }
+    }
+    // Disagreements between report and observed files stay in softCodes so a plain
+    // missing file with a stale green report (e.g. I-07) remains 'incomplete', not 'invalid'.
+    for (const id of reportRecSet) {
+      if (!primarySeenIds.has(id) || !expectedPrimarySet.has(id)) {
         bag.softCodes.add("report_disagrees");
       }
     }
@@ -654,11 +779,22 @@ function evaluateDelivery(
         bag.softCodes.add("report_disagrees");
       }
     }
+    for (const id of reportMissSet) {
+      if (!expectedPrimarySet.has(id)) {
+        bag.softCodes.add("report_disagrees");
+      }
+    }
+    for (const id of expectedPrimarySet) {
+      if (!primarySeenIds.has(id) && !reportMissSet.has(id)) {
+        bag.softCodes.add("report_disagrees");
+      }
+    }
   }
 
   // 8. Determine integrity (invalid > incomplete > verified)
+  // A report disagreement without any missing file indicates contradiction, not loss.
   let integrity: IntegrityStatus;
-  if (bag.invalidCodes.size > 0) {
+  if (bag.invalidCodes.size > 0 || (bag.softCodes.size > 0 && bag.missingCodes.size === 0)) {
     integrity = "invalid";
   } else if (bag.missingCodes.size > 0) {
     integrity = "incomplete";
@@ -678,6 +814,8 @@ function evaluateDelivery(
       "candidate_sha_mismatch",
       "control_sha_mismatch",
       "cli_run_id_mismatch",
+      "workflow_sha_mismatch",
+      "github_sha_mismatch",
       "repository_mismatch",
       "mode_mismatch",
       "input_set_version_mismatch",
@@ -689,7 +827,9 @@ function evaluateDelivery(
       }
     }
     if (cause === null) {
-      cause = [...bag.invalidCodes].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))[0] ?? null;
+      const sortedInvalid = [...bag.invalidCodes].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const sortedSoft = [...bag.softCodes].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      cause = sortedInvalid[0] ?? sortedSoft[0] ?? null;
     }
   } else if (integrity === "incomplete") {
     if (bag.missingCodes.has("build_missing")) {
@@ -704,14 +844,16 @@ function evaluateDelivery(
   }
 
   // 10. Determine usable_for_cli, behavior, and issues
-  const buildSucceeded = buildStatus === "succeeded" && buildSelfCheckStatus === "passed";
   const allPrimaryPresent = control.primary_ids.every((id) => primarySeenIds.has(id));
   const usable_for_cli =
     integrity === "verified" &&
+    bag.softCodes.size === 0 &&
     buildSucceeded &&
     reportEvidenceUsable === true &&
     reportCandidateBehavior === "matches_expected" &&
     allPrimaryPresent &&
+    allDemosVerifiedWithRepeat &&
+    demoExecuted === demoRecords &&
     demoExecuted > 0;
 
   let behavior: BehaviorStatus;
@@ -730,6 +872,13 @@ function evaluateDelivery(
     issues = [makeRouteIssue("self_test_failed", "build"), makeRouteIssue("pending", "independent_cli")];
   } else if (integrity === "incomplete" && bag.missingCodes.has("build_missing")) {
     issues = [makeRouteIssue("unknown_cause", "build"), makeRouteIssue("pending", "independent_cli")];
+  } else if (integrity === "incomplete" && buildFailureReason === "self_test_failed") {
+    // Preserve confirmed Build root cause alongside bundle incompleteness (e.g. missing summary.md).
+    issues = [
+      makeRouteIssue("self_test_failed", "build"),
+      makeIntegrityIssue(),
+      makeRouteIssue("pending", "independent_cli"),
+    ];
   } else {
     issues = [makeIntegrityIssue(), makeRouteIssue("pending", "independent_cli")];
   }

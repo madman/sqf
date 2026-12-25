@@ -463,3 +463,89 @@ test("import-ci rejects invalid arguments, unreadable files, duplicate delivery_
     assert.equal(resSym.stdout, "");
   });
 });
+
+test("import-ci B9.3 regressions: report contradictions, duplicates, not_run, no_repeat, and cross-doc workflow SHA mismatch", () => {
+  withTempWorkspace((dir) => {
+    const runWithSelfConsistentControl = (name, mutate) => {
+      const bundleDir = join(dir, name);
+      const runMeta = buildSyntheticH3Bundle(dir, name, "run-2");
+      mutate(bundleDir, runMeta);
+      writeJson(dir, `${name}-control.json`, makeControl({ "run-2": runMeta }, ["run-2"]));
+      writeJson(dir, `${name}-case.json`, {
+        version: "b9.2-v1",
+        task_id: `T-${name}`,
+        deliveries: [{ delivery_id: "D1", run_id: "run-2", attempt: "1", directory: name }],
+      });
+      const res = runImportCi(
+        ["--control", `${name}-control.json`, "--case", `${name}-case.json`],
+        dir,
+      );
+      assert.equal(res.status, 0, res.stderr);
+      return JSON.parse(res.stdout).steps[0];
+    };
+
+    // P1-01a: contradiction (B01 in both received_ids and missing_ids)
+    const sContra = runWithSelfConsistentControl("contradiction", (bDir, runMeta) => {
+      const repPath = join(bDir, "report/report.json");
+      const rep = JSON.parse(readFileSync(repPath, "utf8"));
+      rep.missing_ids = ["B01"];
+      runMeta.files["report/report.json"] = writeJson(bDir, "report/report.json", rep);
+    });
+    assert.equal(sContra.integrity, "invalid");
+    assert.equal(sContra.usable_for_cli, false);
+    assert.equal(sContra.active_behavior, "unconfirmed");
+    assert.equal(sContra.diagnostics.includes("report_disagrees"), true);
+    assert.equal(sContra.issues.length > 0, true);
+
+    // P1-01b: repeated_id (duplicate B01 in received_ids)
+    const sRepId = runWithSelfConsistentControl("repeated-id", (bDir, runMeta) => {
+      const repPath = join(bDir, "report/report.json");
+      const rep = JSON.parse(readFileSync(repPath, "utf8"));
+      rep.received_ids = ["B01", "B01"];
+      runMeta.files["report/report.json"] = writeJson(bDir, "report/report.json", rep);
+    });
+    assert.equal(sRepId.integrity, "invalid");
+    assert.equal(sRepId.usable_for_cli, false);
+    assert.equal(sRepId.active_behavior, "unconfirmed");
+    assert.equal(sRepId.diagnostics.includes("report_disagrees"), true);
+
+    // P1-02a: not_run (primary demo record not executed)
+    const sNotRun = runWithSelfConsistentControl("not-run", (bDir, runMeta) => {
+      const obsPath = join(bDir, "observations/observations/B01.json");
+      const obs = JSON.parse(readFileSync(obsPath, "utf8"));
+      obs.technical_status = "missing_artifact";
+      obs.exit_code = null;
+      obs.stdout = "";
+      runMeta.files["observations/observations/B01.json"] = writeJson(
+        bDir,
+        "observations/observations/B01.json",
+        obs,
+      );
+    });
+    assert.equal(sNotRun.integrity, "invalid");
+    assert.equal(sNotRun.usable_for_cli, false);
+    assert.equal(sNotRun.active_behavior, "unconfirmed");
+    assert.equal(sNotRun.diagnostics.includes("demo_not_executed:B01"), true);
+
+    // P1-02b: no_repeat (repeat B01 absent from both disk and synthetic control.files)
+    const sNoRep = runWithSelfConsistentControl("no-repeat", (bDir, runMeta) => {
+      rmSync(join(bDir, "observations/observations-repeat/B01.json"));
+      delete runMeta.files["observations/observations-repeat/B01.json"];
+    });
+    assert.equal(sNoRep.integrity, "incomplete");
+    assert.equal(sNoRep.usable_for_cli, false);
+    assert.equal(sNoRep.active_behavior, "unconfirmed");
+    assert.equal(sNoRep.diagnostics.includes("repeat_missing:B01"), true);
+
+    // P2: different_sha (github_workflow_sha diverges across documents)
+    const sDiffSha = runWithSelfConsistentControl("different-sha", (bDir, runMeta) => {
+      const mPath = join(bDir, "observations/manifest.json");
+      const m = JSON.parse(readFileSync(mPath, "utf8"));
+      m.github_workflow_sha = "f".repeat(64);
+      runMeta.files["observations/manifest.json"] = writeJson(bDir, "observations/manifest.json", m);
+    });
+    assert.equal(sDiffSha.integrity, "invalid");
+    assert.equal(sDiffSha.usable_for_cli, false);
+    assert.equal(sDiffSha.diagnostics.includes("workflow_sha_mismatch"), true);
+  });
+});

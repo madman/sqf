@@ -53,3 +53,5 @@ npx --offline --yes --ignore-scripts --package /abs/path/to/sqf-0.1.0.tgz sqf de
 - `engines.node`: `>=24.0.0` (цільова гілка за B-T01–10 — Node.js 24; локальна перевірка виконувалася на **Node.js v26.12.0**, **npm 11.20.0**, macOS)
 - `devDependencies`: `typescript@5.9.3`, `@types/node@24.19.5`
 - Runtime-залежностей: **0**
+
+<!-- B7.2 PR-01 (H1): neutral documentation change for PR verification pilot -->

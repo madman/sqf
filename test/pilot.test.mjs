@@ -15,7 +15,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { inspectTarball } from "../ci/pilot/build-check.mjs";
 import { classifyCliExecution } from "../ci/pilot/execute.mjs";
-import { parseExactJsonBytes, serializeExactJson, sha256File } from "../ci/pilot/json.mjs";
+import { parseExactJsonBytes, serializeExactJson, sha256Bytes, sha256File } from "../ci/pilot/json.mjs";
 import { validateReconcileReportStrict } from "../ci/pilot/verify.mjs";
 
 const ROOT = process.cwd();
@@ -797,4 +797,132 @@ test("B5 regressions & exact int64: validateReconcileReportStrict rejects all fo
   const badCount = structuredClone(validSingle);
   badCount.summary.matched = 2n;
   assert.equal(validateReconcileReportStrict(badCount, [ob], [pass]).ok, false);
+});
+
+test("B7.3: standard self_test_failed surfaces build root cause and separates executed demo count from records", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "sqf-b73-"));
+  try {
+    const sha = "f".repeat(40);
+    const baseSha = "b".repeat(40);
+    const buildDir = join(tmp, "build");
+    const execDir = join(tmp, "exec");
+    const obsDir = join(execDir, "observations");
+    const verifyDir = join(tmp, "verify");
+    mkdirSync(buildDir, { recursive: true });
+    mkdirSync(obsDir, { recursive: true });
+
+    writeFileSync(
+      join(buildDir, "build-manifest.json"),
+      JSON.stringify({
+        schema_version: 1,
+        repository: "madman/sqf",
+        mode: "standard",
+        requested_candidate_sha: sha,
+        actual_candidate_sha: sha,
+        github_workflow_sha: baseSha,
+        github_sha: baseSha,
+        control_sha: baseSha,
+        baseline_sha: baseSha,
+        verifier_sha: baseSha,
+        run_id: "51837518893",
+        attempt: "1",
+        build_status: "failed",
+        self_check_status: "failed",
+        diagnostic_package_allowed: false,
+        failure_reason: "self_test_failed",
+        workflow_sha: baseSha,
+        package: null,
+      }, null, 2),
+      "utf8",
+    );
+
+    const exp = JSON.parse(readFileSync(join(ROOT, "ci/pilot/expectations.json"), "utf8"));
+    writeFileSync(
+      join(execDir, "manifest.json"),
+      JSON.stringify({
+        schema_version: 1,
+        mode: "standard",
+        run_id: "51837518893",
+        attempt: "1",
+        primary_cli_run_id: "0b8b48d0-a5ae-4d4d-97de-21402084324b",
+        repeat_cli_run_id: null,
+        input_set_version: exp.input_set_version,
+        repository: "madman/sqf",
+        requested_candidate_sha: sha,
+        actual_candidate_sha: sha,
+        github_workflow_sha: baseSha,
+        github_sha: baseSha,
+        workflow_sha: baseSha,
+        control_sha: baseSha,
+        baseline_sha: baseSha,
+        verifier_sha: baseSha,
+        build_status: "failed",
+        self_check_status: "failed",
+        execution_status: "missing_artifact",
+        execution_reason: "tgz_missing",
+        expected_tgz_sha256: null,
+        actual_tgz_sha256: null,
+        expectations_visible_to_execution: false,
+      }, null, 2),
+      "utf8",
+    );
+
+    for (const tc of exp.demo_cases) {
+      const inputObj = { ...exp.demo_defaults, ...tc.override };
+      const inputSha = sha256Bytes(Buffer.from(serializeExactJson(inputObj, 0) + "\n", "utf8"));
+      writeFileSync(
+        join(obsDir, `${tc.id}.json`),
+        JSON.stringify({
+          schema_version: 1,
+          candidate_sha: sha,
+          tgz_sha256: null,
+          input_set_version: exp.input_set_version,
+          scenario: "demo",
+          case_id: tc.id,
+          run_id: "51837518893",
+          attempt: "1",
+          cli_run_id: "0b8b48d0-a5ae-4d4d-97de-21402084324b",
+          action: "demo",
+          input_sha256: inputSha,
+          technical_status: "missing_artifact",
+          exit_code: null,
+          signal: null,
+          stdout: "",
+          stdout_truncated: false,
+          stderr_safe: "tgz_missing",
+          stderr_truncated: false,
+          incomplete_data: true,
+        }, null, 2),
+        "utf8",
+      );
+    }
+
+    const vRes = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", join(ROOT, "ci/pilot/expectations.json"),
+      "--build-manifest", join(buildDir, "build-manifest.json"),
+      "--exec-dir", execDir,
+      "--out-dir", verifyDir,
+      "--expected-candidate-sha", sha,
+      "--expected-run-id", "51837518893",
+      "--expected-attempt", "1",
+      "--mode", "standard",
+      "--execution-skipped", "false",
+    ], { encoding: "utf8" });
+
+    assert.equal(vRes.status, 1);
+    const rep = JSON.parse(readFileSync(join(verifyDir, "report.json"), "utf8"));
+    const summary = readFileSync(join(verifyDir, "summary.md"), "utf8");
+
+    assert.equal(rep.first_root_cause, "self_test_failed");
+    assert.equal(rep.candidate_behavior, "not_observed");
+    assert.equal(rep.infrastructure_status, "missing_artifact");
+    assert.equal(rep.evidence_usable, false);
+    assert.equal(rep.decision, null);
+    assert.match(summary, /Observation records expected: 14 \(9 demo, 3 reconcile, 2 acceptance\), received: 9, missing: 5, duplicates: 0, extra: 0/);
+    assert.match(summary, /Demo CLI checks executed: 0 \/ 9/);
+    assert.match(summary, /## First Root Cause\n- `self_test_failed`/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

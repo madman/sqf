@@ -497,6 +497,11 @@ function validateBinding(obs, expectedBinding) {
 }
 
 function renderSummaryMarkdown(report) {
+  const demoTotal = report.demo_results.length;
+  const reconcileTotal = report.reconcile_results.length;
+  const acceptanceTotal = report.acceptance_results.length;
+  const nonExecutedStatuses = new Set(["missing", "missing_artifact", "not_executed"]);
+  const demoExecuted = report.demo_results.filter((r) => !nonExecutedStatuses.has(r.status)).length;
   const lines = [
     `# SQF Pilot Verification Summary`,
     ``,
@@ -512,7 +517,8 @@ function renderSummaryMarkdown(report) {
     `- **Decision:** \`null\` (informational pilot only — no Merge/Release/Deploy authority)`,
     ``,
     `## Verified Scope`,
-    `- Demo cases expected: ${report.expected_ids.length}, received: ${report.received_ids.length}, missing: ${report.missing_ids.length}, duplicates: ${report.duplicate_ids.length}, extra: ${report.extra_ids.length}`,
+    `- Observation records expected: ${report.expected_ids.length} (${demoTotal} demo, ${reconcileTotal} reconcile, ${acceptanceTotal} acceptance), received: ${report.received_ids.length}, missing: ${report.missing_ids.length}, duplicates: ${report.duplicate_ids.length}, extra: ${report.extra_ids.length}`,
+    `- Demo CLI checks executed: ${demoExecuted} / ${demoTotal}`,
     `- Repeat byte-equality check: \`${report.repeat_check.status}\``,
     `- Reconcile checks: ${report.reconcile_results.map((r) => `${r.id}=\`${r.status}\``).join(", ") || "none"}`,
     `- Acceptance checks: ${report.acceptance_results.map((r) => `${r.id}=\`${r.scope_status}/${r.reconcile_list_completeness ?? "none"}\``).join(", ") || "none"}`,
@@ -1129,12 +1135,21 @@ function main() {
         : "failed";
   }
 
+  const buildFailureCause =
+    buildManifest &&
+    (buildManifest.build_status === "failed" || buildManifest.self_check_status === "failed") &&
+    isNonEmptyString(buildManifest.failure_reason)
+      ? buildManifest.failure_reason
+      : null;
+
   const firstRootCause =
     bindingIssues[0] ??
     (conflictingRecords.length > 0 ? `conflicting_records:${conflictingRecords.join(",")}` : null) ??
+    (candidateBehavior === "not_observed" ? buildFailureCause : null) ??
     (fieldDiffs.length > 0 ? `${fieldDiffs[0].id}:${fieldDiffs[0].diffs[0]}` : null) ??
     (reconcileResults.find((r) => r.errors.length > 0)?.errors[0] ?? null) ??
     (acceptanceResults.find((r) => r.errors.length > 0)?.errors[0] ?? null) ??
+    buildFailureCause ??
     (gaps[0] ?? null);
 
   const nextAction =

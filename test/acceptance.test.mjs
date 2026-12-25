@@ -458,3 +458,42 @@ test("B5 regression: null obligation, duplicate obligation_id, and numeric revis
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("B5 follow-up: rejects hidden-conflict, empty-matches, changed-limit, and bad-count CLI reports", () => {
+  const cli = resolve(process.cwd(), "dist/cli.js");
+  for (const mode of ["hidden-conflict", "empty-matches", "changed-limit", "bad-count"]) {
+    const root = mkdtempSync(join(tmpdir(), `sqf-b5-${mode}-`));
+    try {
+      const resultsRows =
+        mode === "hidden-conflict"
+          ? [SEARCH_PASS, { ...SEARCH_OB, outcome: "Fail", reason: "above_limit" }]
+          : [SEARCH_PASS];
+      const expected = writeJson(root, "expected.json", { revision: "R157", obligations: [SEARCH_OB] });
+      const plan = writeJson(root, "plan.json", { revision: "R157", obligations: [SEARCH_OB] });
+      const results = writeJson(root, "results.json", { revision: "R157", results: resultsRows });
+
+      // Generate a real report for single Pass result
+      const oneInput = writeJson(root, "one.json", { obligations: [SEARCH_OB], results: [SEARCH_PASS] });
+      const realReport = JSON.parse(
+        spawnSync(process.execPath, [cli, "reconcile", oneInput], { encoding: "utf8" }).stdout,
+      );
+      if (mode === "empty-matches") realReport.obligations[0].matches = [];
+      if (mode === "changed-limit") realReport.obligations[0].obligation.limit_ms = 301;
+      if (mode === "bad-count") realReport.summary.matched = 2;
+
+      const stub = join(root, "stub.mjs");
+      writeFileSync(stub, `console.log(${JSON.stringify(JSON.stringify(realReport))});\n`);
+
+      const out = join(root, "out");
+      const res = runVerify({ expected, plan, results, out, cli: stub });
+      assert.equal(res.status, 1, `Expected exit 1 for ${mode}, got ${res.status}`);
+      const report = JSON.parse(readFileSync(join(out, "report.json"), "utf8"));
+      assert.equal(report.scope_status, "error", mode);
+      assert.equal(report.scope_reason, "reconcile_report_invalid", mode);
+      assert.equal(report.reconcile_list_completeness, null, mode);
+      assert.ok(readFileSync(join(out, "reconcile.stdout.json"), "utf8").length > 0, mode);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});

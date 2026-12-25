@@ -338,7 +338,37 @@ function validateResultList(list) {
   return { ok: true };
 }
 
-function validateReconcileReport(report, planObs) {
+function canonicalResultKey(r) {
+  return serializeExactJson(
+    {
+      obligation_id: r.obligation_id,
+      subject: r.subject,
+      revision: r.revision,
+      target: r.target,
+      rule: r.rule,
+      rule_revision: r.rule_revision,
+      rps: r.rps,
+      limit_ms: r.limit_ms,
+      outcome: r.outcome,
+      reason: r.reason,
+    },
+    0,
+  );
+}
+
+function addCount(map, key) {
+  map.set(key, (map.get(key) ?? 0) + 1);
+}
+
+function mapsEqual(a, b) {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) {
+    if (b.get(k) !== v) return false;
+  }
+  return true;
+}
+
+function validateReconcileReport(report, planObs, inputResults) {
   if (!isPlainObject(report)) return false;
   const requiredKeys = [
     "mode",
@@ -382,28 +412,116 @@ function validateReconcileReport(report, planObs) {
     if (!hasKey(s, key) || typeof s[key] !== "bigint" || s[key] < 0n) return false;
   }
 
+  const planById = indexById(planObs);
+  const reportIds = new Set();
+  const actualResultsMultiset = new Map();
+  const expectedDupCountById = new Map();
+  const matchKeyCountsById = new Map();
+  let expectedTotalDups = 0;
+
   let matched = 0n;
   let missing = 0n;
   let conflict = 0n;
-  const planIds = new Set(planObs.map((o) => o.obligation_id));
-  const reportIds = new Set();
 
   for (const entry of report.obligations) {
     if (!isPlainObject(entry)) return false;
     if (!isValidObligation(entry.obligation)) return false;
     if (typeof entry.has_duplicates !== "boolean") return false;
     if (!Array.isArray(entry.matches)) return false;
-    if (entry.status === "matched") matched += 1n;
-    else if (entry.status === "missing") missing += 1n;
-    else if (entry.status === "conflict") conflict += 1n;
-    else return false;
-    reportIds.add(entry.obligation.obligation_id);
+
+    const obId = entry.obligation.obligation_id;
+    if (reportIds.has(obId)) return false;
+    const planOb = planById.get(obId);
+    if (!planOb) return false;
+    if (paramDiff(planOb, entry.obligation).length > 0) return false;
+    reportIds.add(obId);
+
+    const distinctOutcomes = new Set();
+    const obKeyCounts = new Map();
+    for (const m of entry.matches) {
+      if (!isValidResult(m)) return false;
+      if (m.obligation_id !== obId) return false;
+      if (paramDiff(planOb, m).length > 0) return false;
+      const key = canonicalResultKey(m);
+      addCount(actualResultsMultiset, key);
+      addCount(obKeyCounts, key);
+      distinctOutcomes.add(`${m.outcome === null ? "<null>" : m.outcome}\u0000${m.reason}`);
+    }
+    matchKeyCountsById.set(obId, obKeyCounts);
+
+    const hasDups = entry.matches.length > 1;
+    if (entry.has_duplicates !== hasDups) return false;
+    if (hasDups) {
+      const extra = entry.matches.length - 1;
+      expectedDupCountById.set(obId, extra);
+      expectedTotalDups += extra;
+    }
+
+    if (entry.matches.length === 0) {
+      if (entry.status !== "missing") return false;
+      missing += 1n;
+    } else if (distinctOutcomes.size > 1) {
+      if (entry.status !== "conflict") return false;
+      conflict += 1n;
+    } else {
+      if (entry.status !== "matched") return false;
+      matched += 1n;
+    }
   }
 
-  if (reportIds.size !== planIds.size) return false;
-  for (const id of planIds) {
-    if (!reportIds.has(id)) return false;
+  if (reportIds.size !== planById.size) return false;
+
+  // Validate unmatched_results against plan obligations and add to multiset
+  for (const u of report.unmatched_results) {
+    if (!isPlainObject(u)) return false;
+    if (!isValidResult(u.result)) return false;
+    if (!Array.isArray(u.parameter_mismatches)) return false;
+    const planOb = planById.get(u.result.obligation_id);
+    if (!planOb) {
+      if (u.kind !== "unknown_obligation" || u.parameter_mismatches.length !== 0) return false;
+    } else {
+      const expectedDiff = paramDiff(planOb, u.result);
+      if (expectedDiff.length === 0) return false;
+      if (u.kind !== "parameter_mismatch") return false;
+      if (
+        u.parameter_mismatches.length !== expectedDiff.length ||
+        u.parameter_mismatches.some((f, i) => f !== expectedDiff[i])
+      ) {
+        return false;
+      }
+    }
+    addCount(actualResultsMultiset, canonicalResultKey(u.result));
   }
+
+  // Validate input results multiset === (all matches + unmatched_results)
+  const expectedResultsMultiset = new Map();
+  for (const r of inputResults) {
+    addCount(expectedResultsMultiset, canonicalResultKey(r));
+  }
+  if (!mapsEqual(expectedResultsMultiset, actualResultsMultiset)) return false;
+
+  // Validate derived duplicates array without double-counting into results multiset
+  if (report.duplicates.length !== expectedTotalDups) return false;
+  const actualDupCountById = new Map();
+  const actualDupKeyCountsById = new Map();
+  for (const d of report.duplicates) {
+    if (!isValidResult(d)) return false;
+    const obId = d.obligation_id;
+    const obKeyCounts = matchKeyCountsById.get(obId);
+    if (!obKeyCounts) return false;
+    const key = canonicalResultKey(d);
+    const maxAllowed = obKeyCounts.get(key) ?? 0;
+    let idDupKeys = actualDupKeyCountsById.get(obId);
+    if (!idDupKeys) {
+      idDupKeys = new Map();
+      actualDupKeyCountsById.set(obId, idDupKeys);
+    }
+    const nextCount = (idDupKeys.get(key) ?? 0) + 1;
+    if (nextCount > maxAllowed) return false;
+    idDupKeys.set(key, nextCount);
+    addCount(actualDupCountById, obId);
+  }
+  if (!mapsEqual(expectedDupCountById, actualDupCountById)) return false;
 
   if (s.total_obligations !== BigInt(planObs.length)) return false;
   if (s.total_obligations !== BigInt(report.obligations.length)) return false;
@@ -728,7 +846,7 @@ function main() {
   } catch {
     reconcileReport = null;
   }
-  if (!validateReconcileReport(reconcileReport, planObs)) {
+  if (!validateReconcileReport(reconcileReport, planObs, resultEntries)) {
     writeReport(
       outDir,
       buildBaseReport("error", "reconcile_report_invalid", {

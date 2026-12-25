@@ -1,0 +1,192 @@
+{
+  "defaults": {
+    "subject": "demo-backend",
+    "revision": "R157",
+    "target": "Search API",
+    "rule": "demo.p95",
+    "rule_revision": "1",
+    "rps": 100,
+    "limit_ms": 300,
+    "evaluated": true,
+    "observation": {
+      "id": "obs-1",
+      "p95_ms": 280,
+      "rps": 100,
+      "revision": "R157",
+      "target": "Search API",
+      "usable": true
+    }
+  },
+  "cases": [
+    {
+      "id": "B01",
+      "override": {},
+      "expected": {
+        "outcome": "Pass",
+        "reason": "within_limit",
+        "decision": null
+      },
+      "refs": [
+        "QM-D04",
+        "QR-D66",
+        "QR-D108",
+        "QE-D73",
+        "QD-D04"
+      ]
+    },
+    {
+      "id": "B02",
+      "override": {
+        "observation": {
+          "id": "obs-1",
+          "p95_ms": 300,
+          "rps": 100,
+          "revision": "R157",
+          "target": "Search API",
+          "usable": true
+        }
+      },
+      "expected": {
+        "outcome": "Pass",
+        "reason": "within_limit",
+        "decision": null
+      },
+      "refs": [
+        "QR-D28",
+        "QE-D84"
+      ]
+    },
+    {
+      "id": "B03",
+      "override": {
+        "observation": {
+          "id": "obs-1",
+          "p95_ms": 301,
+          "rps": 100,
+          "revision": "R157",
+          "target": "Search API",
+          "usable": true
+        }
+      },
+      "expected": {
+        "outcome": "Fail",
+        "reason": "above_limit",
+        "decision": null
+      },
+      "refs": [
+        "QR-D66",
+        "QR-D68",
+        "QE-D73",
+        "QD-D04"
+      ]
+    },
+    {
+      "id": "B04",
+      "override": {
+        "rps": 50,
+        "limit_ms": 200
+      },
+      "expected": {
+        "outcome": "Inconclusive",
+        "reason": "context_mismatch",
+        "decision": null
+      },
+      "refs": [
+        "QP-D52",
+        "QE-D05",
+        "QR-D66"
+      ]
+    },
+    {
+      "id": "B05",
+      "override": {
+        "observation": {
+          "id": "obs-1",
+          "p95_ms": 280,
+          "rps": 100,
+          "revision": "R156",
+          "target": "Search API",
+          "usable": true
+        }
+      },
+      "expected": {
+        "outcome": "Inconclusive",
+        "reason": "context_mismatch",
+        "decision": null
+      },
+      "refs": [
+        "QM-D09",
+        "QE-D05"
+      ]
+    },
+    {
+      "id": "B06",
+      "override": {
+        "observation": null
+      },
+      "expected": {
+        "outcome": "Inconclusive",
+        "reason": "missing_observation",
+        "decision": null
+      },
+      "refs": [
+        "QR-D108",
+        "QE-D85"
+      ]
+    },
+    {
+      "id": "B07",
+      "override": {
+        "observation": {
+          "id": "obs-1",
+          "p95_ms": 280,
+          "rps": 100,
+          "revision": "R157",
+          "target": "Search API",
+          "usable": false
+        }
+      },
+      "expected": {
+        "outcome": "Inconclusive",
+        "reason": "unusable_source",
+        "decision": null
+      },
+      "refs": [
+        "QE-D01",
+        "QE-D85"
+      ]
+    },
+    {
+      "id": "B08",
+      "override": {
+        "evaluated": false,
+        "observation": null
+      },
+      "expected": {
+        "outcome": null,
+        "reason": "not_evaluated",
+        "decision": null
+      },
+      "refs": [
+        "QR-D67",
+        "QR-D68"
+      ]
+    },
+    {
+      "id": "B09",
+      "override": {
+        "limit_ms": null,
+        "evaluated": false
+      },
+      "expected": {
+        "outcome": null,
+        "reason": "unresolved_threshold",
+        "decision": null
+      },
+      "refs": [
+        "QR-D32",
+        "QP-D95"
+      ]
+    }
+  ]
+}

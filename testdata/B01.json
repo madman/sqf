@@ -1,0 +1,1 @@
+{"subject":"demo-backend","revision":"R157","target":"Search API","rule":"demo.p95","rule_revision":"1","rps":100,"limit_ms":300,"evaluated":true,"observation":{"id":"obs-1","p95_ms":280,"rps":100,"revision":"R157","target":"Search API","usable":true}}

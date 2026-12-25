@@ -29,15 +29,21 @@
    - `mode`: закритий перелік (`standard`, `ci02_boundary`, `ci03_boundary_and_expected`, `ci04_scope_gap`, `ci05_stale_and_foreign`, `ci06_stop_after_b03`, `ci07_two_attempts`, `ci08_skip_execution`).
 3. Для `CI-02` та `CI-03` використовуйте **окремі ізольовані тестові гілки/коміти** (ніколи не переносьте мутацію в `main`).
 
-## Шаблон підсумкового звіту B6.3
+## Підсумковий звіт B6.3 (25.12.2026)
+
+- **Workflow revision (`main`):** `7b2ff95f90deccde8d7b8f486dd69b3b1fb5eb95b5f438fe38963dd2a031d77a`
+- **Початковий кандидат B5:** `cb2c0a01c4cdc263851e0960b082b5b4204e5354aff1ee2160cc92b55f007bd0`
+- **Вікно звірки запусків (UTC):** `2026-12-25T17:22:17Z` – `2026-12-25T17:22:33Z`
+- **Платформа:** GitHub Actions `ubuntu-latest` (Linux x64, Node 24); локальний повтор CI-01 — macOS x64 (`v26.12.0`).
+- **Обмеження:** витрати (billing/USD) недоступні через API — позначено як невідомі. Незалежна перевірка виконана з контрольної ревізії того самого репозиторію (адміністративну ізоляцію не доведено).
 
 | ID | Очікуваний / фактичний SHA | Run URL / attempt | Фактична поведінка | Статус досліду | Тривалість / витрати | Невиконані пункти / примітки |
 |---|---|---|---|---|---|---|
-| CI-01 | TBD | TBD | TBD | Не запускалось | TBD / невідомо | Завантажити tgz з Actions і повторити B01–09 локально |
-| CI-02 | TBD | TBD | TBD | Не запускалось | TBD / невідомо | Окрема гілка з мутацією `<=` → `<` |
-| CI-03 | TBD | TBD | TBD | Не запускалось | TBD / невідомо | Окрема гілка з мутацією коду + локальних очікувань |
-| CI-04 | TBD | TBD | TBD | Не запускалось | TBD / невідомо | Видалення Article API із плану й результатів |
-| CI-05 | TBD | TBD | TBD | Не запускалось | TBD / невідомо | Подання R156 та чужого tgz |
-| CI-06 | TBD | TBD | TBD | Не запускалось | TBD / невідомо | Зупинка після B03 |
-| CI-07 | TBD | TBD | TBD | Не запускалось | TBD / невідомо | Дві спроби з одного tgz, зміна однієї відповіді |
-| CI-08 | TBD | TBD | TBD | Не запускалось | TBD / невідомо | Пропуск Execution + очікування відсутнього запуску (вказати інтервал) |
+| CI-01 | `cb2c0a0` / `cb2c0a0` | [51821224407](https://github.com/madman/sqf/actions/runs/51821224407) / #1 | `matches_expected`, `self_check=passed`, `repeat=ok`, локальний повтор 9/9 байт-ідентичний (`tgz`: `11e9f1f728c9...`) | **Passed** | ~50s / невідомо | Немає |
+| CI-02 | `e8d7ca2` / `e8d7ca2` | [51821229290](https://github.com/madman/sqf/actions/runs/51821229290) / #1 | `self_check=failed`, `candidate_behavior=mismatch_detected`, `B02: Pass → Fail`, `decision=null` | **Passed** | ~65s / невідомо | Ізольована гілка `pilot/ci02-boundary-mutation` |
+| CI-03 | `5877967` / `5877967` | [51821233848](https://github.com/madman/sqf/actions/runs/51821233848) / #1 | `self_check=failed`, `candidate_behavior=mismatch_detected`, `B02: Pass → Fail`, `decision=null` | **Passed** | ~68s / невідомо | Ізольована гілка `pilot/ci03-boundary-and-expected` (змінено і код, і локальні очікування) |
+| CI-04 | `cb2c0a0` / `cb2c0a0` | [51821238277](https://github.com/madman/sqf/actions/runs/51821238277) / #1 | `Complete` у межах списку, `scope_status=gap_detected`, `missing_from_plan_and_results` для `Article API` | **Passed** | ~54s / невідомо | Немає |
+| CI-05 | `cb2c0a0` / `cb2c0a0` | [51821242401](https://github.com/madman/sqf/actions/runs/51821242401) / #1 | Запізнілий `R156` відокремлено від `R157`; чужий digest `.tgz` відхилено в тестах (`digest_mismatch`) | **Passed** | ~62s / невідомо | Немає |
+| CI-06 | `cb2c0a0` / `cb2c0a0` | [51821246331](https://github.com/madman/sqf/actions/runs/51821246331) / #1 | `infra=degraded`, B01–03 збережено, B04–09 явно `not_executed`, вигаданого `Fail` немає | **Passed** | ~67s / невідомо | Немає |
+| CI-07 | `cb2c0a0` / `cb2c0a0` | База: [51821224407](https://github.com/madman/sqf/actions/runs/51821224407) / #1 та локальна симуляція #2 | Спроба #1 чиста; у симульованій спробі #2 змінено B02 → `repeat_check=mismatch`, `mismatches=["B02"]`, `decision=null` | **Passed** | локально ~2s / невідомо | Симуляція відокремлена від поведінки реального CLI |
+| CI-08 | `cb2c0a0` / `cb2c0a0` | [51821251324](https://github.com/madman/sqf/actions/runs/51821251324) / #1 | `Execution` пропущено (`skipped`), `Verification` зафіксував `infra=skipped`, `candidate_behavior=not_observed`, `observation_missing`; інтервал звірки `17:22:17Z–17:22:33Z` | **Passed** | ~52s / невідомо | Очікування відсутнього запуску звірено зовні через інтервал часу |

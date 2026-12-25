@@ -1,0 +1,276 @@
+name: SQF Informational CI Pilot
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: "Full Git commit SHA (40-char SHA-1 or 64-char SHA-256) of candidate in madman/sqf"
+        required: true
+        type: string
+      mode:
+        description: "Closed-list pilot experiment mode"
+        required: true
+        type: choice
+        default: standard
+        options:
+          - standard
+          - ci02_boundary
+          - ci03_boundary_and_expected
+          - ci04_scope_gap
+          - ci05_stale_and_foreign
+          - ci06_stop_after_b03
+          - ci07_two_attempts
+          - ci08_skip_execution
+
+permissions: {}
+
+concurrency:
+  group: sqf-pilot-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  PILOT_RETENTION_DAYS: "14"
+
+jobs:
+  build:
+    name: Build & Self-Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tgz_sha256: ${{ steps.meta.outputs.tgz_sha256 }}
+      build_status: ${{ steps.meta.outputs.build_status }}
+      self_check_status: ${{ steps.meta.outputs.self_check_status }}
+      actual_sha: ${{ steps.meta.outputs.actual_sha }}
+    steps:
+      - name: Validate dispatch inputs
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          PILOT_MODE: ${{ inputs.mode }}
+        run: |
+          if ! [[ "$CANDIDATE_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "::error::candidate_sha must be a full lowercase hex commit SHA (40 or 64 chars)"
+            exit 2
+          fi
+          case "$PILOT_MODE" in
+            standard|ci02_boundary|ci03_boundary_and_expected|ci04_scope_gap|ci05_stale_and_foreign|ci06_stop_after_b03|ci07_two_attempts|ci08_skip_execution) ;;
+            *)
+              echo "::error::Invalid pilot mode"
+              exit 2
+              ;;
+          esac
+
+      - name: Checkout trusted control revision (scripts only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+
+      - name: Checkout candidate commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          path: candidate
+          persist-credentials: false
+
+      - name: Setup Node 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Record runtime versions
+        run: |
+          node -v
+          npm -v
+
+      - name: Build single package and record self-check
+        id: build_step
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          PILOT_MODE: ${{ inputs.mode }}
+          WORKFLOW_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          node control/ci/pilot/build-check.mjs \
+            --repo-dir candidate \
+            --out-dir pilot-build-out \
+            --requested-sha "$CANDIDATE_SHA" \
+            --mode "$PILOT_MODE" \
+            --repository "$REPOSITORY" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --baseline-sha "$WORKFLOW_SHA" \
+            --verifier-sha "$WORKFLOW_SHA" \
+            --run-id "$RUN_ID" \
+            --attempt "$ATTEMPT"
+
+      - name: Extract build metadata
+        id: meta
+        if: always()
+        run: |
+          node --input-type=module -e '
+            import { existsSync, readFileSync, appendFileSync } from "node:fs";
+            const p = "pilot-build-out/build-manifest.json";
+            if (!existsSync(p)) process.exit(0);
+            const m = JSON.parse(readFileSync(p, "utf8"));
+            const out = process.env.GITHUB_OUTPUT;
+            appendFileSync(out, `tgz_sha256=${m.package?.sha256 ?? ""}\n`);
+            appendFileSync(out, `build_status=${m.build_status ?? "failed"}\n`);
+            appendFileSync(out, `self_check_status=${m.self_check_status ?? "failed"}\n`);
+            appendFileSync(out, `actual_sha=${m.actual_candidate_sha ?? ""}\n`);
+          '
+
+      - name: Upload build artifact (single tgz + build-manifest.json)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sqf-pilot-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            pilot-build-out/build-manifest.json
+            pilot-build-out/*.tgz
+          if-no-files-found: warn
+          retention-days: 14
+
+  execution:
+    name: Execution (Packed CLI)
+    needs: build
+    if: always() && needs.build.result != 'cancelled' && inputs.mode != 'ci08_skip_execution'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted control revision (inputs & harness only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+
+      - name: Setup Node 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Download build artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sqf-pilot-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: pilot-build-in
+
+      - name: Execute packed CLI without install scripts
+        env:
+          PILOT_MODE: ${{ inputs.mode }}
+          EXPECTED_TGZ_SHA: ${{ needs.build.outputs.tgz_sha256 }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          TGZ_PATH=$(find pilot-build-in -maxdepth 1 -name '*.tgz' | head -n 1 || true)
+          ARGS=(
+            --build-manifest pilot-build-in/build-manifest.json
+            --expectations control/ci/pilot/expectations.json
+            --out-dir pilot-exec-out
+            --mode "$PILOT_MODE"
+            --run-id "$RUN_ID"
+            --attempt "$ATTEMPT"
+          )
+          if [ -n "$TGZ_PATH" ]; then
+            ARGS+=(--tgz "$TGZ_PATH")
+          fi
+          if [ -n "$EXPECTED_TGZ_SHA" ]; then
+            ARGS+=(--expected-tgz-sha256 "$EXPECTED_TGZ_SHA")
+          fi
+          node control/ci/pilot/execute.mjs "${ARGS[@]}"
+
+      - name: Upload raw observations and manifest
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sqf-pilot-observations-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            pilot-exec-out/manifest.json
+            pilot-exec-out/observations/
+            pilot-exec-out/observations-repeat/
+          if-no-files-found: warn
+          retention-days: 14
+
+  verification:
+    name: Verification (Trusted Replay)
+    needs: [build, execution]
+    if: always() && needs.build.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted control revision (expectations & verifier only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+
+      - name: Setup Node 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Download build manifest artifact
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sqf-pilot-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: pilot-build-in
+
+      - name: Download observations artifact
+        if: needs.execution.result != 'skipped'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sqf-pilot-observations-${{ github.run_id }}-${{ github.run_attempt }}
+          path: pilot-exec-in
+
+      - name: Verify captured observations without running candidate code
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          EXPECTED_TGZ_SHA: ${{ needs.build.outputs.tgz_sha256 }}
+          PILOT_MODE: ${{ inputs.mode }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          EXEC_RESULT: ${{ needs.execution.result }}
+        run: |
+          SKIPPED="false"
+          if [ "$EXEC_RESULT" = "skipped" ]; then
+            SKIPPED="true"
+          fi
+          ARGS=(
+            --expectations control/ci/pilot/expectations.json
+            --build-manifest pilot-build-in/build-manifest.json
+            --out-dir pilot-verify-out
+            --expected-candidate-sha "$CANDIDATE_SHA"
+            --expected-run-id "$RUN_ID"
+            --expected-attempt "$ATTEMPT"
+            --mode "$PILOT_MODE"
+            --execution-skipped "$SKIPPED"
+          )
+          if [ "$SKIPPED" = "false" ] && [ -d pilot-exec-in ]; then
+            ARGS+=(--exec-dir pilot-exec-in)
+          fi
+          if [ -n "$EXPECTED_TGZ_SHA" ]; then
+            ARGS+=(--expected-tgz-sha256 "$EXPECTED_TGZ_SHA")
+          fi
+          node control/ci/pilot/verify.mjs "${ARGS[@]}"
+
+      - name: Upload verification report and summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sqf-pilot-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            pilot-verify-out/report.json
+            pilot-verify-out/summary.md
+          if-no-files-found: warn
+          retention-days: 14

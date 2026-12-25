@@ -1,0 +1,448 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { inspectTarball } from "../ci/pilot/build-check.mjs";
+import { classifyCliExecution } from "../ci/pilot/execute.mjs";
+import { parseExactJsonBytes, serializeExactJson, sha256File } from "../ci/pilot/json.mjs";
+import { validateReconcileReportStrict } from "../ci/pilot/verify.mjs";
+
+const ROOT = process.cwd();
+const BUILD_SCRIPT = resolve(ROOT, "ci/pilot/build-check.mjs");
+const EXEC_SCRIPT = resolve(ROOT, "ci/pilot/execute.mjs");
+const VERIFY_SCRIPT = resolve(ROOT, "ci/pilot/verify.mjs");
+const EXPECTATIONS = resolve(ROOT, "ci/pilot/expectations.json");
+const WORKFLOW_FILE = resolve(ROOT, ".github/workflows/sqf-pilot.yml");
+
+function packRealTarball(outDir) {
+  const res = spawnSync("npm", ["pack", "--ignore-scripts", "--pack-destination", outDir], {
+    cwd: ROOT,
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, res.stderr);
+  const tgz = readdirSync(outDir).find((f) => f.endsWith(".tgz"));
+  assert.ok(tgz, "Expected npm pack to produce a .tgz");
+  return join(outDir, tgz);
+}
+
+function getHeadSha() {
+  const res = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  return res.stdout.trim();
+}
+
+function writeBuildManifest(outDir, { sha, tgzPath, tgzSha, mode = "standard", runId = "1001", attempt = "1", selfCheck = "passed" }) {
+  const manifest = {
+    schema_version: 1,
+    repository: "madman/sqf",
+    mode,
+    requested_candidate_sha: sha,
+    actual_candidate_sha: sha,
+    workflow_sha: sha,
+    baseline_sha: sha,
+    verifier_sha: sha,
+    run_id: runId,
+    attempt,
+    build_status: "succeeded",
+    self_check_status: selfCheck,
+    package: tgzPath ? { filename: "sqf-0.1.0.tgz", path: tgzPath, sha256: tgzSha } : null,
+  };
+  const p = join(outDir, "build-manifest.json");
+  writeFileSync(p, serializeExactJson(manifest) + "\n", "utf8");
+  return p;
+}
+
+test("Workflow static policy: workflow_dispatch only, pinned 40-char SHAs, no secrets/write perms", () => {
+  const yml = readFileSync(WORKFLOW_FILE, "utf8");
+  assert.match(yml, /workflow_dispatch:/);
+  assert.doesNotMatch(yml, /^\s+push:/m);
+  assert.doesNotMatch(yml, /^\s+pull_request:/m);
+  assert.doesNotMatch(yml, /^\s+pull_request_target:/m);
+  assert.doesNotMatch(yml, /\bsecrets\./);
+  assert.doesNotMatch(yml, /packages:\s*write/);
+  assert.doesNotMatch(yml, /pull-requests:\s*write/);
+  assert.match(yml, /persist-credentials:\s*false/);
+  assert.match(yml, /retention-days:\s*14/);
+  assert.match(yml, /sqf-pilot-build-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}/);
+  assert.match(yml, /sqf-pilot-observations-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}/);
+  assert.match(yml, /sqf-pilot-report-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}/);
+
+  const usesMatches = [...yml.matchAll(/uses:\s*([^\s#]+)/g)];
+  assert.ok(usesMatches.length >= 4, "Expected pinned actions");
+  for (const m of usesMatches) {
+    assert.match(m[1], /^[^@]+@[0-9a-f]{40}$/, `Action not pinned to full SHA: ${m[1]}`);
+  }
+});
+
+test("B6.2-01: build-check rejects invalid SHA and HEAD mismatch", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "sqf-pilot-sha-"));
+  try {
+    const outInvalid = join(tmp, "invalid");
+    const r1 = spawnSync(process.execPath, [
+      BUILD_SCRIPT,
+      "--repo-dir", ROOT,
+      "--out-dir", outInvalid,
+      "--requested-sha", "main",
+    ], { encoding: "utf8" });
+    assert.equal(r1.status, 1);
+    const m1 = JSON.parse(readFileSync(join(outInvalid, "build-manifest.json"), "utf8"));
+    assert.equal(m1.failure_reason, "invalid_requested_sha");
+    assert.equal(m1.package, null);
+
+    const outMismatch = join(tmp, "mismatch");
+    const r2 = spawnSync(process.execPath, [
+      BUILD_SCRIPT,
+      "--repo-dir", ROOT,
+      "--out-dir", outMismatch,
+      "--requested-sha", "0".repeat(64),
+    ], { encoding: "utf8" });
+    assert.equal(r2.status, 1);
+    const m2 = JSON.parse(readFileSync(join(outMismatch, "build-manifest.json"), "utf8"));
+    assert.equal(m2.failure_reason, "head_sha_mismatch");
+    assert.equal(m2.package, null);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("B6.2-01: classifyCliExecution preserves B03 exit 0 + Fail and distinguishes error classes", () => {
+  const b03 = classifyCliExecution({
+    status: 0,
+    signal: null,
+    stdout: '{"mode":"demo","outcome":"Fail","reason":"above_limit","decision":null}\n',
+    stderr: "",
+  });
+  assert.equal(b03.technical_status, "ok");
+  assert.equal(b03.incomplete_data, false);
+
+  assert.equal(
+    classifyCliExecution({ status: 0, signal: null, stdout: "", stderr: "" }).technical_status,
+    "missing_stdout",
+  );
+  assert.equal(
+    classifyCliExecution({ status: 0, signal: null, stdout: "{bad", stderr: "" }).technical_status,
+    "invalid_json",
+  );
+  assert.equal(
+    classifyCliExecution({ status: null, signal: null, error: Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }), stdout: "", stderr: "" }).technical_status,
+    "timeout",
+  );
+  assert.equal(
+    classifyCliExecution({ status: null, signal: null, error: Object.assign(new Error("ENOENT"), { code: "ENOENT" }), stdout: "", stderr: "" }).technical_status,
+    "spawn_error",
+  );
+  assert.equal(
+    classifyCliExecution({ status: 0, signal: null, stdout: `"${"x".repeat(200)}"`, stderr: "" }, 64).technical_status,
+    "truncated_output",
+  );
+  assert.equal(
+    classifyCliExecution({ status: 2, signal: null, stdout: "", stderr: "invalid input" }).technical_status,
+    "nonzero_exit",
+  );
+});
+
+test("B6.2-01 & B6.2-02: end-to-end CI-01, CI-04, CI-05, CI-06, CI-07, CI-08 on real packed tarball", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "sqf-pilot-e2e-"));
+  try {
+    const sha = getHeadSha();
+    const packDir = join(tmp, "pack");
+    mkdirSync(packDir, { recursive: true });
+    const tgzPath = packRealTarball(packDir);
+    const tgzInfo = inspectTarball(tgzPath);
+    assert.equal(tgzInfo.ok, true, tgzInfo.reason);
+
+    const buildDir = join(tmp, "build");
+    mkdirSync(buildDir, { recursive: true });
+    const buildManifestPath = writeBuildManifest(buildDir, {
+      sha,
+      tgzPath,
+      tgzSha: tgzInfo.sha256,
+      mode: "standard",
+      runId: "2001",
+      attempt: "1",
+    });
+
+    // CI-01: standard run
+    const execDir1 = join(tmp, "exec-1");
+    const execRes1 = spawnSync(process.execPath, [
+      EXEC_SCRIPT,
+      "--build-manifest", buildManifestPath,
+      "--tgz", tgzPath,
+      "--expectations", EXPECTATIONS,
+      "--out-dir", execDir1,
+      "--mode", "standard",
+      "--run-id", "2001",
+      "--attempt", "1",
+      "--expected-tgz-sha256", tgzInfo.sha256,
+    ], { encoding: "utf8" });
+    assert.equal(execRes1.status, 0, execRes1.stderr);
+
+    const verifyDir1 = join(tmp, "verify-1");
+    const verifyRes1 = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", EXPECTATIONS,
+      "--build-manifest", buildManifestPath,
+      "--exec-dir", execDir1,
+      "--out-dir", verifyDir1,
+      "--expected-candidate-sha", sha,
+      "--expected-tgz-sha256", tgzInfo.sha256,
+      "--expected-run-id", "2001",
+      "--expected-attempt", "1",
+      "--mode", "standard",
+    ], { encoding: "utf8" });
+    assert.equal(verifyRes1.status, 0, verifyRes1.stderr);
+    const rep1 = JSON.parse(readFileSync(join(verifyDir1, "report.json"), "utf8"));
+    assert.equal(rep1.candidate_behavior, "matches_expected");
+    assert.equal(rep1.experiment_status, "passed");
+    assert.equal(rep1.repeat_check.status, "ok");
+    assert.equal(rep1.evidence_usable, true);
+    assert.equal(rep1.decision, null);
+    assert.ok(existsSync(join(verifyDir1, "summary.md")));
+
+    // CI-04: Article omitted from plan & results while preserved in independent expected scope
+    const ci04 = rep1.acceptance_results.find((r) => r.id === "ACC-CI04-OMIT-ARTICLE");
+    assert.ok(ci04);
+    assert.equal(ci04.reconcile_list_completeness, "Complete");
+    assert.equal(ci04.scope_status, "gap_detected");
+    assert.equal(ci04.scope_reason, "missing_from_plan_and_results");
+
+    // CI-05: Stale R156 result separated without replacing R157
+    const ci05 = rep1.acceptance_results.find((r) => r.id === "ACC-CI05-STALE-R156");
+    assert.ok(ci05);
+    assert.equal(ci05.stale_results_count, 1);
+    assert.deepEqual(ci05.stale_revisions, ["R156"]);
+
+    // CI-05: Wrong/foreign tarball digest rejected
+    const execTampered = join(tmp, "exec-tampered");
+    const tamperRes = spawnSync(process.execPath, [
+      EXEC_SCRIPT,
+      "--build-manifest", buildManifestPath,
+      "--tgz", tgzPath,
+      "--expectations", EXPECTATIONS,
+      "--out-dir", execTampered,
+      "--mode", "ci05_stale_and_foreign",
+      "--run-id", "2001",
+      "--attempt", "2",
+      "--expected-tgz-sha256", "f".repeat(64),
+    ], { encoding: "utf8" });
+    assert.equal(tamperRes.status, 1);
+    const tamperManifest = JSON.parse(readFileSync(join(execTampered, "manifest.json"), "utf8"));
+    assert.equal(tamperManifest.execution_status, "digest_mismatch");
+
+    // CI-06: Controlled stop after B03 preserves B01-B03 and marks B04-B09 not_executed
+    const execCi06 = join(tmp, "exec-ci06");
+    const execRes06 = spawnSync(process.execPath, [
+      EXEC_SCRIPT,
+      "--build-manifest", buildManifestPath,
+      "--tgz", tgzPath,
+      "--expectations", EXPECTATIONS,
+      "--out-dir", execCi06,
+      "--mode", "ci06_stop_after_b03",
+      "--run-id", "2001",
+      "--attempt", "1",
+      "--expected-tgz-sha256", tgzInfo.sha256,
+    ], { encoding: "utf8" });
+    assert.equal(execRes06.status, 0, execRes06.stderr);
+    const verifyCi06 = join(tmp, "verify-ci06");
+    const verifyRes06 = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", EXPECTATIONS,
+      "--build-manifest", buildManifestPath,
+      "--exec-dir", execCi06,
+      "--out-dir", verifyCi06,
+      "--expected-candidate-sha", sha,
+      "--expected-tgz-sha256", tgzInfo.sha256,
+      "--expected-run-id", "2001",
+      "--expected-attempt", "1",
+      "--mode", "ci06_stop_after_b03",
+    ], { encoding: "utf8" });
+    assert.equal(verifyRes06.status, 0, verifyRes06.stderr);
+    const rep06 = JSON.parse(readFileSync(join(verifyCi06, "report.json"), "utf8"));
+    assert.equal(rep06.experiment_status, "passed");
+    assert.equal(rep06.demo_results.find((r) => r.id === "B03").outcome, "Fail");
+    assert.equal(rep06.demo_results.find((r) => r.id === "B04").status, "not_executed");
+    assert.equal(rep06.demo_results.find((r) => r.id === "B09").status, "not_executed");
+
+    // CI-07: Tampering one captured response in attempt 2 exposes mismatch while attempt 1 stays intact
+    const execAttempt2 = join(tmp, "exec-2");
+    cpSync(execDir1, execAttempt2, { recursive: true });
+    const b02Path = join(execAttempt2, "observations", "B02.json");
+    const b02Obs = JSON.parse(readFileSync(b02Path, "utf8"));
+    b02Obs.stdout = b02Obs.stdout.replace('"outcome":"Pass"', '"outcome":"Fail"').replace('"within_limit"', '"above_limit"');
+    writeFileSync(b02Path, JSON.stringify(b02Obs, null, 2) + "\n", "utf8");
+    const verifyAttempt2 = join(tmp, "verify-2");
+    const vRes2 = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", EXPECTATIONS,
+      "--build-manifest", buildManifestPath,
+      "--exec-dir", execAttempt2,
+      "--out-dir", verifyAttempt2,
+      "--expected-candidate-sha", sha,
+      "--expected-tgz-sha256", tgzInfo.sha256,
+      "--expected-run-id", "2001",
+      "--expected-attempt", "1",
+      "--mode", "standard",
+    ], { encoding: "utf8" });
+    assert.equal(vRes2.status, 1);
+    const rep2 = JSON.parse(readFileSync(join(verifyAttempt2, "report.json"), "utf8"));
+    assert.equal(rep2.candidate_behavior, "mismatch_detected");
+    assert.equal(rep2.repeat_check.status, "mismatch");
+    assert.deepEqual(rep2.repeat_check.mismatches, ["B02"]);
+    // Original attempt 1 report untouched
+    assert.equal(JSON.parse(readFileSync(join(verifyDir1, "report.json"), "utf8")).candidate_behavior, "matches_expected");
+
+    // CI-08: Execution skipped
+    const verifyCi08 = join(tmp, "verify-ci08");
+    const vRes08 = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", EXPECTATIONS,
+      "--build-manifest", buildManifestPath,
+      "--out-dir", verifyCi08,
+      "--expected-candidate-sha", sha,
+      "--expected-tgz-sha256", tgzInfo.sha256,
+      "--expected-run-id", "2001",
+      "--expected-attempt", "1",
+      "--mode", "ci08_skip_execution",
+      "--execution-skipped", "true",
+    ], { encoding: "utf8" });
+    assert.equal(vRes08.status, 0, vRes08.stderr);
+    const rep08 = JSON.parse(readFileSync(join(verifyCi08, "report.json"), "utf8"));
+    assert.equal(rep08.infrastructure_status, "skipped");
+    assert.equal(rep08.experiment_status, "passed");
+    assert.equal(rep08.evidence_usable, false);
+    assert.equal(rep08.missing_ids.length, rep08.expected_ids.length);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("CI-02 & CI-03: mutated <= to < is detected even when self_check failed or expectations changed", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "sqf-pilot-ci02-"));
+  try {
+    const sha = getHeadSha();
+    const packDir = join(tmp, "pack");
+    mkdirSync(packDir, { recursive: true });
+    const tgzPath = packRealTarball(packDir);
+    const tgzSha = sha256File(tgzPath);
+    const buildDir = join(tmp, "build");
+    mkdirSync(buildDir, { recursive: true });
+    const buildManifestPath = writeBuildManifest(buildDir, {
+      sha,
+      tgzPath,
+      tgzSha,
+      mode: "ci02_boundary",
+      runId: "3001",
+      attempt: "1",
+      selfCheck: "failed",
+    });
+
+    const execDir = join(tmp, "exec");
+    const execRes = spawnSync(process.execPath, [
+      EXEC_SCRIPT,
+      "--build-manifest", buildManifestPath,
+      "--tgz", tgzPath,
+      "--expectations", EXPECTATIONS,
+      "--out-dir", execDir,
+      "--mode", "ci02_boundary",
+      "--run-id", "3001",
+      "--attempt", "1",
+      "--expected-tgz-sha256", tgzSha,
+    ], { encoding: "utf8" });
+    assert.equal(execRes.status, 0, execRes.stderr);
+
+    // Simulate mutated candidate B02 output (strict < instead of <=)
+    const b02Path = join(execDir, "observations", "B02.json");
+    const b02Obs = JSON.parse(readFileSync(b02Path, "utf8"));
+    b02Obs.stdout = b02Obs.stdout
+      .replace('"outcome":"Pass"', '"outcome":"Fail"')
+      .replace('"reason":"within_limit"', '"reason":"above_limit"');
+    writeFileSync(b02Path, JSON.stringify(b02Obs, null, 2) + "\n", "utf8");
+
+    const verifyDir = join(tmp, "verify");
+    const vRes = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", EXPECTATIONS,
+      "--build-manifest", buildManifestPath,
+      "--exec-dir", execDir,
+      "--out-dir", verifyDir,
+      "--expected-candidate-sha", sha,
+      "--expected-tgz-sha256", tgzSha,
+      "--expected-run-id", "3001",
+      "--expected-attempt", "1",
+      "--mode", "ci02_boundary",
+    ], { encoding: "utf8" });
+    assert.equal(vRes.status, 0, vRes.stderr);
+    const rep = JSON.parse(readFileSync(join(verifyDir, "report.json"), "utf8"));
+    assert.equal(rep.experiment_status, "passed");
+    assert.equal(rep.candidate_behavior, "mismatch_detected");
+    assert.equal(rep.self_check_status, "failed");
+    assert.equal(rep.decision, null);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("B5 regressions & exact int64: validateReconcileReportStrict rejects all four forged reports", () => {
+  const ob = {
+    obligation_id: "ob-search-p95",
+    subject: "demo-backend",
+    revision: "R157",
+    target: "Search API",
+    rule: "demo.p95",
+    rule_revision: "1",
+    rps: 100n,
+    limit_ms: 9007199254740993n,
+  };
+  const pass = { ...ob, outcome: "Pass", reason: "within_limit" };
+  const fail = { ...ob, outcome: "Fail", reason: "above_limit" };
+
+  const validSingle = parseExactJsonBytes(Buffer.from(serializeExactJson({
+    mode: "reconcile",
+    scope: "listed_obligations_only",
+    list_completeness: "Complete",
+    product_completeness: "not_established",
+    summary: {
+      total_obligations: 1n,
+      matched: 1n,
+      missing: 0n,
+      conflict: 0n,
+      duplicate_entries: 0n,
+      unmatched_results: 0n,
+    },
+    obligations: [{ obligation: ob, status: "matched", has_duplicates: false, matches: [pass] }],
+    duplicates: [],
+    unmatched_results: [],
+    decision: null,
+  }, 0), "utf8"));
+
+  assert.equal(validateReconcileReportStrict(validSingle, [ob], [pass]).ok, true);
+
+  // 1. hidden conflict
+  assert.equal(validateReconcileReportStrict(validSingle, [ob], [pass, fail]).ok, false);
+
+  // 2. empty matches
+  const emptyMatches = structuredClone(validSingle);
+  emptyMatches.obligations[0].matches = [];
+  assert.equal(validateReconcileReportStrict(emptyMatches, [ob], [pass]).ok, false);
+
+  // 3. changed limit_ms by 1 (adjacent large int64: 2^53+1 vs 2^53)
+  const changedLimit = structuredClone(validSingle);
+  changedLimit.obligations[0].obligation.limit_ms = 9007199254740992n;
+  assert.equal(validateReconcileReportStrict(changedLimit, [ob], [pass]).ok, false);
+
+  // 4. bad counter
+  const badCount = structuredClone(validSingle);
+  badCount.summary.matched = 2n;
+  assert.equal(validateReconcileReportStrict(badCount, [ob], [pass]).ok, false);
+});

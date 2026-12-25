@@ -1,5 +1,14 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { assess } from "./assessment/assess.js";
 import { DemoDecodeError, decodeDemoInputBytes } from "./demo/decode.js";
 import { loadDeliveryBundle } from "./import-ci/adapter.js";
@@ -10,6 +19,17 @@ import {
 } from "./import-ci/decode.js";
 import { evaluateImportCi } from "./import-ci/evaluate.js";
 import { formatImportCiReportJson } from "./import-ci/report.js";
+import {
+  PrepareCiDecodeError,
+  decodeExpectationBytes,
+  decodeInventoryBytes,
+} from "./prepare-ci/decode.js";
+import { evaluatePrepareCi, sha256Hex } from "./prepare-ci/evaluate.js";
+import {
+  formatCaseJson,
+  formatControlJson,
+  formatReceiptJson,
+} from "./prepare-ci/report.js";
 import { ReconcileDecodeError, decodeReconcileInputBytes } from "./reconcile/decode.js";
 import { reconcile } from "./reconcile/reconcile.js";
 import { formatReconcileReportJson } from "./reconcile/report.js";
@@ -117,11 +137,182 @@ async function runImportCi(args: readonly string[]): Promise<number> {
   return 0;
 }
 
+function parsePrepareCiArgs(
+  args: readonly string[],
+): { expectationPath: string; inventoryPath: string; archivesPath: string; outPath: string } | null {
+  if (args.length !== 9) {
+    return null;
+  }
+  let expectationPath: string | null = null;
+  let inventoryPath: string | null = null;
+  let archivesPath: string | null = null;
+  let outPath: string | null = null;
+  for (let i = 1; i < args.length; i += 2) {
+    const flag = args[i];
+    const value = args[i + 1];
+    if (value === undefined || value.length === 0) {
+      return null;
+    }
+    if (flag === "--expectation" && expectationPath === null) {
+      expectationPath = value;
+    } else if (flag === "--inventory" && inventoryPath === null) {
+      inventoryPath = value;
+    } else if (flag === "--archives" && archivesPath === null) {
+      archivesPath = value;
+    } else if (flag === "--out" && outPath === null) {
+      outPath = value;
+    } else {
+      return null;
+    }
+  }
+  if (
+    expectationPath === null ||
+    inventoryPath === null ||
+    archivesPath === null ||
+    outPath === null
+  ) {
+    return null;
+  }
+  return { expectationPath, inventoryPath, archivesPath, outPath };
+}
+
+function pathExistsNoFollow(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") {
+      return false;
+    }
+    throw err;
+  }
+}
+
+async function runPrepareCi(args: readonly string[]): Promise<number> {
+  const parsed = parsePrepareCiArgs(args);
+  if (parsed === null) {
+    writeStderr(
+      "usage: sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR",
+    );
+    return 2;
+  }
+
+  const outAbs = resolve(parsed.outPath);
+  try {
+    if (pathExistsNoFollow(outAbs)) {
+      writeStderr(`output path already exists: '${parsed.outPath}'`);
+      return 2;
+    }
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    writeStderr(`cannot inspect output path '${parsed.outPath}': ${detail}`);
+    return 1;
+  }
+
+  let expectationBytes: Uint8Array;
+  try {
+    expectationBytes = readFileSync(parsed.expectationPath);
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    writeStderr(`cannot read expectation file '${parsed.expectationPath}': ${detail}`);
+    return 1;
+  }
+
+  let inventoryBytes: Uint8Array;
+  try {
+    inventoryBytes = readFileSync(parsed.inventoryPath);
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    writeStderr(`cannot read inventory file '${parsed.inventoryPath}': ${detail}`);
+    return 1;
+  }
+
+  let receiptOutput: string;
+  let stagingDir: string | null = null;
+  let renamed = false;
+
+  try {
+    const expectation = decodeExpectationBytes(expectationBytes);
+    const inventory = decodeInventoryBytes(inventoryBytes);
+    const expectationSha = sha256Hex(expectationBytes);
+    const inventorySha = sha256Hex(inventoryBytes);
+
+    const result = evaluatePrepareCi(
+      expectation,
+      inventory,
+      expectationSha,
+      inventorySha,
+      parsed.archivesPath,
+    );
+
+    receiptOutput = formatReceiptJson(result.receipt);
+
+    const outParent = dirname(outAbs);
+    mkdirSync(outParent, { recursive: true });
+    stagingDir = mkdtempSync(join(outParent, ".sqf-prepare-ci-staging-"));
+
+    writeFileSync(join(stagingDir, "receipt.json"), receiptOutput, "utf8");
+
+    if (
+      result.receipt.status === "ready" &&
+      result.control !== null &&
+      result.caseOutput !== null
+    ) {
+      writeFileSync(join(stagingDir, "control.json"), formatControlJson(result.control), "utf8");
+      writeFileSync(join(stagingDir, "case.json"), formatCaseJson(result.caseOutput), "utf8");
+      const deliveryRoot = join(stagingDir, "sources", result.caseOutput.run_id);
+      for (const file of result.extractedFiles) {
+        const destPath = join(deliveryRoot, ...file.path.split("/"));
+        mkdirSync(dirname(destPath), { recursive: true });
+        writeFileSync(destPath, file.bytes);
+      }
+    }
+
+    if (pathExistsNoFollow(outAbs)) {
+      writeStderr(`output path already exists: '${parsed.outPath}'`);
+      return 2;
+    }
+
+    renameSync(stagingDir, outAbs);
+    renamed = true;
+  } catch (err: unknown) {
+    if (err instanceof PrepareCiDecodeError) {
+      writeStderr(`invalid input: ${err.message}`);
+      return 2;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    writeStderr(`internal prepare-ci error: ${detail}`);
+    return 1;
+  } finally {
+    if (stagingDir !== null && !renamed) {
+      try {
+        rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of staging directory.
+      }
+    }
+  }
+
+  try {
+    await writeStdoutAll(receiptOutput);
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    writeStderr(`cannot write output: ${detail}`);
+    return 1;
+  }
+
+  return 0;
+}
+
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
   const command = args[0];
   if (command === "import-ci") {
     return runImportCi(args);
+  }
+  if (command === "prepare-ci") {
+    return runPrepareCi(args);
   }
   const filePath = args[1];
   if (
@@ -131,7 +322,7 @@ async function main(): Promise<number> {
     filePath.length === 0
   ) {
     writeStderr(
-      "usage: sqf <demo|reconcile|route> FILE | sqf import-ci --control CONTROL.json --case CASE.json",
+      "usage: sqf <demo|reconcile|route> FILE | sqf import-ci --control CONTROL.json --case CASE.json | sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR",
     );
     return 2;
   }

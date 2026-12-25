@@ -581,6 +581,7 @@ function main() {
   const demoResults = [];
   const reconcileResults = [];
   const acceptanceResults = [];
+  let evidenceValid = true;
 
   if (expectedCandidateSha && actualCandidateSha && expectedCandidateSha !== actualCandidateSha) {
     bindingIssues.push(`candidate_sha_mismatch:expected=${expectedCandidateSha}:actual=${actualCandidateSha}`);
@@ -588,36 +589,69 @@ function main() {
   if (expectedTgzSha && actualTgzSha && expectedTgzSha !== actualTgzSha) {
     bindingIssues.push(`tgz_sha256_mismatch:expected=${expectedTgzSha}:actual=${actualTgzSha}`);
   }
-  // B6.4 #1: Independently validate Build manifest even when Execution is skipped (CI-08)
-  if (buildManifest) {
-    if (typeof buildManifest.mode === "string" && buildManifest.mode !== mode) {
+  // B6.5-01: Build manifest is MANDATORY (even when Execution is skipped in CI-08)
+  if (!args["build-manifest"]) {
+    bindingIssues.push("build_manifest_not_provided");
+    evidenceValid = false;
+  } else if (!buildManifestRead.ok) {
+    bindingIssues.push(
+      buildManifestRead.reason === "missing_file"
+        ? "build_manifest_missing"
+        : "build_manifest_invalid_json",
+    );
+    evidenceValid = false;
+  } else if (!isPlainObject(buildManifest)) {
+    bindingIssues.push("build_manifest_invalid_shape");
+    evidenceValid = false;
+  } else {
+    if (!isNonEmptyString(buildManifest.mode)) {
+      bindingIssues.push("build_mode_missing");
+      evidenceValid = false;
+    } else if (buildManifest.mode !== mode) {
       bindingIssues.push(`build_mode_mismatch:expected=${mode}:actual=${buildManifest.mode}`);
+      evidenceValid = false;
     }
     if (args["expected-candidate-sha"] && buildManifest.actual_candidate_sha !== args["expected-candidate-sha"]) {
       bindingIssues.push(`build_candidate_sha_mismatch:expected=${args["expected-candidate-sha"]}:actual=${buildManifest.actual_candidate_sha ?? "null"}`);
+      evidenceValid = false;
     }
     if (args["expected-run-id"] && String(buildManifest.run_id) !== String(args["expected-run-id"])) {
       bindingIssues.push(`build_run_id_mismatch:expected=${args["expected-run-id"]}:actual=${buildManifest.run_id ?? "null"}`);
+      evidenceValid = false;
     }
     if (args["expected-attempt"] && String(buildManifest.attempt) !== String(args["expected-attempt"])) {
       bindingIssues.push(`build_attempt_mismatch:expected=${args["expected-attempt"]}:actual=${buildManifest.attempt ?? "null"}`);
+      evidenceValid = false;
     }
-    if (args["expected-tgz-sha256"] && buildManifest.package && buildManifest.package.sha256 !== args["expected-tgz-sha256"]) {
-      bindingIssues.push(`build_tgz_sha256_mismatch:expected=${args["expected-tgz-sha256"]}:actual=${buildManifest.package.sha256 ?? "null"}`);
+    if (args["expected-tgz-sha256"]) {
+      if (!isPlainObject(buildManifest.package) || !isNonEmptyString(buildManifest.package.sha256)) {
+        bindingIssues.push("build_package_missing");
+        evidenceValid = false;
+      } else if (buildManifest.package.sha256 !== args["expected-tgz-sha256"]) {
+        bindingIssues.push(`build_tgz_sha256_mismatch:expected=${args["expected-tgz-sha256"]}:actual=${buildManifest.package.sha256}`);
+        evidenceValid = false;
+      }
     }
   }
-  if (execManifest && typeof execManifest.mode === "string" && execManifest.mode !== mode) {
-    bindingIssues.push(`mode_mismatch:expected=${mode}:actual=${execManifest.mode}`);
-  }
-  if (execManifest && args["expected-run-id"] && String(execManifest.run_id) !== String(args["expected-run-id"])) {
-    bindingIssues.push(`manifest_run_id_mismatch:expected=${args["expected-run-id"]}:actual=${execManifest.run_id}`);
-  }
-  if (execManifest && args["expected-attempt"] && String(execManifest.attempt) !== String(args["expected-attempt"])) {
-    bindingIssues.push(`manifest_attempt_mismatch:expected=${args["expected-attempt"]}:actual=${execManifest.attempt}`);
+  if (!executionSkipped && execManifest) {
+    if (!isNonEmptyString(execManifest.mode)) {
+      bindingIssues.push("exec_mode_missing");
+      evidenceValid = false;
+    } else if (execManifest.mode !== mode) {
+      bindingIssues.push(`mode_mismatch:expected=${mode}:actual=${execManifest.mode}`);
+      evidenceValid = false;
+    }
+    if (args["expected-run-id"] && String(execManifest.run_id) !== String(args["expected-run-id"])) {
+      bindingIssues.push(`manifest_run_id_mismatch:expected=${args["expected-run-id"]}:actual=${execManifest.run_id}`);
+      evidenceValid = false;
+    }
+    if (args["expected-attempt"] && String(execManifest.attempt) !== String(args["expected-attempt"])) {
+      bindingIssues.push(`manifest_attempt_mismatch:expected=${args["expected-attempt"]}:actual=${execManifest.attempt}`);
+      evidenceValid = false;
+    }
   }
 
   let infrastructureStatus = "ok";
-  let evidenceValid = true;
   if (executionSkipped) {
     infrastructureStatus = "skipped";
     evidenceValid = false;
@@ -1073,6 +1107,10 @@ function main() {
     const staleSeparated = Boolean(
       ci05 && ci05.stale_results_count >= 1 && Array.isArray(ci05.stale_revisions) && ci05.stale_revisions.includes("R156"),
     );
+    if (!foreignTgzRejected) {
+      bindingIssues.push("foreign_tgz_check_invalid_or_missing");
+      evidenceValid = false;
+    }
     experimentStatus = evidenceValid && staleSeparated && foreignTgzRejected ? "passed" : "failed";
   } else if (mode === "ci06_stop_after_b03") {
     const firstThreeOk = ["B01", "B02", "B03"].every(

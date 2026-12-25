@@ -517,6 +517,113 @@ test("B6.2-01 & B6.2-02: end-to-end CI-01, CI-04, CI-05, CI-06, CI-07, CI-08 on 
       assert.equal(rr.evidence_usable, false, m);
     }
 
+    // B6.5-01: missing build, corrupt "{", missing build.mode, missing build.package, missing exec.mode
+    const bmCi08 = writeBuildManifest(join(tmp, "bm-ci08"), { sha, tgzPath, tgzSha: tgzInfo.sha256, mode: "ci08_skip_execution", runId: "2001", attempt: "1" });
+    for (const [m, skipped] of [["standard", "false"], ["ci08_skip_execution", "true"]]) {
+      const missingBmDir = join(tmp, `verify-b65-missing-bm-${m}`);
+      const rMissing = spawnSync(process.execPath, [
+        VERIFY_SCRIPT,
+        "--expectations", EXPECTATIONS,
+        "--build-manifest", join(tmp, "does-not-exist-build.json"),
+        ...(skipped === "false" ? ["--exec-dir", execDir1] : []),
+        "--out-dir", missingBmDir,
+        "--expected-candidate-sha", sha,
+        "--expected-tgz-sha256", tgzInfo.sha256,
+        "--expected-run-id", "2001",
+        "--expected-attempt", "1",
+        "--mode", m,
+        "--execution-skipped", skipped,
+      ], { encoding: "utf8" });
+      assert.equal(rMissing.status, 1, `missing build in ${m}`);
+      const repMissing = JSON.parse(readFileSync(join(missingBmDir, "report.json"), "utf8"));
+      assert.equal(repMissing.experiment_status, "failed");
+      assert.equal(repMissing.evidence_usable, false);
+
+      const corruptBmPath = join(tmp, `corrupt-bm-${m}.json`);
+      writeFileSync(corruptBmPath, "{", "utf8");
+      const corruptBmDir = join(tmp, `verify-b65-corrupt-bm-${m}`);
+      const rCorrupt = spawnSync(process.execPath, [
+        VERIFY_SCRIPT,
+        "--expectations", EXPECTATIONS,
+        "--build-manifest", corruptBmPath,
+        ...(skipped === "false" ? ["--exec-dir", execDir1] : []),
+        "--out-dir", corruptBmDir,
+        "--expected-candidate-sha", sha,
+        "--expected-tgz-sha256", tgzInfo.sha256,
+        "--expected-run-id", "2001",
+        "--expected-attempt", "1",
+        "--mode", m,
+        "--execution-skipped", skipped,
+      ], { encoding: "utf8" });
+      assert.equal(rCorrupt.status, 1, `corrupt build in ${m}`);
+      assert.equal(JSON.parse(readFileSync(join(corruptBmDir, "report.json"), "utf8")).evidence_usable, false);
+
+      const noModeBmPath = join(tmp, `nomode-bm-${m}.json`);
+      const noModeBm = JSON.parse(readFileSync(m === "standard" ? buildManifestPath : bmCi08, "utf8"));
+      delete noModeBm.mode;
+      writeFileSync(noModeBmPath, JSON.stringify(noModeBm, null, 2) + "\n", "utf8");
+      const noModeDir = join(tmp, `verify-b65-nomode-bm-${m}`);
+      const rNoMode = spawnSync(process.execPath, [
+        VERIFY_SCRIPT,
+        "--expectations", EXPECTATIONS,
+        "--build-manifest", noModeBmPath,
+        ...(skipped === "false" ? ["--exec-dir", execDir1] : []),
+        "--out-dir", noModeDir,
+        "--expected-candidate-sha", sha,
+        "--expected-tgz-sha256", tgzInfo.sha256,
+        "--expected-run-id", "2001",
+        "--expected-attempt", "1",
+        "--mode", m,
+        "--execution-skipped", skipped,
+      ], { encoding: "utf8" });
+      assert.equal(rNoMode.status, 1, `missing build.mode in ${m}`);
+      assert.equal(JSON.parse(readFileSync(join(noModeDir, "report.json"), "utf8")).evidence_usable, false);
+
+      const noPkgBmPath = join(tmp, `nopkg-bm-${m}.json`);
+      const noPkgBm = JSON.parse(readFileSync(m === "standard" ? buildManifestPath : bmCi08, "utf8"));
+      delete noPkgBm.package;
+      writeFileSync(noPkgBmPath, JSON.stringify(noPkgBm, null, 2) + "\n", "utf8");
+      const noPkgDir = join(tmp, `verify-b65-nopkg-bm-${m}`);
+      const rNoPkg = spawnSync(process.execPath, [
+        VERIFY_SCRIPT,
+        "--expectations", EXPECTATIONS,
+        "--build-manifest", noPkgBmPath,
+        ...(skipped === "false" ? ["--exec-dir", execDir1] : []),
+        "--out-dir", noPkgDir,
+        "--expected-candidate-sha", sha,
+        "--expected-tgz-sha256", tgzInfo.sha256,
+        "--expected-run-id", "2001",
+        "--expected-attempt", "1",
+        "--mode", m,
+        "--execution-skipped", skipped,
+      ], { encoding: "utf8" });
+      assert.equal(rNoPkg.status, 1, `missing build.package in ${m}`);
+      assert.equal(JSON.parse(readFileSync(join(noPkgDir, "report.json"), "utf8")).evidence_usable, false);
+    }
+
+    // Missing exec.mode in standard
+    const execNoMode = join(tmp, "exec-no-mode");
+    cpSync(execDir1, execNoMode, { recursive: true });
+    const enmPath = join(execNoMode, "manifest.json");
+    const enm = JSON.parse(readFileSync(enmPath, "utf8"));
+    delete enm.mode;
+    writeFileSync(enmPath, JSON.stringify(enm, null, 2) + "\n", "utf8");
+    const verifyNoExecMode = join(tmp, "verify-b65-no-exec-mode");
+    const rNoExecMode = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", EXPECTATIONS,
+      "--build-manifest", buildManifestPath,
+      "--exec-dir", execNoMode,
+      "--out-dir", verifyNoExecMode,
+      "--expected-candidate-sha", sha,
+      "--expected-tgz-sha256", tgzInfo.sha256,
+      "--expected-run-id", "2001",
+      "--expected-attempt", "1",
+      "--mode", "standard",
+    ], { encoding: "utf8" });
+    assert.equal(rNoExecMode.status, 1);
+    assert.equal(JSON.parse(readFileSync(join(verifyNoExecMode, "report.json"), "utf8")).evidence_usable, false);
+
     // CI-07: Tampering one captured response in attempt 2 exposes mismatch while attempt 1 stays intact
     const execAttempt2 = join(tmp, "exec-2");
     cpSync(execDir1, execAttempt2, { recursive: true });
@@ -546,7 +653,6 @@ test("B6.2-01 & B6.2-02: end-to-end CI-01, CI-04, CI-05, CI-06, CI-07, CI-08 on 
     assert.equal(JSON.parse(readFileSync(join(verifyDir1, "report.json"), "utf8")).candidate_behavior, "matches_expected");
 
     // CI-08: Execution skipped
-    const bmCi08 = writeBuildManifest(join(tmp, "bm-ci08"), { sha, tgzPath, tgzSha: tgzInfo.sha256, mode: "ci08_skip_execution", runId: "2001", attempt: "1" });
     const verifyCi08 = join(tmp, "verify-ci08");
     const vRes08 = spawnSync(process.execPath, [
       VERIFY_SCRIPT,

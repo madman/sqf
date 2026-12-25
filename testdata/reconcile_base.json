@@ -1,0 +1,38 @@
+{
+  "obligations": [
+    {
+      "obligation_id": "ob-article-p95",
+      "subject": "demo-backend",
+      "revision": "R157",
+      "target": "Article API",
+      "rule": "demo.p95",
+      "rule_revision": "1",
+      "rps": 100,
+      "limit_ms": 300
+    },
+    {
+      "obligation_id": "ob-search-p95",
+      "subject": "demo-backend",
+      "revision": "R157",
+      "target": "Search API",
+      "rule": "demo.p95",
+      "rule_revision": "1",
+      "rps": 100,
+      "limit_ms": 300
+    }
+  ],
+  "results": [
+    {
+      "obligation_id": "ob-search-p95",
+      "subject": "demo-backend",
+      "revision": "R157",
+      "target": "Search API",
+      "rule": "demo.p95",
+      "rule_revision": "1",
+      "rps": 100,
+      "limit_ms": 300,
+      "outcome": "Pass",
+      "reason": "within_limit"
+    }
+  ]
+}

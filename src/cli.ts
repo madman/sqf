@@ -2,6 +2,9 @@
 import { readFileSync } from "node:fs";
 import { assess } from "./assessment/assess.js";
 import { DemoDecodeError, decodeDemoInputBytes } from "./demo/decode.js";
+import { ReconcileDecodeError, decodeReconcileInputBytes } from "./reconcile/decode.js";
+import { reconcile } from "./reconcile/reconcile.js";
+import { formatReconcileReportJson } from "./reconcile/report.js";
 import { formatReportJson } from "./report/json.js";
 
 function writeStderr(message: string): void {
@@ -22,12 +25,18 @@ function writeStdoutAll(data: string): Promise<void> {
 
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
-  if (args.length !== 2 || args[0] !== "demo" || args[1] === undefined || args[1].length === 0) {
-    writeStderr("usage: sqf demo FILE");
+  const command = args[0];
+  const filePath = args[1];
+  if (
+    args.length !== 2 ||
+    (command !== "demo" && command !== "reconcile") ||
+    filePath === undefined ||
+    filePath.length === 0
+  ) {
+    writeStderr("usage: sqf <demo|reconcile> FILE");
     return 2;
   }
 
-  const filePath = args[1];
   let bytes: Uint8Array;
   try {
     bytes = readFileSync(filePath);
@@ -37,21 +46,38 @@ async function main(): Promise<number> {
     return 1;
   }
 
-  let input;
-  try {
-    input = decodeDemoInputBytes(bytes);
-  } catch (err: unknown) {
-    if (err instanceof DemoDecodeError) {
-      writeStderr(`invalid input: ${err.message}`);
-      return 2;
+  let output: string;
+  if (command === "demo") {
+    let input;
+    try {
+      input = decodeDemoInputBytes(bytes);
+    } catch (err: unknown) {
+      if (err instanceof DemoDecodeError) {
+        writeStderr(`invalid input: ${err.message}`);
+        return 2;
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      writeStderr(`internal decode error: ${detail}`);
+      return 1;
     }
-    const detail = err instanceof Error ? err.message : String(err);
-    writeStderr(`internal decode error: ${detail}`);
-    return 1;
+    const result = assess(input);
+    output = formatReportJson(input, result);
+  } else {
+    let input;
+    try {
+      input = decodeReconcileInputBytes(bytes);
+    } catch (err: unknown) {
+      if (err instanceof ReconcileDecodeError) {
+        writeStderr(`invalid input: ${err.message}`);
+        return 2;
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      writeStderr(`internal decode error: ${detail}`);
+      return 1;
+    }
+    const report = reconcile(input);
+    output = formatReconcileReportJson(report);
   }
-
-  const result = assess(input);
-  const output = formatReportJson(input, result);
 
   try {
     await writeStdoutAll(output);

@@ -10,13 +10,13 @@ import {
   type RouteStep,
 } from "./types.js";
 
-interface RouteSpec {
+export interface RouteSpec {
   readonly role: string;
   readonly next_action: string;
   readonly close_when: string;
 }
 
-const ROUTE_TABLE: Record<IssueReason, RouteSpec> = {
+export const ROUTE_TABLE: Record<IssueReason, RouteSpec> = {
   scope: {
     role: "QualityOrchestrator",
     next_action: "review_scope",

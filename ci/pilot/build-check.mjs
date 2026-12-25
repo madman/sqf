@@ -53,6 +53,8 @@ function parseArgs(argv) {
       token === "--mode" ||
       token === "--repository" ||
       token === "--workflow-sha" ||
+      token === "--github-workflow-sha" ||
+      token === "--control-sha" ||
       token === "--baseline-sha" ||
       token === "--verifier-sha" ||
       token === "--run-id" ||
@@ -317,7 +319,9 @@ function main() {
     mode,
     requested_candidate_sha: requestedSha,
     actual_candidate_sha: actualHead,
-    workflow_sha: args["workflow-sha"] ?? null,
+    workflow_sha: args["github-workflow-sha"] ?? args["workflow-sha"] ?? null,
+    github_workflow_sha: args["github-workflow-sha"] ?? args["workflow-sha"] ?? null,
+    control_sha: args["control-sha"] ?? args["workflow-sha"] ?? null,
     baseline_sha: args["baseline-sha"] ?? null,
     verifier_sha: args["verifier-sha"] ?? null,
     run_id: args["run-id"] ?? "local",

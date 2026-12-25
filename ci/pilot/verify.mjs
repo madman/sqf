@@ -587,6 +587,15 @@ function main() {
   if (expectedTgzSha && actualTgzSha && expectedTgzSha !== actualTgzSha) {
     bindingIssues.push(`tgz_sha256_mismatch:expected=${expectedTgzSha}:actual=${actualTgzSha}`);
   }
+  if (execManifest && typeof execManifest.mode === "string" && execManifest.mode !== mode) {
+    bindingIssues.push(`mode_mismatch:expected=${mode}:actual=${execManifest.mode}`);
+  }
+  if (execManifest && args["expected-run-id"] && String(execManifest.run_id) !== String(args["expected-run-id"])) {
+    bindingIssues.push(`manifest_run_id_mismatch:expected=${args["expected-run-id"]}:actual=${execManifest.run_id}`);
+  }
+  if (execManifest && args["expected-attempt"] && String(execManifest.attempt) !== String(args["expected-attempt"])) {
+    bindingIssues.push(`manifest_attempt_mismatch:expected=${args["expected-attempt"]}:actual=${execManifest.attempt}`);
+  }
 
   let infrastructureStatus = "ok";
   let evidenceValid = true;
@@ -761,25 +770,63 @@ function main() {
     }
   }
 
-  // 2. Repeat byte-equality check for B01-B09
+  // 2. Repeat byte-equality check for B01-B09 WITH full provenance, duplicate & extra ID checks
   const repeatMismatches = [];
+  const repeatDuplicateIds = [];
+  const repeatExtraIds = [];
+  const repeatBindingIssues = [];
   let repeatStatus = "ok";
   if (executionSkipped || repeatLoad.records.length === 0) {
     repeatStatus = "not_available";
   } else {
-    const repeatById = new Map(repeatLoad.records.map((r) => [r.data.case_id, r.data]));
+    for (const pe of repeatLoad.parseErrors) {
+      repeatBindingIssues.push(`repeat_corrupt_file:${pe.file}`);
+    }
+    const repeatById = new Map();
+    for (const rec of repeatLoad.records) {
+      const id = typeof rec.data.case_id === "string" ? rec.data.case_id : rec.file;
+      if (!repeatById.has(id)) {
+        repeatById.set(id, [rec.data]);
+      } else {
+        repeatDuplicateIds.push(id);
+        repeatById.get(id).push(rec.data);
+      }
+      if (!expectedDemoIds.includes(id)) {
+        repeatExtraIds.push(id);
+      }
+    }
+    if (repeatDuplicateIds.length > 0) {
+      repeatBindingIssues.push(`repeat_duplicate_ids:${[...new Set(repeatDuplicateIds)].join(",")}`);
+    }
+    if (repeatExtraIds.length > 0) {
+      repeatBindingIssues.push(`repeat_extra_ids:${[...new Set(repeatExtraIds)].join(",")}`);
+    }
     for (const tc of exp.demo_cases) {
+      const inputObj = { ...exp.demo_defaults, ...tc.override };
+      const expectedInputSha = sha256Bytes(Buffer.from(serializeExactJson(inputObj, 0) + "\n", "utf8"));
       const first = demoById.get(tc.id);
-      const second = repeatById.get(tc.id);
-      if (!first || !second) {
-        repeatStatus = "incomplete";
+      const secondList = repeatById.get(tc.id);
+      if (!first || !secondList || secondList.length === 0) {
+        if (repeatStatus === "ok") repeatStatus = "incomplete";
         continue;
+      }
+      const second = secondList[0];
+      if (second.scenario !== "demo_repeat") {
+        repeatBindingIssues.push(`repeat:${tc.id}:invalid_scenario:${second.scenario ?? "null"}`);
+      }
+      const bIssues = validateBinding(second, { ...baseBinding, input_sha256: expectedInputSha });
+      if (bIssues.length > 0) {
+        repeatBindingIssues.push(`repeat:${tc.id}:${bIssues.join(",")}`);
       }
       if (first.stdout !== second.stdout || first.exit_code !== second.exit_code) {
         repeatMismatches.push(tc.id);
       }
     }
-    if (repeatMismatches.length > 0) {
+    if (repeatBindingIssues.length > 0) {
+      bindingIssues.push(...repeatBindingIssues);
+      repeatStatus = "invalid_provenance";
+      evidenceValid = false;
+    } else if (repeatMismatches.length > 0) {
       repeatStatus = "mismatch";
       evidenceValid = false;
     }
@@ -926,9 +973,17 @@ function main() {
     });
   }
 
-  // Determine separate axes
+  // Determine separate axes: NEVER conflate missing/not_executed with mismatch_detected.
   const reconcileAllMatched = reconcileResults.every((r) => r.status === "matched");
+  const reconcileAnyMismatch = reconcileResults.some((r) => r.status === "rejected" || r.status === "invalid_json");
   const acceptanceAllMatched = acceptanceResults.every((r) => r.status === "matched");
+  const acceptanceAnyMismatch = acceptanceResults.some((r) => r.status === "mismatch" || r.status === "rejected" || r.status === "invalid_json");
+  const anyUnusableOrMissing =
+    demoAnyUnusable ||
+    missingIds.length > 0 ||
+    reconcileResults.some((r) => r.status === "missing" || r.status === "not_executed") ||
+    acceptanceResults.some((r) => r.status === "missing" || r.status === "not_executed");
+
   const b02Result = demoResults.find((r) => r.id === "B02");
   const b02DetectedFail = b02Result && b02Result.status === "mismatch" && b02Result.outcome === "Fail";
 
@@ -937,26 +992,44 @@ function main() {
     candidateBehavior = "not_observed";
   } else if (bindingIssues.length > 0 || conflictingRecords.length > 0) {
     candidateBehavior = "untrusted_evidence";
-  } else if (demoAnyMismatch || !reconcileAllMatched || !acceptanceAllMatched) {
+  } else if (demoAnyMismatch || reconcileAnyMismatch || acceptanceAnyMismatch) {
     candidateBehavior = "mismatch_detected";
-  } else if (demoAnyUnusable || missingIds.length > 0) {
+  } else if (anyUnusableOrMissing) {
     candidateBehavior = "incomplete";
   } else if (demoAllMatch && reconcileAllMatched && acceptanceAllMatched && repeatStatus === "ok") {
     candidateBehavior = "matches_expected";
   }
 
+  const foreignTgzCheck = execManifest?.foreign_tgz_check ?? null;
+  const foreignTgzRejected =
+    Boolean(
+      foreignTgzCheck &&
+        foreignTgzCheck.attempted === true &&
+        foreignTgzCheck.rejected === true &&
+        foreignTgzCheck.reason === "tgz_sha256_mismatch",
+    );
+
   let experimentStatus = "inconclusive";
-  if (mode === "ci02_boundary" || mode === "ci03_boundary_and_expected") {
-    experimentStatus = b02DetectedFail && bindingIssues.length === 0 ? "passed" : "failed";
+  if (bindingIssues.length > 0 || conflictingRecords.length > 0) {
+    experimentStatus = "failed";
+  } else if (mode === "ci02_boundary" || mode === "ci03_boundary_and_expected") {
+    experimentStatus = b02DetectedFail && evidenceValid ? "passed" : "failed";
   } else if (mode === "ci04_scope_gap") {
     const ci04 = acceptanceResults.find((r) => r.id === "ACC-CI04-OMIT-ARTICLE");
     experimentStatus =
+      evidenceValid &&
       ci04 &&
       ci04.reconcile_list_completeness === "Complete" &&
       ci04.scope_status === "gap_detected" &&
       ci04.scope_reason === "missing_from_plan_and_results"
         ? "passed"
         : "failed";
+  } else if (mode === "ci05_stale_and_foreign") {
+    const ci05 = acceptanceResults.find((r) => r.id === "ACC-CI05-STALE-R156");
+    const staleSeparated = Boolean(
+      ci05 && ci05.stale_results_count >= 1 && Array.isArray(ci05.stale_revisions) && ci05.stale_revisions.includes("R156"),
+    );
+    experimentStatus = evidenceValid && staleSeparated && foreignTgzRejected ? "passed" : "failed";
   } else if (mode === "ci06_stop_after_b03") {
     const firstThreeOk = ["B01", "B02", "B03"].every(
       (id) => demoResults.find((r) => r.id === id)?.status === "matched",
@@ -967,11 +1040,9 @@ function main() {
     experimentStatus = firstThreeOk && restNotExecuted ? "passed" : "failed";
   } else if (mode === "ci08_skip_execution") {
     experimentStatus = executionSkipped && missingIds.length === allExpectedIds.length ? "passed" : "failed";
-  } else if (mode === "ci05_stale_and_foreign") {
-    experimentStatus = bindingIssues.length > 0 || acceptanceResults.some((r) => r.stale_results_count > 0) ? "passed" : "failed";
   } else {
     experimentStatus =
-      candidateBehavior === "matches_expected" && evidenceValid && bindingIssues.length === 0
+      candidateBehavior === "matches_expected" && evidenceValid
         ? "passed"
         : "failed";
   }
@@ -995,7 +1066,9 @@ function main() {
     binding: {
       requested_candidate_sha: expectedCandidateSha,
       actual_candidate_sha: actualCandidateSha,
+      github_workflow_sha: buildManifest?.github_workflow_sha ?? execManifest?.github_workflow_sha ?? null,
       workflow_sha: buildManifest?.workflow_sha ?? execManifest?.workflow_sha ?? null,
+      control_sha: buildManifest?.control_sha ?? execManifest?.control_sha ?? null,
       baseline_sha: buildManifest?.baseline_sha ?? execManifest?.baseline_sha ?? null,
       verifier_sha: buildManifest?.verifier_sha ?? execManifest?.verifier_sha ?? null,
       expected_tgz_sha256: expectedTgzSha,
@@ -1004,6 +1077,8 @@ function main() {
       run_id: runId,
       attempt,
     },
+    expectations_visible_to_execution: execManifest?.expectations_visible_to_execution ?? null,
+    foreign_tgz_check: foreignTgzCheck,
     self_check_status: buildManifest?.self_check_status ?? execManifest?.self_check_status ?? "unknown",
     candidate_behavior: candidateBehavior,
     experiment_status: experimentStatus,
@@ -1020,6 +1095,9 @@ function main() {
     repeat_check: {
       status: repeatStatus,
       mismatches: repeatMismatches,
+      duplicate_ids: [...new Set(repeatDuplicateIds)],
+      extra_ids: [...new Set(repeatExtraIds)],
+      binding_issues: repeatBindingIssues,
     },
     demo_results: demoResults,
     reconcile_results: reconcileResults,

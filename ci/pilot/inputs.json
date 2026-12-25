@@ -1,0 +1,323 @@
+{
+  "schema_version": 1,
+  "input_set_version": "b1.2-pilot-v1",
+  "origin": "pilot-inputs-only",
+  "demo_defaults": {
+    "subject": "demo-backend",
+    "revision": "R157",
+    "target": "Search API",
+    "rule": "demo.p95",
+    "rule_revision": "1",
+    "rps": 100,
+    "limit_ms": 300,
+    "evaluated": true,
+    "observation": {
+      "id": "obs-1",
+      "p95_ms": 280,
+      "rps": 100,
+      "revision": "R157",
+      "target": "Search API",
+      "usable": true
+    }
+  },
+  "demo_cases": [
+    {
+      "id": "B01",
+      "override": {}
+    },
+    {
+      "id": "B02",
+      "override": {
+        "observation": {
+          "id": "obs-1",
+          "p95_ms": 300,
+          "rps": 100,
+          "revision": "R157",
+          "target": "Search API",
+          "usable": true
+        }
+      }
+    },
+    {
+      "id": "B03",
+      "override": {
+        "observation": {
+          "id": "obs-1",
+          "p95_ms": 301,
+          "rps": 100,
+          "revision": "R157",
+          "target": "Search API",
+          "usable": true
+        }
+      }
+    },
+    {
+      "id": "B04",
+      "override": {
+        "rps": 50,
+        "limit_ms": 200
+      }
+    },
+    {
+      "id": "B05",
+      "override": {
+        "observation": {
+          "id": "obs-1",
+          "p95_ms": 280,
+          "rps": 100,
+          "revision": "R156",
+          "target": "Search API",
+          "usable": true
+        }
+      }
+    },
+    {
+      "id": "B06",
+      "override": {
+        "observation": null
+      }
+    },
+    {
+      "id": "B07",
+      "override": {
+        "observation": {
+          "id": "obs-1",
+          "p95_ms": 280,
+          "rps": 100,
+          "revision": "R157",
+          "target": "Search API",
+          "usable": false
+        }
+      }
+    },
+    {
+      "id": "B08",
+      "override": {
+        "evaluated": false,
+        "observation": null
+      }
+    },
+    {
+      "id": "B09",
+      "override": {
+        "limit_ms": null,
+        "evaluated": false
+      }
+    }
+  ],
+  "reconcile_cases": [
+    {
+      "id": "REC-BASE",
+      "input": {
+        "obligations": [
+          {
+            "obligation_id": "ob-article-p95",
+            "subject": "demo-backend",
+            "revision": "R157",
+            "target": "Article API",
+            "rule": "demo.p95",
+            "rule_revision": "1",
+            "rps": 100,
+            "limit_ms": 300
+          },
+          {
+            "obligation_id": "ob-search-p95",
+            "subject": "demo-backend",
+            "revision": "R157",
+            "target": "Search API",
+            "rule": "demo.p95",
+            "rule_revision": "1",
+            "rps": 100,
+            "limit_ms": 300
+          }
+        ],
+        "results": [
+          {
+            "obligation_id": "ob-search-p95",
+            "subject": "demo-backend",
+            "revision": "R157",
+            "target": "Search API",
+            "rule": "demo.p95",
+            "rule_revision": "1",
+            "rps": 100,
+            "limit_ms": 300,
+            "outcome": "Pass",
+            "reason": "within_limit"
+          }
+        ]
+      }
+    },
+    {
+      "id": "REC-CONFLICT",
+      "input": {
+        "obligations": [
+          {
+            "obligation_id": "ob-search-p95",
+            "subject": "demo-backend",
+            "revision": "R157",
+            "target": "Search API",
+            "rule": "demo.p95",
+            "rule_revision": "1",
+            "rps": 100,
+            "limit_ms": 300
+          }
+        ],
+        "results": [
+          {
+            "obligation_id": "ob-search-p95",
+            "subject": "demo-backend",
+            "revision": "R157",
+            "target": "Search API",
+            "rule": "demo.p95",
+            "rule_revision": "1",
+            "rps": 100,
+            "limit_ms": 300,
+            "outcome": "Pass",
+            "reason": "within_limit"
+          },
+          {
+            "obligation_id": "ob-search-p95",
+            "subject": "demo-backend",
+            "revision": "R157",
+            "target": "Search API",
+            "rule": "demo.p95",
+            "rule_revision": "1",
+            "rps": 100,
+            "limit_ms": 300,
+            "outcome": "Fail",
+            "reason": "above_limit"
+          }
+        ]
+      }
+    },
+    {
+      "id": "REC-INT64",
+      "input": {
+        "obligations": [
+          {
+            "obligation_id": "ob-search-p95",
+            "subject": "demo-backend",
+            "revision": "R157",
+            "target": "Search API",
+            "rule": "demo.p95",
+            "rule_revision": "1",
+            "rps": 100,
+            "limit_ms": 9007199254740993
+          }
+        ],
+        "results": [
+          {
+            "obligation_id": "ob-search-p95",
+            "subject": "demo-backend",
+            "revision": "R157",
+            "target": "Search API",
+            "rule": "demo.p95",
+            "rule_revision": "1",
+            "rps": 100,
+            "limit_ms": 9007199254740992,
+            "outcome": "Pass",
+            "reason": "within_limit"
+          }
+        ]
+      }
+    }
+  ],
+  "acceptance_cases": [
+    {
+      "id": "ACC-CI04-OMIT-ARTICLE",
+      "plan_revision": "R157",
+      "plan_obligations": [
+        {
+          "obligation_id": "ob-search-p95",
+          "subject": "demo-backend",
+          "revision": "R157",
+          "target": "Search API",
+          "rule": "demo.p95",
+          "rule_revision": "1",
+          "rps": 100,
+          "limit_ms": 300
+        }
+      ],
+      "results_revision": "R157",
+      "results": [
+        {
+          "obligation_id": "ob-search-p95",
+          "subject": "demo-backend",
+          "revision": "R157",
+          "target": "Search API",
+          "rule": "demo.p95",
+          "rule_revision": "1",
+          "rps": 100,
+          "limit_ms": 300,
+          "outcome": "Pass",
+          "reason": "within_limit"
+        }
+      ]
+    },
+    {
+      "id": "ACC-CI05-STALE-R156",
+      "plan_revision": "R157",
+      "plan_obligations": [
+        {
+          "obligation_id": "ob-article-p95",
+          "subject": "demo-backend",
+          "revision": "R157",
+          "target": "Article API",
+          "rule": "demo.p95",
+          "rule_revision": "1",
+          "rps": 100,
+          "limit_ms": 300
+        },
+        {
+          "obligation_id": "ob-search-p95",
+          "subject": "demo-backend",
+          "revision": "R157",
+          "target": "Search API",
+          "rule": "demo.p95",
+          "rule_revision": "1",
+          "rps": 100,
+          "limit_ms": 300
+        }
+      ],
+      "results_revision": "R157",
+      "results": [
+        {
+          "obligation_id": "ob-search-p95",
+          "subject": "demo-backend",
+          "revision": "R157",
+          "target": "Search API",
+          "rule": "demo.p95",
+          "rule_revision": "1",
+          "rps": 100,
+          "limit_ms": 300,
+          "outcome": "Pass",
+          "reason": "within_limit"
+        },
+        {
+          "obligation_id": "ob-article-p95",
+          "subject": "demo-backend",
+          "revision": "R157",
+          "target": "Article API",
+          "rule": "demo.p95",
+          "rule_revision": "1",
+          "rps": 100,
+          "limit_ms": 300,
+          "outcome": "Pass",
+          "reason": "within_limit"
+        }
+      ],
+      "late_stale_result": {
+        "obligation_id": "ob-article-p95",
+        "subject": "demo-backend",
+        "revision": "R156",
+        "target": "Article API",
+        "rule": "demo.p95",
+        "rule_revision": "1",
+        "rps": 100,
+        "limit_ms": 300,
+        "outcome": "Pass",
+        "reason": "within_limit"
+      }
+    }
+  ]
+}

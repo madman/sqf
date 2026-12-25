@@ -4,12 +4,13 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { inspectTarball } from "./build-check.mjs";
 import {
   parseExactJsonBytes,
@@ -30,13 +31,15 @@ function parseArgs(argv) {
     if (
       token === "--build-manifest" ||
       token === "--tgz" ||
+      token === "--inputs" ||
       token === "--expectations" ||
       token === "--out-dir" ||
       token === "--mode" ||
       token === "--run-id" ||
       token === "--attempt" ||
       token === "--timeout-ms" ||
-      token === "--expected-tgz-sha256"
+      token === "--expected-tgz-sha256" ||
+      token === "--foreign-tgz"
     ) {
       const value = argv[i + 1];
       if (value === undefined || value.startsWith("--")) {
@@ -54,6 +57,90 @@ function parseArgs(argv) {
 function getNpmVersion() {
   const res = spawnSync("npm", ["--version"], { encoding: "utf8" });
   return res.status === 0 ? res.stdout.trim() : "unknown";
+}
+
+function verifyArtifactGate(tgzPath, expectedSha256) {
+  if (!tgzPath || !existsSync(tgzPath)) {
+    return { ok: false, status: "missing_artifact", reason: "tgz_missing", sha256: null, size_bytes: null };
+  }
+  const inspected = inspectTarball(tgzPath);
+  if (!inspected.ok) {
+    return {
+      ok: false,
+      status: "invalid_artifact",
+      reason: `tarball_${inspected.reason}`,
+      sha256: inspected.sha256,
+      size_bytes: inspected.size_bytes,
+    };
+  }
+  if (expectedSha256 && inspected.sha256 !== expectedSha256) {
+    return {
+      ok: false,
+      status: "digest_mismatch",
+      reason: "tgz_sha256_mismatch",
+      sha256: inspected.sha256,
+      size_bytes: inspected.size_bytes,
+    };
+  }
+  return {
+    ok: true,
+    status: "ok",
+    reason: "ok",
+    sha256: inspected.sha256,
+    size_bytes: inspected.size_bytes,
+  };
+}
+
+function listVisibleControlFiles(inputsPath) {
+  const dir = dirname(inputsPath);
+  if (!existsSync(dir)) return [];
+  try {
+    return readdirSync(dir).sort();
+  } catch {
+    return [];
+  }
+}
+
+function runForeignTgzDigestProbe(expectedTgzSha, foreignTgzArg, tempDir) {
+  let foreignPath = foreignTgzArg ? resolve(foreignTgzArg) : null;
+  let source = "provided";
+  if (!foreignPath) {
+    // Build a minimal valid foreign tarball in tempDir to exercise the real digest gate.
+    const pkgDir = join(tempDir, "foreign-pkg", "package", "dist");
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(join(pkgDir, "cli.js"), "#!/usr/bin/env node\nconsole.log('{}');\n", "utf8");
+    writeFileSync(
+      join(tempDir, "foreign-pkg", "package", "package.json"),
+      JSON.stringify({ name: "sqf", version: "0.0.0-foreign", bin: { sqf: "dist/cli.js" } }),
+      "utf8",
+    );
+    foreignPath = join(tempDir, "sqf-foreign-probe.tgz");
+    const tarRes = spawnSync("tar", ["-czf", foreignPath, "-C", join(tempDir, "foreign-pkg"), "package"], {
+      encoding: "utf8",
+    });
+    if (tarRes.status !== 0) {
+      return {
+        attempted: true,
+        rejected: false,
+        source: "synthetic_probe_failed",
+        reason: "tar_create_failed",
+        expected_sha256: expectedTgzSha,
+        foreign_sha256: null,
+      };
+    }
+    source = "synthetic_foreign_probe";
+  }
+
+  const gate = verifyArtifactGate(foreignPath, expectedTgzSha);
+  return {
+    attempted: true,
+    rejected: !gate.ok && gate.status === "digest_mismatch",
+    source,
+    gate_status: gate.status,
+    reason: gate.reason,
+    expected_sha256: expectedTgzSha,
+    foreign_sha256: gate.sha256,
+  };
 }
 
 function installTarballIsolated(tgzPath, workDir) {
@@ -210,23 +297,20 @@ function makeObservationBase({
   };
 }
 
-function runCliCase({
-  cliPath,
-  inputDir,
-  fileName,
-  payloadBytes,
-  meta,
-  timeoutMs,
-}) {
+function runCliCase({ cliPath, inputDir, fileName, payloadBytes, meta, timeoutMs }) {
   const inputPath = join(inputDir, fileName);
   writeFileSync(inputPath, payloadBytes);
   const startedAt = new Date().toISOString();
   const t0 = Date.now();
-  const res = spawnSync(process.execPath, [cliPath, meta.action === "demo" ? "demo" : "reconcile", inputPath], {
-    encoding: "utf8",
-    timeout: timeoutMs,
-    maxBuffer: 4 * 1024 * 1024,
-  });
+  const res = spawnSync(
+    process.execPath,
+    [cliPath, meta.action === "demo" ? "demo" : "reconcile", inputPath],
+    {
+      encoding: "utf8",
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+    },
+  );
   const finishedAt = new Date().toISOString();
   const classified = classifyCliExecution(res);
   return {
@@ -241,6 +325,64 @@ function runCliCase({
 function writeObservation(obsDir, obs, suffix = "") {
   const filename = suffix ? `${obs.case_id}.${suffix}.json` : `${obs.case_id}.json`;
   writeFileSync(join(obsDir, filename), serializeExactJson(obs) + "\n", "utf8");
+}
+
+function buildManifest({
+  mode,
+  runId,
+  attempt,
+  inputSetVersion,
+  buildManifest,
+  candidateSha,
+  execStatus,
+  execReason,
+  expectedTgzSha,
+  actualTgzSha,
+  tgzPath,
+  tgzSizeBytes,
+  commands,
+  startedAt,
+  visibleControlFiles,
+  foreignTgzCheck,
+  installStderr,
+}) {
+  return {
+    schema_version: 1,
+    mode,
+    run_id: runId,
+    attempt,
+    input_set_version: inputSetVersion,
+    repository: buildManifest?.repository ?? "madman/sqf",
+    requested_candidate_sha: buildManifest?.requested_candidate_sha ?? null,
+    actual_candidate_sha: candidateSha,
+    github_workflow_sha: buildManifest?.github_workflow_sha ?? buildManifest?.workflow_sha ?? null,
+    workflow_sha: buildManifest?.workflow_sha ?? null,
+    control_sha: buildManifest?.control_sha ?? buildManifest?.workflow_sha ?? null,
+    baseline_sha: buildManifest?.baseline_sha ?? null,
+    verifier_sha: buildManifest?.verifier_sha ?? null,
+    build_status: buildManifest?.build_status ?? "unknown",
+    self_check_status: buildManifest?.self_check_status ?? "unknown",
+    execution_status: execStatus,
+    execution_reason: execReason,
+    expected_tgz_sha256: expectedTgzSha,
+    actual_tgz_sha256: actualTgzSha,
+    tgz_filename: tgzPath ? basename(tgzPath) : null,
+    tgz_size_bytes: tgzSizeBytes,
+    visible_control_files: visibleControlFiles,
+    expectations_visible_to_execution: visibleControlFiles.includes("expectations.json"),
+    foreign_tgz_check: foreignTgzCheck ?? null,
+    ...(installStderr ? { install_stderr: installStderr } : {}),
+    runtime: {
+      node: process.version,
+      npm: getNpmVersion(),
+      platform: os.platform(),
+      arch: os.arch(),
+      cpus: os.cpus().length,
+    },
+    commands,
+    started_at: startedAt,
+    finished_at: new Date().toISOString(),
+  };
 }
 
 function main() {
@@ -258,51 +400,39 @@ function main() {
   mkdirSync(obsDir, { recursive: true });
   mkdirSync(repeatDir, { recursive: true });
 
-  const expectationsPath = resolve(args.expectations ?? join(process.cwd(), "ci/pilot/expectations.json"));
-  const expectations = parseExactJsonBytes(readFileSync(expectationsPath));
-  const inputSetVersion = expectations.input_set_version;
+  // Prefer input-only file (no expected answers present on execution runner).
+  const defaultInputs = join(process.cwd(), "ci/pilot/inputs.json");
+  const inputsPath = resolve(args.inputs ?? args.expectations ?? defaultInputs);
+  const inputSet = parseExactJsonBytes(readFileSync(inputsPath));
+  const inputSetVersion = inputSet.input_set_version;
+  const visibleControlFiles = listVisibleControlFiles(inputsPath);
 
-  let buildManifest = null;
+  let buildManifestObj = null;
   if (args["build-manifest"] && existsSync(args["build-manifest"])) {
-    buildManifest = parseExactJsonBytes(readFileSync(args["build-manifest"]));
+    buildManifestObj = parseExactJsonBytes(readFileSync(args["build-manifest"]));
   }
 
-  const mode = args.mode ?? buildManifest?.mode ?? "standard";
-  const runId = args["run-id"] ?? buildManifest?.run_id ?? "local";
-  const attempt = args.attempt ?? buildManifest?.attempt ?? "1";
-  const candidateSha = buildManifest?.actual_candidate_sha ?? null;
+  const mode = args.mode ?? buildManifestObj?.mode ?? "standard";
+  const runId = args["run-id"] ?? buildManifestObj?.run_id ?? "local";
+  const attempt = args.attempt ?? buildManifestObj?.attempt ?? "1";
+  const candidateSha = buildManifestObj?.actual_candidate_sha ?? null;
   const timeoutMs = args["timeout-ms"] ? Number.parseInt(args["timeout-ms"], 10) : DEFAULT_TIMEOUT_MS;
-  const expectedTgzSha = args["expected-tgz-sha256"] ?? buildManifest?.package?.sha256 ?? null;
-  const tgzPath = args.tgz ? resolve(args.tgz) : buildManifest?.package?.path ?? null;
+  const expectedTgzSha = args["expected-tgz-sha256"] ?? buildManifestObj?.package?.sha256 ?? null;
+  const tgzPath = args.tgz ? resolve(args.tgz) : buildManifestObj?.package?.path ?? null;
 
   const startedAt = new Date().toISOString();
   const commands = [];
-  let tgzInspection = null;
-  let actualTgzSha = null;
-  let execStatus = "ok";
-  let execReason = "completed";
 
-  // Verify tarball presence, digest, size, and allowed contents BEFORE installing.
-  if (!tgzPath || !existsSync(tgzPath)) {
-    execStatus = "missing_artifact";
-    execReason = "tgz_missing";
-  } else {
-    tgzInspection = inspectTarball(tgzPath);
-    actualTgzSha = tgzInspection.sha256;
-    if (!tgzInspection.ok) {
-      execStatus = "invalid_artifact";
-      execReason = `tarball_${tgzInspection.reason}`;
-    } else if (expectedTgzSha && actualTgzSha !== expectedTgzSha) {
-      execStatus = "digest_mismatch";
-      execReason = "tgz_sha256_mismatch";
-    }
-  }
+  const gate = verifyArtifactGate(tgzPath, expectedTgzSha);
+  let execStatus = gate.ok ? "ok" : gate.status;
+  let execReason = gate.ok ? "completed" : gate.reason;
+  const actualTgzSha = gate.sha256;
+  let foreignTgzCheck = null;
 
-  if (execStatus !== "ok") {
-    // Emit explicit missing_artifact / not_executed records so Verification never guesses.
-    for (const tc of expectations.demo_cases) {
+  if (!gate.ok) {
+    for (const tc of inputSet.demo_cases) {
       const payloadBytes = Buffer.from(
-        serializeExactJson({ ...expectations.demo_defaults, ...tc.override }, 0) + "\n",
+        serializeExactJson({ ...inputSet.demo_defaults, ...tc.override }, 0) + "\n",
         "utf8",
       );
       writeObservation(obsDir, {
@@ -330,80 +460,69 @@ function main() {
         duration_ms: 0,
       });
     }
-    const manifest = {
-      schema_version: 1,
-      mode,
-      run_id: runId,
-      attempt,
-      input_set_version: inputSetVersion,
-      repository: buildManifest?.repository ?? "madman/sqf",
-      requested_candidate_sha: buildManifest?.requested_candidate_sha ?? null,
-      actual_candidate_sha: candidateSha,
-      workflow_sha: buildManifest?.workflow_sha ?? null,
-      baseline_sha: buildManifest?.baseline_sha ?? null,
-      verifier_sha: buildManifest?.verifier_sha ?? null,
-      build_status: buildManifest?.build_status ?? "unknown",
-      self_check_status: buildManifest?.self_check_status ?? "unknown",
-      execution_status: execStatus,
-      execution_reason: execReason,
-      expected_tgz_sha256: expectedTgzSha,
-      actual_tgz_sha256: actualTgzSha,
-      tgz_filename: tgzPath ? basename(tgzPath) : null,
-      tgz_size_bytes: tgzInspection?.size_bytes ?? null,
-      runtime: {
-        node: process.version,
-        npm: getNpmVersion(),
-        platform: os.platform(),
-        arch: os.arch(),
-        cpus: os.cpus().length,
-      },
-      commands,
-      started_at: startedAt,
-      finished_at: new Date().toISOString(),
-    };
-    writeFileSync(join(outDir, "manifest.json"), serializeExactJson(manifest) + "\n", "utf8");
+    writeFileSync(
+      join(outDir, "manifest.json"),
+      serializeExactJson(
+        buildManifest({
+          mode,
+          runId,
+          attempt,
+          inputSetVersion,
+          buildManifest: buildManifestObj,
+          candidateSha,
+          execStatus,
+          execReason,
+          expectedTgzSha,
+          actualTgzSha,
+          tgzPath,
+          tgzSizeBytes: gate.size_bytes,
+          commands,
+          startedAt,
+          visibleControlFiles,
+          foreignTgzCheck,
+        }),
+      ) + "\n",
+      "utf8",
+    );
     return 1;
   }
 
   const workDir = mkdtempSync(join(os.tmpdir(), "sqf-pilot-exec-"));
   try {
+    if (mode === "ci05_stale_and_foreign") {
+      foreignTgzCheck = runForeignTgzDigestProbe(expectedTgzSha ?? actualTgzSha, args["foreign-tgz"], workDir);
+      commands.push("foreign-tgz digest gate probe (must reject with tgz_sha256_mismatch)");
+    }
+
     const install = installTarballIsolated(tgzPath, workDir);
     if (!install.ok) {
       execStatus = "install_failed";
       execReason = install.reason;
-      const manifest = {
-        schema_version: 1,
-        mode,
-        run_id: runId,
-        attempt,
-        input_set_version: inputSetVersion,
-        repository: buildManifest?.repository ?? "madman/sqf",
-        requested_candidate_sha: buildManifest?.requested_candidate_sha ?? null,
-        actual_candidate_sha: candidateSha,
-        workflow_sha: buildManifest?.workflow_sha ?? null,
-        baseline_sha: buildManifest?.baseline_sha ?? null,
-        verifier_sha: buildManifest?.verifier_sha ?? null,
-        build_status: buildManifest?.build_status ?? "unknown",
-        self_check_status: buildManifest?.self_check_status ?? "unknown",
-        execution_status: execStatus,
-        execution_reason: execReason,
-        expected_tgz_sha256: expectedTgzSha,
-        actual_tgz_sha256: actualTgzSha,
-        tgz_filename: basename(tgzPath),
-        tgz_size_bytes: tgzInspection.size_bytes,
-        install_stderr: install.stderr,
-        runtime: {
-          node: process.version,
-          npm: getNpmVersion(),
-          platform: os.platform(),
-          arch: os.arch(),
-          cpus: os.cpus().length,
-        },
-        commands,
-        started_at: startedAt,
-        finished_at: new Date().toISOString(),
-      };
-      writeFileSync(join(outDir, "manifest.json"), serializeExactJson(manifest) + "\n", "utf8");
+      writeFileSync(
+        join(outDir, "manifest.json"),
+        serializeExactJson(
+          buildManifest({
+            mode,
+            runId,
+            attempt,
+            inputSetVersion,
+            buildManifest: buildManifestObj,
+            candidateSha,
+            execStatus,
+            execReason,
+            expectedTgzSha,
+            actualTgzSha,
+            tgzPath,
+            tgzSizeBytes: gate.size_bytes,
+            commands,
+            startedAt,
+            visibleControlFiles,
+            foreignTgzCheck,
+            installStderr: install.stderr,
+          }),
+        ) + "\n",
+        "utf8",
+      );
       return 1;
     }
 
@@ -412,15 +531,14 @@ function main() {
     commands.push("sqf demo <input.json> (B01-B09 + repeat)");
     commands.push("sqf reconcile <input.json> (REC-BASE, REC-CONFLICT, REC-INT64, ACC-*)");
 
-    // 1. Demo cases B01-B09 (inputs only — NO expected answers passed to CLI)
     const stopAfterB03 = mode === "ci06_stop_after_b03";
     let stopped = false;
-    for (const tc of expectations.demo_cases) {
+
+    for (const tc of inputSet.demo_cases) {
       const payloadBytes = Buffer.from(
-        serializeExactJson({ ...expectations.demo_defaults, ...tc.override }, 0) + "\n",
+        serializeExactJson({ ...inputSet.demo_defaults, ...tc.override }, 0) + "\n",
         "utf8",
       );
-      const inputSha = sha256Bytes(payloadBytes);
       const meta = makeObservationBase({
         candidateSha,
         tgzSha256: actualTgzSha,
@@ -430,7 +548,7 @@ function main() {
         runId,
         attempt,
         action: "demo",
-        inputSha256: inputSha,
+        inputSha256: sha256Bytes(payloadBytes),
       });
 
       if (stopped) {
@@ -466,14 +584,12 @@ function main() {
       }
     }
 
-    // 2. Byte-identical repeat run of B01-B09 under identical conditions (unless stopped)
     if (!stopped) {
-      for (const tc of expectations.demo_cases) {
+      for (const tc of inputSet.demo_cases) {
         const payloadBytes = Buffer.from(
-          serializeExactJson({ ...expectations.demo_defaults, ...tc.override }, 0) + "\n",
+          serializeExactJson({ ...inputSet.demo_defaults, ...tc.override }, 0) + "\n",
           "utf8",
         );
-        const inputSha = sha256Bytes(payloadBytes);
         const meta = makeObservationBase({
           candidateSha,
           tgzSha256: actualTgzSha,
@@ -483,7 +599,7 @@ function main() {
           runId,
           attempt,
           action: "demo",
-          inputSha256: inputSha,
+          inputSha256: sha256Bytes(payloadBytes),
         });
         const obs = runCliCase({
           cliPath: install.cliPath,
@@ -497,8 +613,7 @@ function main() {
       }
     }
 
-    // 3. Controlled reconcile cases
-    for (const rc of expectations.reconcile_cases) {
+    for (const rc of inputSet.reconcile_cases) {
       const payloadBytes = Buffer.from(serializeExactJson(rc.input, 0) + "\n", "utf8");
       const meta = makeObservationBase({
         candidateSha,
@@ -539,8 +654,7 @@ function main() {
       writeObservation(obsDir, obs);
     }
 
-    // 4. Controlled acceptance reconcile inputs (for replay verifier without running candidate)
-    for (const ac of expectations.acceptance_cases) {
+    for (const ac of inputSet.acceptance_cases) {
       const allResults = ac.late_stale_result
         ? [...ac.results, ac.late_stale_result]
         : ac.results;
@@ -595,38 +709,30 @@ function main() {
     rmSync(workDir, { recursive: true, force: true });
   }
 
-  const manifest = {
-    schema_version: 1,
-    mode,
-    run_id: runId,
-    attempt,
-    input_set_version: inputSetVersion,
-    repository: buildManifest?.repository ?? "madman/sqf",
-    requested_candidate_sha: buildManifest?.requested_candidate_sha ?? null,
-    actual_candidate_sha: candidateSha,
-    workflow_sha: buildManifest?.workflow_sha ?? null,
-    baseline_sha: buildManifest?.baseline_sha ?? null,
-    verifier_sha: buildManifest?.verifier_sha ?? null,
-    build_status: buildManifest?.build_status ?? "unknown",
-    self_check_status: buildManifest?.self_check_status ?? "unknown",
-    execution_status: execStatus,
-    execution_reason: execReason,
-    expected_tgz_sha256: expectedTgzSha,
-    actual_tgz_sha256: actualTgzSha,
-    tgz_filename: basename(tgzPath),
-    tgz_size_bytes: tgzInspection.size_bytes,
-    runtime: {
-      node: process.version,
-      npm: getNpmVersion(),
-      platform: os.platform(),
-      arch: os.arch(),
-      cpus: os.cpus().length,
-    },
-    commands,
-    started_at: startedAt,
-    finished_at: new Date().toISOString(),
-  };
-  writeFileSync(join(outDir, "manifest.json"), serializeExactJson(manifest) + "\n", "utf8");
+  writeFileSync(
+    join(outDir, "manifest.json"),
+    serializeExactJson(
+      buildManifest({
+        mode,
+        runId,
+        attempt,
+        inputSetVersion,
+        buildManifest: buildManifestObj,
+        candidateSha,
+        execStatus,
+        execReason,
+        expectedTgzSha,
+        actualTgzSha,
+        tgzPath,
+        tgzSizeBytes: gate.size_bytes,
+        commands,
+        startedAt,
+        visibleControlFiles,
+        foreignTgzCheck,
+      }),
+    ) + "\n",
+    "utf8",
+  );
   return 0;
 }
 

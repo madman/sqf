@@ -56,9 +56,15 @@ jobs:
     steps:
       - name: Validate trigger inputs
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
           CANDIDATE_SHA: ${{ env.CANDIDATE_REF }}
           PILOT_MODE: ${{ env.RESOLVED_MODE }}
         run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$GIT_REF" != "refs/heads/main" ]; then
+            echo "::error::Manual workflow_dispatch is restricted to refs/heads/main (got $GIT_REF)"
+            exit 2
+          fi
           if ! [[ "$CANDIDATE_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
             echo "::error::candidate_sha must be a full lowercase hex commit SHA (40 or 64 chars)"
             exit 2
@@ -100,7 +106,8 @@ jobs:
         env:
           CANDIDATE_SHA: ${{ env.CANDIDATE_REF }}
           PILOT_MODE: ${{ env.RESOLVED_MODE }}
-          WORKFLOW_SHA: ${{ env.CONTROL_REF }}
+          GITHUB_WORKFLOW_SHA: ${{ github.sha }}
+          CONTROL_SHA: ${{ env.CONTROL_REF }}
           RUN_ID: ${{ github.run_id }}
           ATTEMPT: ${{ github.run_attempt }}
           REPOSITORY: ${{ github.repository }}
@@ -111,9 +118,10 @@ jobs:
             --requested-sha "$CANDIDATE_SHA" \
             --mode "$PILOT_MODE" \
             --repository "$REPOSITORY" \
-            --workflow-sha "$WORKFLOW_SHA" \
-            --baseline-sha "$WORKFLOW_SHA" \
-            --verifier-sha "$WORKFLOW_SHA" \
+            --github-workflow-sha "$GITHUB_WORKFLOW_SHA" \
+            --control-sha "$CONTROL_SHA" \
+            --baseline-sha "$CONTROL_SHA" \
+            --verifier-sha "$CONTROL_SHA" \
             --run-id "$RUN_ID" \
             --attempt "$ATTEMPT"
 
@@ -153,12 +161,24 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Checkout trusted control revision (inputs & harness only)
+      - name: Checkout trusted control harness ONLY (no expectations or verifier)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.CONTROL_REF }}
           path: control
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            ci/pilot/build-check.mjs
+            ci/pilot/execute.mjs
+            ci/pilot/json.mjs
+            ci/pilot/inputs.json
+
+      - name: Assert expectations and verifier are absent from Execution runner
+        run: |
+          test ! -e control/ci/pilot/expectations.json
+          test ! -e control/ci/pilot/verify.mjs
+          ls -la control/ci/pilot/
 
       - name: Setup Node 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -181,7 +201,7 @@ jobs:
           TGZ_PATH=$(find pilot-build-in -maxdepth 1 -name '*.tgz' | head -n 1 || true)
           ARGS=(
             --build-manifest pilot-build-in/build-manifest.json
-            --expectations control/ci/pilot/expectations.json
+            --inputs control/ci/pilot/inputs.json
             --out-dir pilot-exec-out
             --mode "$PILOT_MODE"
             --run-id "$RUN_ID"

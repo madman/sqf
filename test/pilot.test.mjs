@@ -23,6 +23,7 @@ const BUILD_SCRIPT = resolve(ROOT, "ci/pilot/build-check.mjs");
 const EXEC_SCRIPT = resolve(ROOT, "ci/pilot/execute.mjs");
 const VERIFY_SCRIPT = resolve(ROOT, "ci/pilot/verify.mjs");
 const EXPECTATIONS = resolve(ROOT, "ci/pilot/expectations.json");
+const INPUTS_ONLY = resolve(ROOT, "ci/pilot/inputs.json");
 const WORKFLOW_FILE = resolve(ROOT, ".github/workflows/sqf-pilot.yml");
 
 function packRealTarball(outDir) {
@@ -72,7 +73,18 @@ test("Workflow static policy: reporting-only pull_request + workflow_dispatch, p
   assert.doesNotMatch(yml, /^\s+if:.*\benv\./m);
   assert.match(yml, /CONTROL_REF:.*github\.event\.pull_request\.base\.sha/);
   assert.match(yml, /CANDIDATE_REF:.*github\.event\.pull_request\.head\.sha/);
+  assert.match(yml, /refs\/heads\/main/);
+  assert.match(yml, /sparse-checkout:/);
+  assert.match(yml, /test ! -e control\/ci\/pilot\/expectations\.json/);
+  assert.match(yml, /--inputs control\/ci\/pilot\/inputs\.json/);
+  assert.match(yml, /GITHUB_WORKFLOW_SHA:/);
+  assert.match(yml, /CONTROL_SHA:/);
   assert.doesNotMatch(yml, /\bsecrets\./);
+
+  const inputsRaw = readFileSync(INPUTS_ONLY, "utf8");
+  for (const forbidden of ["expected_scope", "expected_list_completeness", "expected_summary", "explanation_terms", '"expected":']) {
+    assert.equal(inputsRaw.includes(forbidden), false, `inputs.json must not contain ${forbidden}`);
+  }
   assert.doesNotMatch(yml, /packages:\s*write/);
   assert.doesNotMatch(yml, /pull-requests:\s*write/);
   assert.match(yml, /persist-credentials:\s*false/);
@@ -243,13 +255,13 @@ test("B6.2-01 & B6.2-02: end-to-end CI-01, CI-04, CI-05, CI-06, CI-07, CI-08 on 
     const tamperManifest = JSON.parse(readFileSync(join(execTampered, "manifest.json"), "utf8"));
     assert.equal(tamperManifest.execution_status, "digest_mismatch");
 
-    // CI-06: Controlled stop after B03 preserves B01-B03 and marks B04-B09 not_executed
+    // CI-06 (clean B01-B03, B04-B09 not_executed): candidate_behavior MUST be "incomplete", NOT "mismatch_detected"
     const execCi06 = join(tmp, "exec-ci06");
     const execRes06 = spawnSync(process.execPath, [
       EXEC_SCRIPT,
       "--build-manifest", buildManifestPath,
       "--tgz", tgzPath,
-      "--expectations", EXPECTATIONS,
+      "--inputs", INPUTS_ONLY,
       "--out-dir", execCi06,
       "--mode", "ci06_stop_after_b03",
       "--run-id", "2001",
@@ -273,9 +285,155 @@ test("B6.2-01 & B6.2-02: end-to-end CI-01, CI-04, CI-05, CI-06, CI-07, CI-08 on 
     assert.equal(verifyRes06.status, 0, verifyRes06.stderr);
     const rep06 = JSON.parse(readFileSync(join(verifyCi06, "report.json"), "utf8"));
     assert.equal(rep06.experiment_status, "passed");
+    assert.equal(rep06.candidate_behavior, "incomplete");
     assert.equal(rep06.demo_results.find((r) => r.id === "B03").outcome, "Fail");
     assert.equal(rep06.demo_results.find((r) => r.id === "B04").status, "not_executed");
     assert.equal(rep06.demo_results.find((r) => r.id === "B09").status, "not_executed");
+
+    // CI-06 with real B02 mismatch + B04-B09 not_executed: candidate_behavior MUST be "mismatch_detected"
+    const execCi06Bad = join(tmp, "exec-ci06-bad");
+    cpSync(execCi06, execCi06Bad, { recursive: true });
+    const badB02Path = join(execCi06Bad, "observations", "B02.json");
+    const badB02 = JSON.parse(readFileSync(badB02Path, "utf8"));
+    badB02.stdout = badB02.stdout.replace('"outcome":"Pass"', '"outcome":"Fail"').replace('"within_limit"', '"above_limit"');
+    writeFileSync(badB02Path, JSON.stringify(badB02, null, 2) + "\n", "utf8");
+    const verifyCi06Bad = join(tmp, "verify-ci06-bad");
+    const vRes06Bad = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", EXPECTATIONS,
+      "--build-manifest", buildManifestPath,
+      "--exec-dir", execCi06Bad,
+      "--out-dir", verifyCi06Bad,
+      "--expected-candidate-sha", sha,
+      "--expected-tgz-sha256", tgzInfo.sha256,
+      "--expected-run-id", "2001",
+      "--expected-attempt", "1",
+      "--mode", "ci06_stop_after_b03",
+    ], { encoding: "utf8" });
+    assert.equal(vRes06Bad.status, 1);
+    const rep06Bad = JSON.parse(readFileSync(join(verifyCi06Bad, "report.json"), "utf8"));
+    assert.equal(rep06Bad.candidate_behavior, "mismatch_detected");
+    assert.equal(rep06Bad.experiment_status, "failed");
+
+    // B6.3 review #1: tampering repeat provenance (run_id + input_sha256) MUST fail verification
+    const execBadRepeat = join(tmp, "exec-bad-repeat");
+    cpSync(execDir1, execBadRepeat, { recursive: true });
+    const repB02Path = join(execBadRepeat, "observations-repeat", "B02.json");
+    const repB02 = JSON.parse(readFileSync(repB02Path, "utf8"));
+    repB02.run_id = "123";
+    repB02.input_sha256 = "0".repeat(64);
+    writeFileSync(repB02Path, JSON.stringify(repB02, null, 2) + "\n", "utf8");
+    const verifyBadRepeat = join(tmp, "verify-bad-repeat");
+    const vBadRepeat = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", EXPECTATIONS,
+      "--build-manifest", buildManifestPath,
+      "--exec-dir", execBadRepeat,
+      "--out-dir", verifyBadRepeat,
+      "--expected-candidate-sha", sha,
+      "--expected-tgz-sha256", tgzInfo.sha256,
+      "--expected-run-id", "2001",
+      "--expected-attempt", "1",
+      "--mode", "standard",
+    ], { encoding: "utf8" });
+    assert.equal(vBadRepeat.status, 1);
+    const repBadRepeat = JSON.parse(readFileSync(join(verifyBadRepeat, "report.json"), "utf8"));
+    assert.equal(repBadRepeat.experiment_status, "failed");
+    assert.equal(repBadRepeat.evidence_usable, false);
+    assert.equal(repBadRepeat.repeat_check.status, "invalid_provenance");
+
+    // B6.3 review #1: duplicate ID in observations-repeat/ MUST fail provenance
+    const execDupRepeat = join(tmp, "exec-dup-repeat");
+    cpSync(execDir1, execDupRepeat, { recursive: true });
+    cpSync(join(execDupRepeat, "observations-repeat", "B02.json"), join(execDupRepeat, "observations-repeat", "B02.dup.json"));
+    const verifyDupRepeat = join(tmp, "verify-dup-repeat");
+    const vDupRepeat = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", EXPECTATIONS,
+      "--build-manifest", buildManifestPath,
+      "--exec-dir", execDupRepeat,
+      "--out-dir", verifyDupRepeat,
+      "--expected-candidate-sha", sha,
+      "--expected-tgz-sha256", tgzInfo.sha256,
+      "--expected-run-id", "2001",
+      "--expected-attempt", "1",
+      "--mode", "standard",
+    ], { encoding: "utf8" });
+    assert.equal(vDupRepeat.status, 1);
+    const repDupRepeat = JSON.parse(readFileSync(join(verifyDupRepeat, "report.json"), "utf8"));
+    assert.equal(repDupRepeat.repeat_check.status, "invalid_provenance");
+    assert.deepEqual(repDupRepeat.repeat_check.duplicate_ids, ["B02"]);
+
+    // B6.3 review #2: wrong candidate_sha MUST NEVER pass CI-04, CI-05, CI-06, or CI-08
+    for (const m of ["ci04_scope_gap", "ci05_stale_and_foreign", "ci06_stop_after_b03"]) {
+      const vDir = join(tmp, `verify-wrong-sha-${m}`);
+      const vr = spawnSync(process.execPath, [
+        VERIFY_SCRIPT,
+        "--expectations", EXPECTATIONS,
+        "--build-manifest", buildManifestPath,
+        "--exec-dir", execDir1,
+        "--out-dir", vDir,
+        "--expected-candidate-sha", "0".repeat(64),
+        "--expected-tgz-sha256", tgzInfo.sha256,
+        "--expected-run-id", "2001",
+        "--expected-attempt", "1",
+        "--mode", m,
+      ], { encoding: "utf8" });
+      assert.equal(vr.status, 1, `Expected exit 1 for ${m} with wrong SHA`);
+      const rr = JSON.parse(readFileSync(join(vDir, "report.json"), "utf8"));
+      assert.equal(rr.experiment_status, "failed", m);
+      assert.equal(rr.evidence_usable, false, m);
+    }
+
+    // B6.3 review #2: standard CI-01 data with valid SHA MUST NOT pass ci05_stale_and_foreign
+    const verifyCi05OnStd = join(tmp, "verify-ci05-on-std");
+    const vCi05Std = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", EXPECTATIONS,
+      "--build-manifest", buildManifestPath,
+      "--exec-dir", execDir1,
+      "--out-dir", verifyCi05OnStd,
+      "--expected-candidate-sha", sha,
+      "--expected-tgz-sha256", tgzInfo.sha256,
+      "--expected-run-id", "2001",
+      "--expected-attempt", "1",
+      "--mode", "ci05_stale_and_foreign",
+    ], { encoding: "utf8" });
+    assert.equal(vCi05Std.status, 1);
+    assert.equal(JSON.parse(readFileSync(join(verifyCi05OnStd, "report.json"), "utf8")).experiment_status, "failed");
+
+    // B6.3 review #2: real CI-05 run records foreign_tgz_check.rejected=true AND stale R156 -> passed
+    const execCi05Real = join(tmp, "exec-ci05-real");
+    const execRes05Real = spawnSync(process.execPath, [
+      EXEC_SCRIPT,
+      "--build-manifest", buildManifestPath,
+      "--tgz", tgzPath,
+      "--inputs", INPUTS_ONLY,
+      "--out-dir", execCi05Real,
+      "--mode", "ci05_stale_and_foreign",
+      "--run-id", "2001",
+      "--attempt", "1",
+      "--expected-tgz-sha256", tgzInfo.sha256,
+    ], { encoding: "utf8" });
+    assert.equal(execRes05Real.status, 0, execRes05Real.stderr);
+    const verifyCi05Real = join(tmp, "verify-ci05-real");
+    const vCi05Real = spawnSync(process.execPath, [
+      VERIFY_SCRIPT,
+      "--expectations", EXPECTATIONS,
+      "--build-manifest", buildManifestPath,
+      "--exec-dir", execCi05Real,
+      "--out-dir", verifyCi05Real,
+      "--expected-candidate-sha", sha,
+      "--expected-tgz-sha256", tgzInfo.sha256,
+      "--expected-run-id", "2001",
+      "--expected-attempt", "1",
+      "--mode", "ci05_stale_and_foreign",
+    ], { encoding: "utf8" });
+    assert.equal(vCi05Real.status, 0, vCi05Real.stderr);
+    const repCi05Real = JSON.parse(readFileSync(join(verifyCi05Real, "report.json"), "utf8"));
+    assert.equal(repCi05Real.experiment_status, "passed");
+    assert.equal(repCi05Real.foreign_tgz_check.rejected, true);
+    assert.equal(repCi05Real.foreign_tgz_check.reason, "tgz_sha256_mismatch");
 
     // CI-07: Tampering one captured response in attempt 2 exposes mismatch while attempt 1 stays intact
     const execAttempt2 = join(tmp, "exec-2");
@@ -364,13 +522,15 @@ test("CI-02 & CI-03: mutated <= to < is detected even when self_check failed or 
     ], { encoding: "utf8" });
     assert.equal(execRes.status, 0, execRes.stderr);
 
-    // Simulate mutated candidate B02 output (strict < instead of <=)
-    const b02Path = join(execDir, "observations", "B02.json");
-    const b02Obs = JSON.parse(readFileSync(b02Path, "utf8"));
-    b02Obs.stdout = b02Obs.stdout
-      .replace('"outcome":"Pass"', '"outcome":"Fail"')
-      .replace('"reason":"within_limit"', '"reason":"above_limit"');
-    writeFileSync(b02Path, JSON.stringify(b02Obs, null, 2) + "\n", "utf8");
+    // Simulate mutated candidate B02 output (strict < instead of <=) in both primary and repeat
+    for (const dirName of ["observations", "observations-repeat"]) {
+      const b02Path = join(execDir, dirName, "B02.json");
+      const b02Obs = JSON.parse(readFileSync(b02Path, "utf8"));
+      b02Obs.stdout = b02Obs.stdout
+        .replace('"outcome":"Pass"', '"outcome":"Fail"')
+        .replace('"reason":"within_limit"', '"reason":"above_limit"');
+      writeFileSync(b02Path, JSON.stringify(b02Obs, null, 2) + "\n", "utf8");
+    }
 
     const verifyDir = join(tmp, "verify");
     const vRes = spawnSync(process.execPath, [

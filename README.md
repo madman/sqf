@@ -1,13 +1,14 @@
 # sqf · Локальний CLI (PR-001 / PR-002)
 
 Автономний TypeScript CLI для проєкту **Software Quality Factory (B1.2)**.
-Містить дві локальні команди:
+Містить три локальні команди:
 - `sqf demo FILE` — перевіряє підготовлений JSON-файл, виконує чисту оцінку з точними цілими `int64` (`bigint`) і виводить стабільний JSON-звіт українською мовою.
 - `sqf reconcile FILE` — звіряє задані очікувані обов’язки та результати (пропуски, дублікати, конфлікти, невідповідні профілі та `Revision`), не переоцінюючи `Assessment`.
+- `sqf route FILE` — локально відтворює події одного виробничого завдання (`b8.2-v1`) і після кожної доставки показує відкриті питання, підставу, відповідального, наступну дію, умову закриття та обмеження повторів (`retry_hold`).
 
 Незалежна процедура приймання PR-003 знаходиться окремо в [acceptance/README.md](acceptance/README.md) і **навмисно не входить до npm-пакета**.
 
-> **Межі довіри та обсягу:** команди працюють на підготовлених даних (`demo` позначає `source: "synthetic-external"`, `reconcile` — `scope: "listed_obligations_only"` і `product_completeness: "not_established"`). CLI не читає репозиторій продукту, не виконує вимірювань, не має мережевих викликів і не ухвалює `Decision` (`decision: null` завжди).
+> **Межі довіри та обсягу:** команди працюють на підготовлених даних (`demo` позначає `source: "synthetic-external"`, `reconcile` — `scope: "listed_obligations_only"` і `product_completeness: "not_established"`, `route` реалізує контракт-пропозицію `b8.2-v1` і не змінює нормативну модель Track A). CLI не читає репозиторій продукту, не виконує вимірювань, не має мережевих викликів, не виконує переходів (`executed_actions: []` у `route`) і не ухвалює `Decision` (`decision: null` завжди).
 
 ## Команди розробника
 
@@ -32,6 +33,7 @@ node test/packed.mjs "$tmp/$tgz"
 ```sh
 node dist/cli.js demo testdata/B01.json
 node dist/cli.js reconcile testdata/reconcile_base.json
+node dist/cli.js route path/to/SF-01.json
 ```
 
 Або через готовий локальний tarball:

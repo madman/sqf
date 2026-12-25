@@ -6,6 +6,9 @@ import { ReconcileDecodeError, decodeReconcileInputBytes } from "./reconcile/dec
 import { reconcile } from "./reconcile/reconcile.js";
 import { formatReconcileReportJson } from "./reconcile/report.js";
 import { formatReportJson } from "./report/json.js";
+import { RouteDecodeError, decodeRouteInputBytes } from "./route/decode.js";
+import { formatRouteReportJson } from "./route/report.js";
+import { route } from "./route/route.js";
 
 function writeStderr(message: string): void {
   process.stderr.write(`sqf: ${message}\n`);
@@ -29,11 +32,11 @@ async function main(): Promise<number> {
   const filePath = args[1];
   if (
     args.length !== 2 ||
-    (command !== "demo" && command !== "reconcile") ||
+    (command !== "demo" && command !== "reconcile" && command !== "route") ||
     filePath === undefined ||
     filePath.length === 0
   ) {
-    writeStderr("usage: sqf <demo|reconcile> FILE");
+    writeStderr("usage: sqf <demo|reconcile|route> FILE");
     return 2;
   }
 
@@ -62,7 +65,7 @@ async function main(): Promise<number> {
     }
     const result = assess(input);
     output = formatReportJson(input, result);
-  } else {
+  } else if (command === "reconcile") {
     let input;
     try {
       input = decodeReconcileInputBytes(bytes);
@@ -77,6 +80,21 @@ async function main(): Promise<number> {
     }
     const report = reconcile(input);
     output = formatReconcileReportJson(report);
+  } else {
+    let input;
+    try {
+      input = decodeRouteInputBytes(bytes);
+    } catch (err: unknown) {
+      if (err instanceof RouteDecodeError) {
+        writeStderr(`invalid input: ${err.message}`);
+        return 2;
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      writeStderr(`internal decode error: ${detail}`);
+      return 1;
+    }
+    const report = route(input);
+    output = formatRouteReportJson(report);
   }
 
   try {

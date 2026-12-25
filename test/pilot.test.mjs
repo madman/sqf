@@ -69,6 +69,7 @@ test("Workflow static policy: reporting-only pull_request + workflow_dispatch, p
   assert.match(yml, /^\s+pull_request:/m);
   assert.doesNotMatch(yml, /^\s+push:/m);
   assert.doesNotMatch(yml, /^\s+pull_request_target:/m);
+  assert.doesNotMatch(yml, /^\s+if:.*\benv\./m);
   assert.match(yml, /CONTROL_REF:.*github\.event\.pull_request\.base\.sha/);
   assert.match(yml, /CANDIDATE_REF:.*github\.event\.pull_request\.head\.sha/);
   assert.doesNotMatch(yml, /\bsecrets\./);

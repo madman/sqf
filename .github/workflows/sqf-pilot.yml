@@ -147,7 +147,7 @@ jobs:
   execution:
     name: Execution (Packed CLI)
     needs: build
-    if: always() && needs.build.result != 'cancelled' && env.RESOLVED_MODE != 'ci08_skip_execution'
+    if: always() && needs.build.result != 'cancelled' && (github.event_name == 'pull_request' || inputs.mode != 'ci08_skip_execution')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -47,3 +47,18 @@
 | CI-06 | `cb2c0a0` / `cb2c0a0` | [51821246331](https://github.com/madman/sqf/actions/runs/51821246331) / #1 | `infra=degraded`, B01–03 збережено, B04–09 явно `not_executed`, вигаданого `Fail` немає | **Passed** | ~67s / невідомо | Немає |
 | CI-07 | `cb2c0a0` / `cb2c0a0` | База: [51821224407](https://github.com/madman/sqf/actions/runs/51821224407) / #1 та локальна симуляція #2 | Спроба #1 чиста; у симульованій спробі #2 змінено B02 → `repeat_check=mismatch`, `mismatches=["B02"]`, `decision=null` | **Passed** | локально ~2s / невідомо | Симуляція відокремлена від поведінки реального CLI |
 | CI-08 | `cb2c0a0` / `cb2c0a0` | [51821251324](https://github.com/madman/sqf/actions/runs/51821251324) / #1 | `Execution` пропущено (`skipped`), `Verification` зафіксував `infra=skipped`, `candidate_behavior=not_observed`, `observation_missing`; інтервал звірки `17:22:17Z–17:22:33Z` | **Passed** | ~52s / невідомо | Очікування відсутнього запуску звірено зовні через інтервал часу |
+
+## Фінальне підтвердження B6.5 (`c292ab8`, 25.12.2026)
+
+- **Workflow / Control / Verifier SHA:** `c292ab8e391437e2911ecda4bbf63216d106bd4dbd0294d0f524979fb3cff7f2`
+- **Кандидат B5:** `cb2c0a01c4cdc263851e0960b082b5b4204e5354aff1ee2160cc92b55f007bd0`
+- **Зовнішнє вікно запуску (UTC):** `2026-12-25T19:19:45Z` – `2026-12-25T19:19:55Z`
+- **Ізоляція Execution:** `expectations_visible_to_execution=false` у всіх запусках із `Execution`.
+
+| Дослід | Run URL | Статус / Поведінка | Ключові перевірки |
+|---|---|---|---|
+| CI-01 (`standard`) | [51835484084](https://github.com/madman/sqf/actions/runs/51835484084) | `passed` / `matches_expected` | `evidence_usable=true`, `distinct_cli_ids=true`, `github_workflow_sha=c292ab8`, `binding_issues=[]`, `decision=null` |
+| CI-04 (`ci04_scope_gap`) | [51835487844](https://github.com/madman/sqf/actions/runs/51835487844) | `passed` / `matches_expected` | `evidence_usable=true`, `distinct_cli_ids=true`, `expectations_visible=false`, `binding_issues=[]`, `decision=null` |
+| CI-05 (`ci05_stale_and_foreign`) | [51835492044](https://github.com/madman/sqf/actions/runs/51835492044) | `passed` / `matches_expected` | `foreign_tgz_rejected=true`, `evidence_usable=true`, `distinct_cli_ids=true`, `binding_issues=[]`, `decision=null` |
+| CI-06 (`ci06_stop_after_b03`) | [51835495845](https://github.com/madman/sqf/actions/runs/51835495845) | `passed` / `incomplete` | `evidence_usable=false`, `expectations_visible=false`, `binding_issues=[]`, `decision=null` |
+| CI-08 (`ci08_skip_execution`) | [51835499536](https://github.com/madman/sqf/actions/runs/51835499536) | `passed` / `not_observed` | `evidence_usable=false`, `github_workflow_sha=c292ab8`, `binding_issues=[]`, `decision=null` |

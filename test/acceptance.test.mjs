@@ -294,7 +294,7 @@ test("Review regression: missing --cli and invalid outcome fail loudly without c
     assert.equal(repMissing.cli_version, "unknown");
     assert.equal(repMissing.reconcile_list_completeness, null);
 
-    // Invalid outcome
+    // Invalid outcome (caught during strict source validation before CLI call)
     const badResults = writeJson(root, "bad-results.json", {
       origin: "r",
       revision: "R157",
@@ -302,11 +302,10 @@ test("Review regression: missing --cli and invalid outcome fail loudly without c
     });
     const outBadOutcome = join(root, "out-bad-outcome");
     const rBad = runVerify({ expected, plan, results: badResults, out: outBadOutcome });
-    assert.equal(rBad.status, 1);
+    assert.equal(rBad.status, 0, rBad.stderr);
     const repBad = JSON.parse(readFileSync(join(outBadOutcome, "report.json"), "utf8"));
-    assert.equal(repBad.scope_status, "error");
-    assert.equal(repBad.scope_reason, "reconcile_cli_failed");
-    assert.equal(repBad.reconcile_exit_code, 2);
+    assert.equal(repBad.scope_status, "unconfirmed");
+    assert.equal(repBad.scope_reason, "results_invalid_result");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -385,6 +384,76 @@ test("Review regression: conflict shows scope_status=confirmed alongside list_co
     assert.equal(report.scope_status, "confirmed");
     assert.equal(report.reconcile_list_completeness, "Incomplete");
     assert.equal(report.decision, null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("B5 regression: short reconcile report stub is rejected as reconcile_report_invalid", () => {
+  const root = mkdtempSync(join(tmpdir(), "sqf-b5-short-"));
+  try {
+    const stub = join(root, "stub.mjs");
+    writeFileSync(stub, 'console.log(JSON.stringify({mode:"reconcile",list_completeness:"Complete"}));\n');
+    const expected = writeJson(root, "expected.json", { revision: "R157", obligations: [SEARCH_OB] });
+    const plan = writeJson(root, "plan.json", { revision: "R157", obligations: [SEARCH_OB] });
+    const results = writeJson(root, "results.json", { revision: "R157", results: [SEARCH_PASS] });
+    const out = join(root, "out");
+
+    const res = runVerify({ expected, plan, results, out, cli: stub });
+    assert.equal(res.status, 1);
+    const report = JSON.parse(readFileSync(join(out, "report.json"), "utf8"));
+    assert.equal(report.scope_status, "error");
+    assert.equal(report.scope_reason, "reconcile_report_invalid");
+    assert.equal(report.reconcile_list_completeness, null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("B5 regression: null obligation, duplicate obligation_id, and numeric revision header return unconfirmed", () => {
+  const root = mkdtempSync(join(tmpdir(), "sqf-b5-sources-"));
+  try {
+    const goodPlan = writeJson(root, "plan.json", { revision: "R157", obligations: [SEARCH_OB] });
+    const goodResults = writeJson(root, "results.json", { revision: "R157", results: [SEARCH_PASS] });
+    const goodExpected = writeJson(root, "expected.json", { revision: "R157", obligations: [SEARCH_OB] });
+
+    // null inside expected.obligations
+    const nullExp = writeJson(root, "null-expected.json", { revision: "R157", obligations: [null] });
+    const outNull = join(root, "out-null");
+    const rNull = runVerify({ expected: nullExp, plan: goodPlan, results: goodResults, out: outNull });
+    assert.equal(rNull.status, 0, rNull.stderr);
+    const repNull = JSON.parse(readFileSync(join(outNull, "report.json"), "utf8"));
+    assert.equal(repNull.scope_status, "unconfirmed");
+    assert.equal(repNull.scope_reason, "expected_scope_invalid_obligation");
+
+    // duplicate obligation_id in expected.obligations
+    const dupExp = writeJson(root, "dup-expected.json", {
+      revision: "R157",
+      obligations: [SEARCH_OB, SEARCH_OB],
+    });
+    const outDup = join(root, "out-dup");
+    const rDup = runVerify({ expected: dupExp, plan: goodPlan, results: goodResults, out: outDup });
+    assert.equal(rDup.status, 0, rDup.stderr);
+    const repDup = JSON.parse(readFileSync(join(outDup, "report.json"), "utf8"));
+    assert.equal(repDup.scope_status, "unconfirmed");
+    assert.equal(repDup.scope_reason, "expected_scope_duplicate_obligation");
+
+    // numeric results.revision = 156
+    const numRevResults = writeJson(root, "num-rev-results.json", {
+      revision: 156,
+      results: [SEARCH_PASS],
+    });
+    const outHeader = join(root, "out-header");
+    const rHeader = runVerify({
+      expected: goodExpected,
+      plan: goodPlan,
+      results: numRevResults,
+      out: outHeader,
+    });
+    assert.equal(rHeader.status, 0, rHeader.stderr);
+    const repHeader = JSON.parse(readFileSync(join(outHeader, "report.json"), "utf8"));
+    assert.equal(repHeader.scope_status, "unconfirmed");
+    assert.equal(repHeader.scope_reason, "results_invalid_revision");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

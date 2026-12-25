@@ -273,6 +273,149 @@ function isPlainObject(val) {
   return val !== null && typeof val === "object" && !Array.isArray(val);
 }
 
+const INT64_MAX = 9223372036854775807n;
+
+function hasKey(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isNonEmptyString(val) {
+  return typeof val === "string" && val.length > 0;
+}
+
+function isInt64InRange(val, min, max) {
+  return typeof val === "bigint" && val >= min && val <= max;
+}
+
+function isValidObligation(item) {
+  if (!isPlainObject(item)) return false;
+  if (
+    !isNonEmptyString(item.obligation_id) ||
+    !isNonEmptyString(item.subject) ||
+    !isNonEmptyString(item.revision) ||
+    !isNonEmptyString(item.target) ||
+    !isNonEmptyString(item.rule) ||
+    !isNonEmptyString(item.rule_revision)
+  ) {
+    return false;
+  }
+  if (!isInt64InRange(item.rps, 1n, INT64_MAX)) return false;
+  if (item.limit_ms !== null && !isInt64InRange(item.limit_ms, 0n, INT64_MAX)) return false;
+  return true;
+}
+
+function isValidResult(item) {
+  if (!isValidObligation(item)) return false;
+  const validOutcome =
+    item.outcome === null ||
+    item.outcome === "Pass" ||
+    item.outcome === "Fail" ||
+    item.outcome === "Inconclusive";
+  return validOutcome && isNonEmptyString(item.reason);
+}
+
+function validateObligationList(list) {
+  const seen = new Set();
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    if (!isValidObligation(item)) {
+      return { ok: false, reason: "invalid_item", index: i };
+    }
+    if (seen.has(item.obligation_id)) {
+      return { ok: false, reason: "duplicate_id", id: item.obligation_id };
+    }
+    seen.add(item.obligation_id);
+  }
+  return { ok: true };
+}
+
+function validateResultList(list) {
+  for (let i = 0; i < list.length; i += 1) {
+    if (!isValidResult(list[i])) {
+      return { ok: false, reason: "invalid_item", index: i };
+    }
+  }
+  return { ok: true };
+}
+
+function validateReconcileReport(report, planObs) {
+  if (!isPlainObject(report)) return false;
+  const requiredKeys = [
+    "mode",
+    "scope",
+    "list_completeness",
+    "product_completeness",
+    "summary",
+    "obligations",
+    "duplicates",
+    "unmatched_results",
+    "decision",
+  ];
+  for (const key of requiredKeys) {
+    if (!hasKey(report, key)) return false;
+  }
+  if (report.mode !== "reconcile") return false;
+  if (report.scope !== "listed_obligations_only") return false;
+  if (report.product_completeness !== "not_established") return false;
+  if (report.decision !== null) return false;
+  if (report.list_completeness !== "Complete" && report.list_completeness !== "Incomplete") {
+    return false;
+  }
+  if (
+    !isPlainObject(report.summary) ||
+    !Array.isArray(report.obligations) ||
+    !Array.isArray(report.duplicates) ||
+    !Array.isArray(report.unmatched_results)
+  ) {
+    return false;
+  }
+  const s = report.summary;
+  const summaryKeys = [
+    "total_obligations",
+    "matched",
+    "missing",
+    "conflict",
+    "duplicate_entries",
+    "unmatched_results",
+  ];
+  for (const key of summaryKeys) {
+    if (!hasKey(s, key) || typeof s[key] !== "bigint" || s[key] < 0n) return false;
+  }
+
+  let matched = 0n;
+  let missing = 0n;
+  let conflict = 0n;
+  const planIds = new Set(planObs.map((o) => o.obligation_id));
+  const reportIds = new Set();
+
+  for (const entry of report.obligations) {
+    if (!isPlainObject(entry)) return false;
+    if (!isValidObligation(entry.obligation)) return false;
+    if (typeof entry.has_duplicates !== "boolean") return false;
+    if (!Array.isArray(entry.matches)) return false;
+    if (entry.status === "matched") matched += 1n;
+    else if (entry.status === "missing") missing += 1n;
+    else if (entry.status === "conflict") conflict += 1n;
+    else return false;
+    reportIds.add(entry.obligation.obligation_id);
+  }
+
+  if (reportIds.size !== planIds.size) return false;
+  for (const id of planIds) {
+    if (!reportIds.has(id)) return false;
+  }
+
+  if (s.total_obligations !== BigInt(planObs.length)) return false;
+  if (s.total_obligations !== BigInt(report.obligations.length)) return false;
+  if (s.matched !== matched || s.missing !== missing || s.conflict !== conflict) return false;
+  if (s.duplicate_entries !== BigInt(report.duplicates.length)) return false;
+  if (s.unmatched_results !== BigInt(report.unmatched_results.length)) return false;
+
+  const expectedCompleteness = missing === 0n && conflict === 0n ? "Complete" : "Incomplete";
+  if (report.list_completeness !== expectedCompleteness) return false;
+  return true;
+}
+
 function paramDiff(expected, actual) {
   const fields = ["subject", "revision", "target", "rule", "rule_revision", "rps", "limit_ms"];
   const diff = [];
@@ -361,12 +504,15 @@ function main() {
       : [];
 
   const planRevision =
-    (isPlainObject(planRead.data) && typeof planRead.data.revision === "string"
+    isPlainObject(planRead.data) && hasKey(planRead.data, "revision") && typeof planRead.data.revision === "string"
       ? planRead.data.revision
-      : null) ??
-    (planObs[0]?.revision ?? null);
+      : isValidObligation(planObs[0])
+        ? planObs[0].revision
+        : null;
   const resultsHeaderRevision =
-    isPlainObject(resultsRead.data) && typeof resultsRead.data.revision === "string"
+    isPlainObject(resultsRead.data) &&
+    hasKey(resultsRead.data, "revision") &&
+    typeof resultsRead.data.revision === "string"
       ? resultsRead.data.revision
       : null;
 
@@ -471,6 +617,20 @@ function main() {
     return 0;
   }
 
+  const expectedListCheck = validateObligationList(expectedRead.data.obligations);
+  if (!expectedListCheck.ok) {
+    writeReport(
+      outDir,
+      buildBaseReport(
+        "unconfirmed",
+        expectedListCheck.reason === "duplicate_id"
+          ? "expected_scope_duplicate_obligation"
+          : "expected_scope_invalid_obligation",
+      ),
+    );
+    return 0;
+  }
+
   if (!planRead.exists) {
     writeReport(outDir, buildBaseReport("unconfirmed", "plan_missing"));
     return 0;
@@ -481,6 +641,23 @@ function main() {
   }
   if (!isPlainObject(planRead.data) || !Array.isArray(planRead.data.obligations)) {
     writeReport(outDir, buildBaseReport("unconfirmed", "plan_invalid_shape"));
+    return 0;
+  }
+  if (hasKey(planRead.data, "revision") && !isNonEmptyString(planRead.data.revision)) {
+    writeReport(outDir, buildBaseReport("unconfirmed", "plan_invalid_revision"));
+    return 0;
+  }
+  const planListCheck = validateObligationList(planRead.data.obligations);
+  if (!planListCheck.ok) {
+    writeReport(
+      outDir,
+      buildBaseReport(
+        "unconfirmed",
+        planListCheck.reason === "duplicate_id"
+          ? "plan_duplicate_obligation"
+          : "plan_invalid_obligation",
+      ),
+    );
     return 0;
   }
 
@@ -494,6 +671,15 @@ function main() {
   }
   if (!isPlainObject(resultsRead.data) || !Array.isArray(resultsRead.data.results)) {
     writeReport(outDir, buildBaseReport("unconfirmed", "results_invalid_shape"));
+    return 0;
+  }
+  if (hasKey(resultsRead.data, "revision") && !isNonEmptyString(resultsRead.data.revision)) {
+    writeReport(outDir, buildBaseReport("unconfirmed", "results_invalid_revision"));
+    return 0;
+  }
+  const resultsListCheck = validateResultList(resultsRead.data.results);
+  if (!resultsListCheck.ok) {
+    writeReport(outDir, buildBaseReport("unconfirmed", "results_invalid_result"));
     return 0;
   }
 
@@ -542,12 +728,7 @@ function main() {
   } catch {
     reconcileReport = null;
   }
-  if (
-    !isPlainObject(reconcileReport) ||
-    reconcileReport.mode !== "reconcile" ||
-    (reconcileReport.list_completeness !== "Complete" &&
-      reconcileReport.list_completeness !== "Incomplete")
-  ) {
+  if (!validateReconcileReport(reconcileReport, planObs)) {
     writeReport(
       outDir,
       buildBaseReport("error", "reconcile_report_invalid", {

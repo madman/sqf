@@ -11,7 +11,7 @@
 - `build-check.mjs` — **B6.2-01 Build**: звірка `requested_sha === HEAD`, `npm ci --ignore-scripts`, `typecheck`, `build`, `npm test`, `npm pack`, перевірка складу/розміру `.tgz`, `test/packed.mjs`, окрема фіксація `self_check_status`.
 - `execute.mjs` — **B6.2-01 Execution**: перевірка digest/складу `.tgz`, ізольоване встановлення `--offline --ignore-scripts`, запуск упакованого CLI лише на входах (без еталонів), запис `observations/` + `observations-repeat/` + `manifest.json`.
 - `verify.mjs` — **B6.2-02 Verification**: незалежна звірка захоплених спостережень **без виконання коду кандидата**, строга повторна перевірка `reconcile`-звітів і довірений replay для `acceptance`. Формує `report.json` і `summary.md`.
-- `.github/workflows/sqf-pilot.yml` — ручний `workflow_dispatch` workflow (Linux x64, Node 24, npm 11, мінімальні дозволи `contents: read`, без секретів, закріплені повні 40-символьні SHA actions, 14 днів зберігання артефактів).
+- `.github/workflows/sqf-pilot.yml` — інформаційний workflow із тригерами `pull_request` (у `main`, **без блокування Merge**, без required check) і ручним `workflow_dispatch`. На PR контрольна ревізія (`control/`) завжди береться з `base.sha`, а кандидат (`candidate/`) — з `head.sha`; на ручному запуску `mode` задається закритим переліком (Linux x64, Node 24, npm 11, `contents: read`, без секретів, закріплені повні 40-символьні SHA actions, 14 днів зберігання артефактів).
 
 ## Еталонні SHA-256 (вихідна редакція B5 `cb2c0a0`)
 

@@ -63,12 +63,14 @@ function writeBuildManifest(outDir, { sha, tgzPath, tgzSha, mode = "standard", r
   return p;
 }
 
-test("Workflow static policy: workflow_dispatch only, pinned 40-char SHAs, no secrets/write perms", () => {
+test("Workflow static policy: reporting-only pull_request + workflow_dispatch, pinned 40-char SHAs, no secrets/write perms", () => {
   const yml = readFileSync(WORKFLOW_FILE, "utf8");
   assert.match(yml, /workflow_dispatch:/);
+  assert.match(yml, /^\s+pull_request:/m);
   assert.doesNotMatch(yml, /^\s+push:/m);
-  assert.doesNotMatch(yml, /^\s+pull_request:/m);
   assert.doesNotMatch(yml, /^\s+pull_request_target:/m);
+  assert.match(yml, /CONTROL_REF:.*github\.event\.pull_request\.base\.sha/);
+  assert.match(yml, /CANDIDATE_REF:.*github\.event\.pull_request\.head\.sha/);
   assert.doesNotMatch(yml, /\bsecrets\./);
   assert.doesNotMatch(yml, /packages:\s*write/);
   assert.doesNotMatch(yml, /pull-requests:\s*write/);

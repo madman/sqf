@@ -18,7 +18,7 @@ const sampleFile = resolve(process.cwd(), "testdata/B01.json");
 const tarList = spawnSync("tar", ["-tzf", tgzPath], { encoding: "utf8" });
 assert.equal(tarList.status, 0, tarList.stderr);
 const entries = tarList.stdout.trim().split("\n");
-for (const forbidden of ["fixtures", "testdata", "test/", "src/", "scripts/", "typescript"]) {
+for (const forbidden of ["fixtures", "testdata", "test/", "src/", "scripts/", "acceptance/", "typescript"]) {
   assert.equal(
     entries.some((e) => e.includes(forbidden)),
     false,

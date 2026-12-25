@@ -343,3 +343,196 @@ test("route rejects invalid inputs with exit 2 and empty stdout", () => {
   assert.equal(missing.stdout, "");
   assert.ok(missing.stderr.length > 0);
 });
+
+test("route B8.3 regressions: historical request reuse vs control", () => {
+  const reuse = {
+    version: "b8.2-v1",
+    task_id: "b83-hist-reuse",
+    events: [
+      { delivery_id: "D1", message_id: "MSG1", kind: "candidate", candidate_id: "C-M1", revision: "M1", required: ["fallback"] },
+      { delivery_id: "D2", message_id: "MSG2", kind: "candidate", candidate_id: "C-M2", revision: "M2", required: ["fallback"] },
+      { delivery_id: "D3", message_id: "MSG3", kind: "observation", candidate_id: "C-M1", revision: "M1", check: "fallback", request_id: "Q-M1-fallback", attempt: "1", result: "Pass" },
+      { delivery_id: "D4", message_id: "MSG4", kind: "observation", candidate_id: "C-M2", revision: "M2", check: "fallback", request_id: "Q-M1-fallback", attempt: "1", result: "Pass" },
+    ],
+  };
+  withTempJson(reuse, (file) => {
+    const res = runRoute(file);
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.steps[2].record, "historical");
+    assert.equal(report.steps[2].assessment, "unknown");
+    assert.equal(report.steps[3].record, "conflict");
+    assert.equal(report.steps[3].active_revision, "M2");
+    assert.equal(report.steps[3].assessment, "unknown");
+    const pending = report.steps[3].issues.find((i) => i.reason === "pending");
+    assert.ok(pending);
+    assert.equal(pending.revision, "M2");
+    assert.equal(pending.target, "fallback");
+    const conflict = report.steps[3].issues.find((i) => i.reason === "conflict");
+    assert.ok(conflict);
+    assert.equal(conflict.revision, "M1");
+    assert.equal(conflict.target, "Q-M1-fallback");
+    assert.deepEqual(conflict.basis, ["D3", "D4"]);
+  });
+
+  const control = {
+    ...reuse,
+    task_id: "b83-hist-control",
+    events: [
+      ...reuse.events.slice(0, 3),
+      { ...reuse.events[3], request_id: "Q-M2-fallback" },
+    ],
+  };
+  withTempJson(control, (file) => {
+    const res = runRoute(file);
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.steps[3].record, "accepted");
+    assert.equal(report.steps[3].assessment, "Pass");
+    assert.deepEqual(report.steps[3].issues, []);
+  });
+});
+
+test("route B8.3 regressions: conflicting same attempt, same result idempotent, new attempt updates", () => {
+  const sameAttemptConflict = {
+    version: "b8.2-v1",
+    task_id: "b83-same-attempt",
+    events: [
+      { delivery_id: "D1", message_id: "MSG1", kind: "observation", candidate_id: "C-M1", revision: "M1", check: "freshness", request_id: "Q-M1-freshness", attempt: "1", result: "Fail" },
+      { delivery_id: "D2", message_id: "MSG2", kind: "observation", candidate_id: "C-M1", revision: "M1", check: "freshness", request_id: "Q-M1-freshness", attempt: "1", result: "Pass" },
+    ],
+  };
+  withTempJson(sameAttemptConflict, (file) => {
+    const res = runRoute(file);
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.steps[1].record, "conflict");
+    assert.equal(report.steps[1].assessment, "Fail");
+    const defect = report.steps[1].issues.find((i) => i.reason === "defect");
+    assert.ok(defect);
+    assert.equal(defect.target, "freshness");
+    const conflict = report.steps[1].issues.find((i) => i.reason === "conflict");
+    assert.ok(conflict);
+    assert.equal(conflict.target, "Q-M1-freshness");
+    assert.deepEqual(conflict.basis, ["D1", "D2"]);
+  });
+
+  const sameAttemptIdentical = {
+    ...sameAttemptConflict,
+    task_id: "b83-same-attempt-same-result",
+    events: [
+      sameAttemptConflict.events[0],
+      { ...sameAttemptConflict.events[1], result: "Fail" },
+    ],
+  };
+  withTempJson(sameAttemptIdentical, (file) => {
+    const res = runRoute(file);
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.steps[1].record, "accepted");
+    assert.equal(report.steps[1].assessment, "Fail");
+    assert.equal(report.steps[1].issues.length, 1);
+    assert.equal(report.steps[1].issues[0].reason, "defect");
+  });
+
+  const newAttemptPass = {
+    ...sameAttemptConflict,
+    task_id: "b83-new-attempt",
+    events: [
+      sameAttemptConflict.events[0],
+      { ...sameAttemptConflict.events[1], attempt: "2", result: "Pass" },
+    ],
+  };
+  withTempJson(newAttemptPass, (file) => {
+    const res = runRoute(file);
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.steps[1].record, "accepted");
+    assert.equal(report.steps[1].assessment, "Pass");
+    assert.deepEqual(report.steps[1].issues, []);
+  });
+});
+
+test("route B8.3 regressions: separate candidate state for same revision", () => {
+  const otherCandidate = {
+    version: "b8.2-v1",
+    task_id: "b83-other-candidate",
+    events: [
+      { delivery_id: "D1", message_id: "MSG1", kind: "observation", candidate_id: "C-M1", revision: "M1", check: "freshness", request_id: "Q-M1-freshness", attempt: "1", result: "Fail" },
+      { delivery_id: "D2", message_id: "MSG2", kind: "observation", candidate_id: "other", revision: "M1", check: "fallback", request_id: "other", attempt: "1", result: "Pass" },
+    ],
+  };
+  withTempJson(otherCandidate, (file) => {
+    const res = runRoute(file);
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.steps[0].assessment, "Fail");
+    assert.equal(report.steps[1].record, "accepted");
+    assert.equal(report.steps[1].assessment, "Pass");
+    assert.deepEqual(report.steps[1].issues, []);
+  });
+});
+
+test("route B8.3 regressions: impact missing requirements mapping fails with exit 2", () => {
+  const noMapping = {
+    version: "b8.2-v1",
+    task_id: "b83-no-mapping",
+    events: [
+      {
+        delivery_id: "D1",
+        message_id: "MSG1",
+        kind: "impact",
+        candidate_id: "C-M1",
+        revision: "M1",
+        planned: ["reader"],
+        actual: ["reader", "cache"],
+        requirements: { reader: ["freshness"] },
+      },
+    ],
+  };
+  withTempJson(noMapping, (file) => {
+    const res = runRoute(file);
+    assert.equal(res.status, 2);
+    assert.equal(res.stdout, "");
+    assert.ok(res.stderr.includes("events[0].requirements.cache"), res.stderr);
+  });
+});
+
+test("route B8.3 regressions: pending issues merge basis per requirement check", () => {
+  const sameRequest = {
+    version: "b8.2-v1",
+    task_id: "b83-same-request",
+    events: [
+      { delivery_id: "D1", message_id: "MSG1", kind: "request", candidate_id: "C-M1", revision: "M1", request_id: "Q10", check: "freshness" },
+      { delivery_id: "second", message_id: "second", kind: "request", candidate_id: "C-M1", revision: "M1", request_id: "Q10", check: "freshness" },
+    ],
+  };
+  withTempJson(sameRequest, (file) => {
+    const res = runRoute(file);
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.steps[1].issues.length, 1);
+    assert.equal(report.steps[1].issues[0].reason, "pending");
+    assert.equal(report.steps[1].issues[0].target, "freshness");
+    assert.deepEqual(report.steps[1].issues[0].basis, ["D1", "second"]);
+  });
+
+  const twoReqs = {
+    version: "b8.2-v1",
+    task_id: "b83-two-reqs",
+    events: [
+      { delivery_id: "D1", message_id: "MSG1", kind: "request", candidate_id: "C-M1", revision: "M1", request_id: "Q10", check: "freshness" },
+      { delivery_id: "second", message_id: "second", kind: "request", candidate_id: "C-M1", revision: "M1", request_id: "Q11", check: "freshness" },
+      { delivery_id: "D3", message_id: "MSG3", kind: "observation", candidate_id: "C-M1", revision: "M1", check: "freshness", request_id: "Q11", attempt: "1", result: "Pass" },
+    ],
+  };
+  withTempJson(twoReqs, (file) => {
+    const res = runRoute(file);
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.steps[1].issues.length, 1);
+    assert.deepEqual(report.steps[1].issues[0].basis, ["D1", "second"]);
+    assert.equal(report.steps[2].assessment, "Pass");
+    assert.deepEqual(report.steps[2].issues, []);
+  });
+});

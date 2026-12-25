@@ -174,12 +174,28 @@ function decodeEvent(value: JsonValue | undefined, index: number): RouteEvent {
   switch (kindRaw) {
     case "impact": {
       assertKeys(obj, IMPACT_KEYS, [], path);
+      const planned = requireStringArray(obj.get("planned"), `${path}.planned`);
+      const actual = requireStringArray(obj.get("actual"), `${path}.actual`);
+      const requirements = requireStringArrayMap(obj.get("requirements"), `${path}.requirements`);
+      for (const [listName, components] of [
+        ["planned", planned],
+        ["actual", actual],
+      ] as const) {
+        for (let i = 0; i < components.length; i += 1) {
+          const comp = components[i];
+          if (comp !== undefined && !requirements.has(comp)) {
+            throw new RouteDecodeError(
+              `${path}.requirements.${comp}: missing requirements mapping for ${listName}[${i}] component '${comp}'`,
+            );
+          }
+        }
+      }
       const event: ImpactEvent = {
         ...base,
         kind: "impact",
-        planned: requireStringArray(obj.get("planned"), `${path}.planned`),
-        actual: requireStringArray(obj.get("actual"), `${path}.actual`),
-        requirements: requireStringArrayMap(obj.get("requirements"), `${path}.requirements`),
+        planned,
+        actual,
+        requirements,
       };
       return event;
     }

@@ -100,6 +100,13 @@ interface RequestBinding {
   readonly delivery_id: string;
 }
 
+interface AttemptRecord {
+  readonly result: ObservationResult;
+  readonly cause: string | undefined;
+  readonly revision: string;
+  readonly delivery_id: string;
+}
+
 interface CandidateState {
   production: string;
   coverage: string;
@@ -261,6 +268,29 @@ function addIssueUnique(issues: RouteIssue[], issue: RouteIssue): void {
   issues.push(issue);
 }
 
+function addPendingIssueMerged(
+  issues: RouteIssue[],
+  revision: string,
+  target: string,
+  deliveryId: string,
+): void {
+  for (let i = 0; i < issues.length; i += 1) {
+    const existing = issues[i];
+    if (
+      existing !== undefined &&
+      existing.revision === revision &&
+      existing.reason === "pending" &&
+      existing.target === target
+    ) {
+      if (!existing.basis.includes(deliveryId)) {
+        issues[i] = { ...existing, basis: [...existing.basis, deliveryId] };
+      }
+      return;
+    }
+  }
+  issues.push(makeIssue(revision, "pending", target, [deliveryId]));
+}
+
 function removeCheckIssues(issues: RouteIssue[], check: string): void {
   for (let i = issues.length - 1; i >= 0; i -= 1) {
     const issue = issues[i];
@@ -280,9 +310,11 @@ export function route(input: RouteInput): RouteReport {
 
   const seenMessages = new Map<string, { payload: string; event: RouteEvent }>();
   const requestBindings = new Map<string, RequestBinding>();
-  const seenRevisions = new Set<string>();
+  const attemptRecords = new Map<string, AttemptRecord>();
+  const seenCandidates = new Set<string>();
   const conflictIssues: RouteIssue[] = [];
 
+  let activeCandidateKey: string | null = null;
   let activeRevision: string | null = null;
   let activeState = createCandidateState();
 
@@ -328,171 +360,215 @@ export function route(input: RouteInput): RouteReport {
               ]),
             );
           }
+        } else {
+          // Register first non-conflicting binding even for historical events.
+          requestBindings.set(event.request_id, {
+            candidate_id: event.candidate_id,
+            revision: event.revision,
+            check: event.check,
+            delivery_id: event.delivery_id,
+          });
         }
       }
+
+      const candidateKey = JSON.stringify([event.candidate_id, event.revision]);
 
       if (requestConflict) {
         record = "conflict";
       } else if (
-        activeRevision !== null &&
-        event.revision !== activeRevision &&
-        seenRevisions.has(event.revision)
+        activeCandidateKey !== null &&
+        candidateKey !== activeCandidateKey &&
+        seenCandidates.has(candidateKey)
       ) {
         record = "historical";
       } else {
-        record = "accepted";
+        let attemptConflict = false;
+        let sameAttemptDuplicate = false;
 
-        if (activeRevision === null || event.revision !== activeRevision) {
-          activeRevision = event.revision;
-          seenRevisions.add(event.revision);
-          activeState = createCandidateState();
-        }
-
-        if (event.kind === "request" || event.kind === "observation") {
-          if (!requestBindings.has(event.request_id)) {
-            requestBindings.set(event.request_id, {
-              candidate_id: event.candidate_id,
+        if (event.kind === "observation") {
+          const attemptKey = JSON.stringify([
+            event.candidate_id,
+            event.revision,
+            event.check,
+            event.request_id,
+            event.attempt,
+          ]);
+          const prevAttempt = attemptRecords.get(attemptKey);
+          if (prevAttempt !== undefined) {
+            if (prevAttempt.result !== event.result || prevAttempt.cause !== event.cause) {
+              attemptConflict = true;
+              addIssueUnique(
+                conflictIssues,
+                makeIssue(prevAttempt.revision, "conflict", event.request_id, [
+                  prevAttempt.delivery_id,
+                  event.delivery_id,
+                ]),
+              );
+            } else {
+              sameAttemptDuplicate = true;
+            }
+          } else {
+            attemptRecords.set(attemptKey, {
+              result: event.result,
+              cause: event.cause,
               revision: event.revision,
-              check: event.check,
               delivery_id: event.delivery_id,
             });
           }
         }
 
-        switch (event.kind) {
-          case "impact": {
-            const plannedSet = new Set(event.planned);
-            const plannedReqs = new Set<string>();
-            for (const comp of event.planned) {
-              const reqs = event.requirements.get(comp);
-              if (reqs !== undefined) {
-                for (const req of reqs) {
-                  plannedReqs.add(req);
-                }
-              }
-            }
-            const scopeReqs = new Set<string>();
-            for (const comp of event.actual) {
-              if (!plannedSet.has(comp)) {
-                const reqs = event.requirements.get(comp);
-                if (reqs !== undefined) {
-                  for (const req of reqs) {
-                    if (!plannedReqs.has(req)) {
-                      scopeReqs.add(req);
+        if (attemptConflict) {
+          record = "conflict";
+        } else {
+          record = "accepted";
+
+          if (activeCandidateKey === null || candidateKey !== activeCandidateKey) {
+            activeCandidateKey = candidateKey;
+            activeRevision = event.revision;
+            seenCandidates.add(candidateKey);
+            activeState = createCandidateState();
+          }
+
+          if (!sameAttemptDuplicate) {
+            switch (event.kind) {
+              case "impact": {
+                const plannedSet = new Set(event.planned);
+                const plannedReqs = new Set<string>();
+                for (const comp of event.planned) {
+                  const reqs = event.requirements.get(comp);
+                  if (reqs !== undefined) {
+                    for (const req of reqs) {
+                      plannedReqs.add(req);
                     }
                   }
                 }
+                const scopeReqs = new Set<string>();
+                for (const comp of event.actual) {
+                  if (!plannedSet.has(comp)) {
+                    const reqs = event.requirements.get(comp);
+                    if (reqs !== undefined) {
+                      for (const req of reqs) {
+                        if (!plannedReqs.has(req)) {
+                          scopeReqs.add(req);
+                        }
+                      }
+                    }
+                  }
+                }
+                for (const req of scopeReqs) {
+                  addIssueUnique(
+                    activeState.issues,
+                    makeIssue(event.revision, "scope", req, [event.delivery_id]),
+                  );
+                }
+                break;
+              }
+              case "candidate": {
+                for (const req of event.required) {
+                  addPendingIssueMerged(activeState.issues, event.revision, req, event.delivery_id);
+                }
+                break;
+              }
+              case "request": {
+                addPendingIssueMerged(
+                  activeState.issues,
+                  event.revision,
+                  event.check,
+                  event.delivery_id,
+                );
+                break;
+              }
+              case "observation": {
+                activeState.checkResults.set(event.check, event.result);
+                removeCheckIssues(activeState.issues, event.check);
+                if (event.result === "Fail") {
+                  addIssueUnique(
+                    activeState.issues,
+                    makeIssue(event.revision, "defect", event.check, [event.delivery_id]),
+                  );
+                } else if (
+                  event.result === "Not Evaluated" &&
+                  event.cause === "environment_unavailable"
+                ) {
+                  addIssueUnique(
+                    activeState.issues,
+                    makeIssue(event.revision, "environment", event.check, [event.delivery_id]),
+                  );
+                }
+                break;
+              }
+              case "budget": {
+                if (event.remaining === 0n) {
+                  addIssueUnique(
+                    activeState.issues,
+                    makeIssue(event.revision, "budget", event.check, [event.delivery_id]),
+                  );
+                  activeState.retryHold.add("retry_check");
+                }
+                break;
+              }
+              case "reference": {
+                if (event.changed_by === "candidate_author" && event.claim === "independent") {
+                  addIssueUnique(
+                    activeState.issues,
+                    makeIssue(event.revision, "baseline", event.baseline_id, [event.delivery_id]),
+                  );
+                }
+                break;
+              }
+              case "transition": {
+                if (event.production !== undefined) activeState.production = event.production;
+                if (event.coverage !== undefined) activeState.coverage = event.coverage;
+                if (event.gate !== undefined) activeState.gate = event.gate;
+                activeState.mandate = event.mandate;
+                activeState.transition = event.effect;
+
+                if (
+                  event.action === "merge" &&
+                  event.effect === "unconfirmed" &&
+                  event.mandate === "one_use"
+                ) {
+                  addIssueUnique(
+                    activeState.issues,
+                    makeIssue(event.revision, "unknown_effect", event.transition_id, [
+                      event.delivery_id,
+                    ]),
+                  );
+                  activeState.retryHold.add("repeat_transition");
+                  activeState.retryHold.add("reissue_mandate");
+                }
+                if (event.mandate === "absent" && event.effect === "not_started") {
+                  addIssueUnique(
+                    activeState.issues,
+                    makeIssue(event.revision, "no_mandate", event.transition_id, [
+                      event.delivery_id,
+                    ]),
+                  );
+                }
+                break;
+              }
+              case "ci_snapshot": {
+                activeState.checkResults.set("independent_cli", "Not Evaluated");
+                if (event.build === null) {
+                  addIssueUnique(
+                    activeState.issues,
+                    makeIssue(event.revision, "unknown_cause", "build", [event.delivery_id]),
+                  );
+                } else if (event.build.failure_reason === "self_test_failed") {
+                  addIssueUnique(
+                    activeState.issues,
+                    makeIssue(event.revision, "self_test_failed", "build", [event.delivery_id]),
+                  );
+                }
+                addPendingIssueMerged(
+                  activeState.issues,
+                  event.revision,
+                  "independent_cli",
+                  event.delivery_id,
+                );
+                break;
               }
             }
-            for (const req of scopeReqs) {
-              addIssueUnique(
-                activeState.issues,
-                makeIssue(event.revision, "scope", req, [event.delivery_id]),
-              );
-            }
-            break;
-          }
-          case "candidate": {
-            for (const req of event.required) {
-              addIssueUnique(
-                activeState.issues,
-                makeIssue(event.revision, "pending", req, [event.delivery_id]),
-              );
-            }
-            break;
-          }
-          case "request": {
-            addIssueUnique(
-              activeState.issues,
-              makeIssue(event.revision, "pending", event.check, [event.delivery_id]),
-            );
-            break;
-          }
-          case "observation": {
-            activeState.checkResults.set(event.check, event.result);
-            removeCheckIssues(activeState.issues, event.check);
-            if (event.result === "Fail") {
-              addIssueUnique(
-                activeState.issues,
-                makeIssue(event.revision, "defect", event.check, [event.delivery_id]),
-              );
-            } else if (
-              event.result === "Not Evaluated" &&
-              event.cause === "environment_unavailable"
-            ) {
-              addIssueUnique(
-                activeState.issues,
-                makeIssue(event.revision, "environment", event.check, [event.delivery_id]),
-              );
-            }
-            break;
-          }
-          case "budget": {
-            if (event.remaining === 0n) {
-              addIssueUnique(
-                activeState.issues,
-                makeIssue(event.revision, "budget", event.check, [event.delivery_id]),
-              );
-              activeState.retryHold.add("retry_check");
-            }
-            break;
-          }
-          case "reference": {
-            if (event.changed_by === "candidate_author" && event.claim === "independent") {
-              addIssueUnique(
-                activeState.issues,
-                makeIssue(event.revision, "baseline", event.baseline_id, [event.delivery_id]),
-              );
-            }
-            break;
-          }
-          case "transition": {
-            if (event.production !== undefined) activeState.production = event.production;
-            if (event.coverage !== undefined) activeState.coverage = event.coverage;
-            if (event.gate !== undefined) activeState.gate = event.gate;
-            activeState.mandate = event.mandate;
-            activeState.transition = event.effect;
-
-            if (
-              event.action === "merge" &&
-              event.effect === "unconfirmed" &&
-              event.mandate === "one_use"
-            ) {
-              addIssueUnique(
-                activeState.issues,
-                makeIssue(event.revision, "unknown_effect", event.transition_id, [
-                  event.delivery_id,
-                ]),
-              );
-              activeState.retryHold.add("repeat_transition");
-              activeState.retryHold.add("reissue_mandate");
-            }
-            if (event.mandate === "absent" && event.effect === "not_started") {
-              addIssueUnique(
-                activeState.issues,
-                makeIssue(event.revision, "no_mandate", event.transition_id, [event.delivery_id]),
-              );
-            }
-            break;
-          }
-          case "ci_snapshot": {
-            activeState.checkResults.set("independent_cli", "Not Evaluated");
-            if (event.build === null) {
-              addIssueUnique(
-                activeState.issues,
-                makeIssue(event.revision, "unknown_cause", "build", [event.delivery_id]),
-              );
-            } else if (event.build.failure_reason === "self_test_failed") {
-              addIssueUnique(
-                activeState.issues,
-                makeIssue(event.revision, "self_test_failed", "build", [event.delivery_id]),
-              );
-            }
-            addIssueUnique(
-              activeState.issues,
-              makeIssue(event.revision, "pending", "independent_cli", [event.delivery_id]),
-            );
-            break;
           }
         }
       }

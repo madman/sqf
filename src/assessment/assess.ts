@@ -87,7 +87,7 @@ export function assess(input: DemoInput): AssessmentResult {
     };
   }
 
-  if (obs.p95_ms <= input.limit_ms) {
+  if (obs.p95_ms < input.limit_ms) {
     return {
       resolution: "resolved",
       evaluation: "evaluated",

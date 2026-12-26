@@ -36,6 +36,7 @@ const CLI_PATH = process.env.SQF_TEST_CLI ?? resolve("dist/cli.js");
 const KIT_DIR = process.env.SQF_B12_KIT_DIR ?? null;
 const REG_DIR = process.env.SQF_B12_4_REG_DIR ?? null;
 const REG5_DIR = process.env.SQF_B12_5_REG_DIR ?? null;
+const REG6_DIR = process.env.SQF_B12_6_REG_DIR ?? null;
 
 function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
@@ -800,6 +801,40 @@ if (REG5_DIR !== null && existsSync(REG5_DIR)) {
         "--delivery", join(caseDir, "delivery.json"),
         "--report", join(caseDir, "report.json"),
         "--evidence", join(REG5_DIR, row.evidence),
+      ]);
+      assert.equal(
+        res.status,
+        row.expected_exit,
+        `${row.case}: expected exit ${row.expected_exit}, got ${res.status}\n${res.stdout}\n${res.stderr}`,
+      );
+      if (row.expected_exit === 1) {
+        assert.equal(res.json.status, "invalid");
+        assert.ok(res.json.findings.length > 0, `${row.case} must report at least one finding`);
+      } else {
+        assert.ok(
+          res.json.status === "valid" || res.json.status === "valid_with_limitations",
+        );
+      }
+    });
+  }
+}
+
+// ============================================================================
+// B12.6 regression suite (13 cases)
+// Enabled by SQF_B12_6_REG_DIR=/abs/path/to/extracted/SQF_B12.6_Regression_Cases
+// ============================================================================
+if (REG6_DIR !== null && existsSync(REG6_DIR)) {
+  const reg6Matrix = JSON.parse(readFileSync(join(REG6_DIR, "matrix.json"), "utf8"));
+  const reg6History = join(REG6_DIR, "history");
+  for (const row of reg6Matrix) {
+    test(`B12.6 regression: ${row.case} -> expected exit ${row.expected_exit}`, () => {
+      const caseDir = join(REG6_DIR, row.case);
+      const res = runCli([
+        "validate-external",
+        "--control", join(caseDir, "control.json"),
+        "--delivery", join(caseDir, "delivery.json"),
+        "--report", join(caseDir, "report.json"),
+        "--evidence", reg6History,
       ]);
       assert.equal(
         res.status,

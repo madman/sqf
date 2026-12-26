@@ -1586,38 +1586,81 @@ export function validateExternalBytes(
       });
     }
 
-    // B12.5-02: Role-specific provenance rules — plan cannot serve as evidence for execution!
-    if (role === "exec_pkg_sha256") {
-      if (invRole === "plan" || (plan !== null && file === getStr(plan, "original"))) {
+    // B12.5-02 & B12.6-03: Canonical role-to-artifact provenance rules (NEVER trust renamed inventory.role!)
+    if (control.origin === "legacy") {
+      if (plan !== null && file === getStr(plan, "original")) {
         s05Failed = true;
         findings.push({
           code: "invalid_fact_source",
           stage: "S05",
           field: `delivery.observed.${i}.file`,
           severity: "error",
-          message: `exec_pkg_sha256 не може посилатися на план ('${file}') замість запису виконання`,
+          message: `Фактична роль '${role}' не може посилатися на план ('${file}') як джерело факту`,
         });
       }
-      if (expectedProfileVersion === "legacy-B11.14" && invRole !== "legacy_verification") {
+      if (expectedProfileVersion === "legacy-B11.14") {
+        const canonicalSources: Readonly<Record<string, { file: string; locator: string }>> = {
+          product: { file: "input/build/goshort-go-version-m.txt", locator: "vcs.revision" },
+          package_sha256: { file: "input/build/sqf-0.1.0.tgz", locator: "bytes" },
+          adapter_sha256: { file: "input/tools/adapter_v3.py", locator: "bytes" },
+          measure_sha256: { file: "input/tools/measure.py", locator: "bytes" },
+          binary_sha256: { file: "input/build/manifest.json", locator: "/artifacts/goshort_binary/sha256" },
+          exec_pkg_sha256: { file: "pass-1/verification.json", locator: "/hashes_and_linkages/exec_pkg_sha256" },
+        };
+        const rule = canonicalSources[role];
+        if (rule !== undefined) {
+          const fileOk = file === rule.file;
+          const locOk =
+            rule.locator === "vcs.revision"
+              ? locator.includes("vcs.revision")
+              : locator === rule.locator;
+          if (!fileOk || !locOk) {
+            s05Failed = true;
+            findings.push({
+              code: "invalid_fact_source",
+              stage: "S05",
+              field: `delivery.observed.${i}.${!fileOk ? "file" : "locator"}`,
+              severity: "error",
+              message: `Для B11.14 роль '${role}' має походити з '${rule.file}' (${rule.locator}), отримано '${file}' (${locator})`,
+            });
+          }
+        }
+      } else if (expectedProfileVersion === "legacy-B11.2") {
+        const canonicalSources: Readonly<Record<string, { file: string; locator: string }>> = {
+          product: { file: "build/goshort-go-version-m.txt", locator: "vcs.revision" },
+          package_sha256: { file: "build/sqf-0.1.0.tgz", locator: "bytes" },
+          adapter_sha256: { file: "tools/adapter.py", locator: "bytes" },
+          measure_sha256: { file: "tools/measure.py", locator: "bytes" },
+          binary_sha256: { file: "build/manifest.json", locator: "/artifacts/goshort_binary/sha256" },
+        };
+        const rule = canonicalSources[role];
+        if (rule !== undefined) {
+          const fileOk = file === rule.file;
+          const locOk =
+            rule.locator === "vcs.revision"
+              ? locator.includes("vcs.revision")
+              : locator === rule.locator;
+          if (!fileOk || !locOk) {
+            s05Failed = true;
+            findings.push({
+              code: "invalid_fact_source",
+              stage: "S05",
+              field: `delivery.observed.${i}.${!fileOk ? "file" : "locator"}`,
+              severity: "error",
+              message: `Для B11.2 роль '${role}' має походити з '${rule.file}' (${rule.locator}), отримано '${file}' (${locator})`,
+            });
+          }
+        }
+      } else if (role === "product" && invRole !== "build") {
         s05Failed = true;
         findings.push({
           code: "invalid_fact_source",
           stage: "S05",
           field: `delivery.observed.${i}.file`,
           severity: "error",
-          message: `Для B11.14 exec_pkg_sha256 має походити з файлу перевірки виконання (legacy_verification)`,
+          message: `Для legacy product має походити з артефакту збірки (role='build'), отримано '${invRole}'`,
         });
       }
-    }
-    if (role === "product" && control.origin === "legacy" && invRole !== "build") {
-      s05Failed = true;
-      findings.push({
-        code: "invalid_fact_source",
-        stage: "S05",
-        field: `delivery.observed.${i}.file`,
-        severity: "error",
-        message: `Для legacy product має походити з артефакту збірки (role='build'), отримано '${invRole}'`,
-      });
     }
 
     const bytes = loadedFiles.get(file);
@@ -2580,7 +2623,106 @@ export function validateExternalBytes(
             severity: "error",
             message: `ID '${id}' не подавався до звірки (control.reconciled_ids), але позначений matched`,
           });
+        } else if (
+          control.operation === "reconciliation_only" &&
+          (expectedProfileVersion === "legacy-B11.14" || expectedProfileVersion === "legacy-B11.2")
+        ) {
+          // B12.6-01: Verify submitted assessment content (outcome, reason, source, p95_ms, rps)
+          // directly against the authoritative saved `pass-1/real/assessment.json` without recomputing P95!
+          const savedAssess = readJsonFile("pass-1/real/assessment.json", true);
+          if (!isJsonObject(savedAssess)) {
+            s07Failed = true;
+            findings.push({
+              code: "missing_submitted_assessment",
+              stage: "S07",
+              field: `report.results.${i}.evidence`,
+              severity: "error",
+              message: "Відсутній збережений файл pass-1/real/assessment.json для звірки поданої оцінки",
+            });
+          } else {
+            const repAssess = getObj(row, "assessment");
+            const repObs = getObj(row, "observation");
+            const savedOutcome = getStr(savedAssess, "outcome");
+            const savedReason = getStr(savedAssess, "reason");
+            const savedSource = getStr(savedAssess, "source");
+            const savedInput = getObj(savedAssess, "input");
+            const savedObsObj = savedInput ? getObj(savedInput, "observation") : null;
+            const savedP95Ms = savedObsObj ? getBig(savedObsObj, "p95_ms") : null;
+            const savedRps = savedInput ? getBig(savedInput, "rps") : null;
+
+            if (repAssess === null) {
+              s07Failed = true;
+              findings.push({
+                code: "submitted_assessment_mismatch",
+                stage: "S07",
+                field: `report.results.${i}.assessment`,
+                severity: "error",
+                message: "У звіті відсутня подана оцінка assessment",
+              });
+            } else {
+              if (getStr(repAssess, "outcome") !== savedOutcome) {
+                s07Failed = true;
+                findings.push({
+                  code: "submitted_assessment_mismatch",
+                  stage: "S07",
+                  field: `report.results.${i}.assessment.outcome`,
+                  severity: "error",
+                  message: `outcome='${getStr(repAssess, "outcome")}' не збігається зі збереженим '${savedOutcome}'`,
+                });
+              }
+              if (getStr(repAssess, "reason") !== savedReason) {
+                s07Failed = true;
+                findings.push({
+                  code: "submitted_assessment_mismatch",
+                  stage: "S07",
+                  field: `report.results.${i}.assessment.reason`,
+                  severity: "error",
+                  message: `reason='${getStr(repAssess, "reason")}' не збігається зі збереженим '${savedReason}'`,
+                });
+              }
+              if (getStr(repAssess, "source") !== savedSource) {
+                s07Failed = true;
+                findings.push({
+                  code: "submitted_assessment_mismatch",
+                  stage: "S07",
+                  field: `report.results.${i}.assessment.source`,
+                  severity: "error",
+                  message: `source='${getStr(repAssess, "source")}' не збігається зі збереженим '${savedSource}'`,
+                });
+              }
+            }
+            if (savedP95Ms !== null && repObs !== null && getBig(repObs, "p95_ms") !== savedP95Ms) {
+              s07Failed = true;
+              findings.push({
+                code: "submitted_observation_mismatch",
+                stage: "S07",
+                field: `report.results.${i}.observation.p95_ms`,
+                severity: "error",
+                message: `p95_ms=${getBig(repObs, "p95_ms")} не збігається зі збереженим ${savedP95Ms}`,
+              });
+            }
+            if (savedRps !== null && repObs !== null && getBig(repObs, "rps") !== savedRps) {
+              s07Failed = true;
+              findings.push({
+                code: "submitted_observation_mismatch",
+                stage: "S07",
+                field: `report.results.${i}.observation.rps`,
+                severity: "error",
+                message: `rps=${getBig(repObs, "rps")} не збігається зі збереженим ${savedRps}`,
+              });
+            }
+          }
         }
+      } else if (match === "unchecked") {
+        // B12.6-02: `processed` report cannot leave an obligation `unchecked`!
+        s07Failed = true;
+        findings.push({
+          code: "invalid_match_status",
+          stage: "S07",
+          field: `report.results.${i}.match`,
+          severity: "error",
+          message: `Для звіту status='processed' значення match='unchecked' не допускається`,
+        });
       } else if (match === "missing") {
         missingCount += 1;
         if (getObj(row, "assessment") !== null) {
@@ -2622,6 +2764,21 @@ export function validateExternalBytes(
         }
       } else if (match === "conflict") {
         conflictCount += 1;
+        // B12.6-02: In reconciliation_only mode, an unsubmitted ID cannot be turned into a conflict!
+        if (
+          control.operation === "reconciliation_only" &&
+          control.reconciled_ids !== null &&
+          !control.reconciled_ids.includes(id)
+        ) {
+          s07Failed = true;
+          findings.push({
+            code: "unsubmitted_conflict_result",
+            stage: "S07",
+            field: `report.results.${i}.match`,
+            severity: "error",
+            message: `ID '${id}' не подавався до звірки (control.reconciled_ids), тому не може мати статус 'conflict'`,
+          });
+        }
         if (evArr.length < 2) {
           s07Failed = true;
           findings.push({
@@ -2672,7 +2829,35 @@ export function validateExternalBytes(
       }
     }
 
+    // B12.6-02: Any extra ID submitted in control.reconciled_ids that is NOT in plan.obligations
+    // must be counted as unmatched (cannot be silently ignored to claim Complete!).
+    if (control.operation === "reconciliation_only" && control.reconciled_ids !== null) {
+      for (const sid of control.reconciled_ids) {
+        if (!obligations.has(sid) && !seenIds.has(sid)) {
+          unmatchedCount += 1;
+          s07Failed = true;
+          findings.push({
+            code: "unaccounted_submitted_id",
+            stage: "S07",
+            field: "report.summary.unmatched",
+            severity: "error",
+            message: `Поданий сторонній ID '${sid}' не врахований у звіті як unmatched`,
+          });
+        }
+      }
+    }
+
     const expectedTotal = BigInt(obligations.size);
+    if (BigInt(matchedCount + missingCount + conflictCount) !== expectedTotal) {
+      s07Failed = true;
+      findings.push({
+        code: "reconciliation_total_invariant",
+        stage: "S07",
+        field: "report.summary.total",
+        severity: "error",
+        message: `Порушено інваріант звірки: total (${expectedTotal}) != matched (${matchedCount}) + missing (${missingCount}) + conflict (${conflictCount})`,
+      });
+    }
     if (summary === null) {
       s07Failed = true;
       findings.push({

@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   type ExtJsonObject,
   type ExtJsonValue,
@@ -489,9 +490,73 @@ export function validateExternalBytes(
           message: "delivery.archive.sha256 не збігається з control.archive_sha256",
         });
       }
-      let zipBytes: Uint8Array | null = null;
+      let resolvedZipPath: string | null = null;
+      const archiveName = getStr(archiveObj, "name")!;
       try {
-        zipBytes = new Uint8Array(readFileSync(evidenceDirOrZipPath));
+        const st = lstatSync(evidenceDirOrZipPath);
+        if (st.isSymbolicLink()) {
+          s01Failed = true;
+          findings.push({
+            code: "symlink_rejected",
+            stage: "S01",
+            field: "evidence",
+            severity: "error",
+            message: "Шлях доказів для legacy не може бути симлінком",
+          });
+        } else if (st.isDirectory()) {
+          if (
+            archiveName.length === 0 ||
+            archiveName.includes("/") ||
+            archiveName.includes("\\") ||
+            archiveName === "." ||
+            archiveName === ".." ||
+            !isSafeRelativePath(archiveName)
+          ) {
+            s01Failed = true;
+            findings.push({
+              code: "unsafe_path",
+              stage: "S01",
+              field: "delivery.archive.name",
+              severity: "error",
+              message: `Небезпечне ім'я архіву: '${archiveName}'`,
+            });
+          } else {
+            const candidate = join(evidenceDirOrZipPath, archiveName);
+            const cst = lstatSync(candidate);
+            if (cst.isSymbolicLink()) {
+              s01Failed = true;
+              findings.push({
+                code: "symlink_rejected",
+                stage: "S01",
+                field: "evidence.archive",
+                severity: "error",
+                message: "Архів ZIP у каталозі доказів не може бути симлінком",
+              });
+            } else if (!cst.isFile()) {
+              s01Failed = true;
+              findings.push({
+                code: "archive_unreadable",
+                stage: "S01",
+                field: "evidence.archive",
+                severity: "error",
+                message: `Архів '${archiveName}' у каталозі доказів не є звичайним файлом`,
+              });
+            } else {
+              resolvedZipPath = candidate;
+            }
+          }
+        } else if (st.isFile()) {
+          resolvedZipPath = evidenceDirOrZipPath;
+        } else {
+          s01Failed = true;
+          findings.push({
+            code: "archive_unreadable",
+            stage: "S01",
+            field: "evidence",
+            severity: "error",
+            message: "Недопустимий тип шляху доказів для legacy",
+          });
+        }
       } catch {
         s01Failed = true;
         findings.push({
@@ -499,8 +564,24 @@ export function validateExternalBytes(
           stage: "S01",
           field: "evidence",
           severity: "error",
-          message: "Не вдалося прочитати оригінальний ZIP-архів для legacy",
+          message: "Не вдалося знайти або прочитати оригінальний ZIP-архів для legacy",
         });
+      }
+
+      let zipBytes: Uint8Array | null = null;
+      if (resolvedZipPath !== null) {
+        try {
+          zipBytes = new Uint8Array(readFileSync(resolvedZipPath));
+        } catch {
+          s01Failed = true;
+          findings.push({
+            code: "archive_unreadable",
+            stage: "S01",
+            field: "evidence",
+            severity: "error",
+            message: "Не вдалося прочитати оригінальний ZIP-архів для legacy",
+          });
+        }
       }
       if (zipBytes !== null) {
         const actualZipSha = sha256Hex(zipBytes);
@@ -758,7 +839,7 @@ export function validateExternalBytes(
         if (control.origin === "legacy") {
           legacyPlanJson = origJson;
           const legRunId = getStr(origJson, "run_id");
-          if (legRunId !== null && legRunId !== getStr(plan, "id")) {
+          if (legRunId === null || legRunId !== getStr(plan, "id")) {
             s02Failed = true;
             findings.push({
               code: "plan_projection_mismatch",
@@ -768,8 +849,29 @@ export function validateExternalBytes(
               message: "plan.id не збігається з run_id в історичному плані",
             });
           }
+          const legWin = getObj(origJson, "time_window_utc");
+          if (!legWin || getStr(legWin, "not_before") !== getStr(plan, "start")) {
+            s02Failed = true;
+            findings.push({
+              code: "plan_projection_mismatch",
+              stage: "S02",
+              field: "delivery.plan.start",
+              severity: "error",
+              message: "plan.start не збігається з time_window_utc.not_before в історичному плані",
+            });
+          }
+          if (!legWin || getStr(legWin, "not_after") !== getStr(plan, "end")) {
+            s02Failed = true;
+            findings.push({
+              code: "plan_projection_mismatch",
+              stage: "S02",
+              field: "delivery.plan.end",
+              severity: "error",
+              message: "plan.end не збігається з time_window_utc.not_after в історичному плані",
+            });
+          }
           const legRevs = getObj(origJson, "revisions");
-          if (legRevs && expectedProductOid !== getStr(legRevs, "goshort")) {
+          if (!legRevs || expectedProductOid !== getStr(legRevs, "goshort")) {
             s02Failed = true;
             findings.push({
               code: "plan_projection_mismatch",
@@ -777,6 +879,188 @@ export function validateExternalBytes(
               field: "delivery.plan.product.revision.oid",
               severity: "error",
               message: "Проєкція ревізії product не збігається з історичним планом",
+            });
+          }
+          const sqfOid = expectedSqfRepo ? getStr(getObj(expectedSqfRepo, "revision")!, "oid") : null;
+          if (!legRevs || sqfOid !== getStr(legRevs, "sqf")) {
+            s02Failed = true;
+            findings.push({
+              code: "plan_projection_mismatch",
+              stage: "S02",
+              field: "delivery.plan.sqf.revision.oid",
+              severity: "error",
+              message: "Проєкція ревізії sqf не збігається з історичним планом",
+            });
+          }
+          const legSel = getObj(plan, "selector");
+          if (!legSel || getStr(legSel, "kind") !== "local") {
+            s02Failed = true;
+            findings.push({
+              code: "plan_projection_mismatch",
+              stage: "S02",
+              field: "delivery.plan.selector",
+              severity: "error",
+              message: "Для історичного локального плану selector.kind має бути 'local'",
+            });
+          }
+          const legLoad = getObj(origJson, "load_profile");
+          const hasPreflight = legLoad !== null && legLoad.has("preflight");
+          const expectedLegVersion = hasPreflight ? "legacy-B11.14" : "legacy-B11.2";
+          if (expectedProfileId !== "goshort-redirect" || expectedProfileVersion !== expectedLegVersion) {
+            s02Failed = true;
+            findings.push({
+              code: "plan_projection_mismatch",
+              stage: "S02",
+              field: "delivery.plan.profile",
+              severity: "error",
+              message: `Профіль не відповідає історичному плану (очікується goshort-redirect@${expectedLegVersion})`,
+            });
+          }
+          // Strictly reconstruct obligations from original pilot-plan.json (never trust projection!)
+          const legObs = getArr(origJson, "obligations");
+          const projObs = getArr(plan, "obligations")!;
+          if (!legObs || legObs.length !== projObs.length) {
+            s02Failed = true;
+            findings.push({
+              code: "plan_projection_mismatch",
+              stage: "S02",
+              field: "delivery.plan.obligations",
+              severity: "error",
+              message: "Кількість обов'язків у проєкції не збігається з історичним планом",
+            });
+          } else {
+            const projMap = new Map<string, ExtJsonObject>();
+            for (const po of projObs) {
+              if (isJsonObject(po)) {
+                const pid = getStr(po, "id");
+                if (pid !== null) projMap.set(pid, po);
+              }
+            }
+            for (let oi = 0; oi < legObs.length; oi += 1) {
+              const lo = legObs[oi];
+              if (!isJsonObject(lo)) continue;
+              const lid = getStr(lo, "obligation_id");
+              const lsubj = getStr(lo, "subject");
+              const lrev = getStr(lo, "revision");
+              const ltgt = getStr(lo, "target");
+              const lrule = getStr(lo, "rule");
+              const lrrev = getStr(lo, "rule_revision");
+              const lrps = getBig(lo, "rps");
+              const llimit = getBig(lo, "limit_ms");
+              if (
+                lid === null ||
+                ltgt === null ||
+                lrule === null ||
+                lrrev === null ||
+                lrps === null ||
+                llimit === null
+              ) {
+                s02Failed = true;
+                findings.push({
+                  code: "plan_projection_mismatch",
+                  stage: "S02",
+                  field: `delivery.plan.obligations.${oi}`,
+                  severity: "error",
+                  message: "Оригінальний історичний план не містить обов'язкових параметрів вимоги",
+                });
+                continue;
+              }
+              const po = projMap.get(lid);
+              if (!po) {
+                s02Failed = true;
+                findings.push({
+                  code: "plan_projection_mismatch",
+                  stage: "S02",
+                  field: `delivery.plan.obligations.${oi}.id`,
+                  severity: "error",
+                  message: `Обов'язок '${lid}' з оригіналу відсутній у проєкції`,
+                });
+                continue;
+              }
+              if (expectedProductRepo && lsubj !== null && getStr(expectedProductRepo, "name") !== lsubj) {
+                s02Failed = true;
+                findings.push({
+                  code: "plan_projection_mismatch",
+                  stage: "S02",
+                  field: "delivery.plan.product.name",
+                  severity: "error",
+                  message: `subject '${lsubj}' не збігається з plan.product.name`,
+                });
+              }
+              if (lrev !== null && expectedProductOid !== lrev) {
+                s02Failed = true;
+                findings.push({
+                  code: "plan_projection_mismatch",
+                  stage: "S02",
+                  field: "delivery.plan.product.revision.oid",
+                  severity: "error",
+                  message: "Ревізія product не збігається з revision вимоги в оригінальному плані",
+                });
+              }
+              if (getStr(po, "target") !== ltgt) {
+                s02Failed = true;
+                findings.push({
+                  code: "plan_projection_mismatch",
+                  stage: "S02",
+                  field: `delivery.plan.obligations.${oi}.target`,
+                  severity: "error",
+                  message: `target '${getStr(po, "target")}' не збігається з оригіналом '${ltgt}'`,
+                });
+              }
+              if (getStr(po, "rule") !== lrule) {
+                s02Failed = true;
+                findings.push({
+                  code: "plan_projection_mismatch",
+                  stage: "S02",
+                  field: `delivery.plan.obligations.${oi}.rule`,
+                  severity: "error",
+                  message: `rule '${getStr(po, "rule")}' не збігається з оригіналом '${lrule}'`,
+                });
+              }
+              if (getStr(po, "revision") !== lrrev) {
+                s02Failed = true;
+                findings.push({
+                  code: "plan_projection_mismatch",
+                  stage: "S02",
+                  field: `delivery.plan.obligations.${oi}.revision`,
+                  severity: "error",
+                  message: `rule revision '${getStr(po, "revision")}' не збігається з оригіналом '${lrrev}'`,
+                });
+              }
+              const pparams = getObj(po, "parameters");
+              const prps = pparams ? getBig(pparams, "rps") : null;
+              const plimit = pparams ? getBig(pparams, "limit_ms") : null;
+              if (prps !== lrps) {
+                s02Failed = true;
+                findings.push({
+                  code: "plan_projection_mismatch",
+                  stage: "S02",
+                  field: `delivery.plan.obligations.${oi}.parameters.rps`,
+                  severity: "error",
+                  message: `parameters.rps=${prps} не збігається з оригіналом ${lrps}`,
+                });
+              }
+              if (plimit !== llimit) {
+                s02Failed = true;
+                findings.push({
+                  code: "plan_projection_mismatch",
+                  stage: "S02",
+                  field: `delivery.plan.obligations.${oi}.parameters.limit_ms`,
+                  severity: "error",
+                  message: `parameters.limit_ms=${plimit} не збігається з оригіналом ${llimit}`,
+                });
+              }
+            }
+          }
+          const projRepeat = getArr(plan, "repeat")!;
+          if (projRepeat.length > 0) {
+            s02Failed = true;
+            findings.push({
+              code: "plan_projection_mismatch",
+              stage: "S02",
+              field: "delivery.plan.repeat",
+              severity: "error",
+              message: "Для історичного плану B11.2/B11.14 список repeat має бути порожнім",
             });
           }
         } else {
@@ -847,15 +1131,45 @@ export function validateExternalBytes(
         continue;
       }
       const params = getObj(ob, "parameters")!;
-      const rps = getBig(params, "rps") ?? 0n;
-      const limitMs = getBig(params, "limit_ms") ?? 0n;
+      const rps = getBig(params, "rps");
+      const limitMs = getBig(params, "limit_ms");
+      if (rps === null || limitMs === null) {
+        s02Failed = true;
+        findings.push({
+          code: "missing_obligation_parameter",
+          stage: "S02",
+          field: `delivery.plan.obligations.${id}.parameters`,
+          severity: "error",
+          message: "Обов'язкові цілочисельні параметри rps і limit_ms не можуть бути відсутні",
+        });
+        continue;
+      }
+      // For legacy plans, ALWAYS prefer authoritative values from the original pilot-plan.json!
+      let authRps = rps;
+      let authLimitMs = limitMs;
+      let authTarget = getStr(ob, "target")!;
+      let authRule = getStr(ob, "rule")!;
+      let authRuleRev = getStr(ob, "revision")!;
+      if (legacyPlanJson !== null) {
+        const legObs = getArr(legacyPlanJson, "obligations") ?? [];
+        const matchLeg = legObs.find(
+          (lo) => isJsonObject(lo) && getStr(lo, "obligation_id") === id,
+        );
+        if (isJsonObject(matchLeg)) {
+          authRps = getBig(matchLeg, "rps") ?? authRps;
+          authLimitMs = getBig(matchLeg, "limit_ms") ?? authLimitMs;
+          authTarget = getStr(matchLeg, "target") ?? authTarget;
+          authRule = getStr(matchLeg, "rule") ?? authRule;
+          authRuleRev = getStr(matchLeg, "rule_revision") ?? authRuleRev;
+        }
+      }
       obligations.set(id, {
         id,
-        target: getStr(ob, "target")!,
-        rule: getStr(ob, "rule")!,
-        revision: getStr(ob, "revision")!,
-        rps,
-        limit_ms: limitMs,
+        target: authTarget,
+        rule: authRule,
+        revision: authRuleRev,
+        rps: authRps,
+        limit_ms: authLimitMs,
       });
     }
 
@@ -1135,6 +1449,9 @@ export function validateExternalBytes(
       });
     }
     const trustedSources = control.evidence.trusted_receipt_sources ?? [];
+    // B12.3 R3: A receipt name match alone is NOT independent time-binding proof!
+    // Without an external TSA verifier or cryptographic control receipt binding,
+    // any self-declared `binding.status === "verified"` must fail with `unsupported_binding`.
     if (trustedSources.length === 0) {
       s04Failed = true;
       findings.push({
@@ -1156,20 +1473,10 @@ export function validateExternalBytes(
           message: "Файл квитанції недоступний або не є JSON-об'єктом",
         });
       } else {
-        const rcptSource = getStr(receiptVal, "source");
         const rcptDigest = getStr(receiptVal, "digest");
         const rcptReg = getStr(receiptVal, "registered");
         const rcptDisp = getStr(receiptVal, "dispatch");
-        if (rcptSource === null || !trustedSources.includes(rcptSource)) {
-          s04Failed = true;
-          findings.push({
-            code: "unsupported_binding",
-            stage: "S04",
-            field: "delivery.binding.receipt",
-            severity: "error",
-            message: "Джерело квитанції часу не входить до переліку довірених у control",
-          });
-        } else if (rcptDigest !== digest || rcptReg !== regStr || rcptDisp !== dispStr) {
+        if (rcptDigest !== digest || rcptReg !== regStr || rcptDisp !== dispStr) {
           s04Failed = true;
           findings.push({
             code: "binding_mismatch",
@@ -1178,10 +1485,17 @@ export function validateExternalBytes(
             severity: "error",
             message: "Вміст квитанції часу не збігається з delivery.binding",
           });
-        } else if (!s04Failed) {
-          s04Verified = true;
         }
       }
+      // Reject unverified receipt source names as insufficient independent proof
+      s04Failed = true;
+      findings.push({
+        code: "unsupported_binding",
+        stage: "S04",
+        field: "delivery.binding.receipt",
+        severity: "error",
+        message: "Назва джерела квитанції у контролі не є незалежним криптографічним підтвердженням часу dispatch",
+      });
     }
 
     checks.set("S04", {
@@ -1370,6 +1684,101 @@ export function validateExternalBytes(
     });
   }
 
+  // R4: Enforce required observed roles by profile & phase, and verify against original artifacts
+  if (control.origin === "legacy" && plan !== null) {
+    const requiredLegacyRoles: { name: string; actual: string | null }[] = [
+      { name: "package_sha256", actual: observedPackageSha },
+      { name: "adapter_sha256", actual: observedAdapterSha },
+      { name: "measure_sha256", actual: observedMeasureSha },
+      { name: "binary_sha256", actual: observedBinarySha },
+    ];
+    if (expectedProfileVersion === "legacy-B11.14") {
+      requiredLegacyRoles.push({ name: "exec_pkg_sha256", actual: observedExecPkgSha });
+    }
+    for (const rr of requiredLegacyRoles) {
+      if (rr.actual === null) {
+        s05Failed = true;
+        findings.push({
+          code: "missing_required_observed_role",
+          stage: "S05",
+          field: `delivery.observed.${rr.name}`,
+          severity: "error",
+          message: `Відсутній обов'язковий факт observed для ролі '${rr.name}'`,
+        });
+      }
+    }
+    // Cross-check tool digests directly against legacy pilot-plan.json artifacts_sha256
+    if (legacyPlanJson !== null) {
+      const legArtifacts = getObj(legacyPlanJson, "artifacts_sha256");
+      if (legArtifacts !== null) {
+        const expPkg = getStr(legArtifacts, "sqf_package_tgz");
+        const expBin = getStr(legArtifacts, "goshort_binary");
+        const expMeas = getStr(legArtifacts, "measure_py");
+        const expAdp =
+          expectedProfileVersion === "legacy-B11.14"
+            ? getStr(legArtifacts, "adapter_v3_py")
+            : getStr(legArtifacts, "adapter_py");
+        if (expPkg !== null && observedPackageSha !== null && observedPackageSha !== expPkg) {
+          s05Failed = true;
+          findings.push({
+            code: "package_sha256_mismatch",
+            stage: "S05",
+            field: "delivery.observed.package_sha256",
+            severity: "error",
+            message: "package_sha256 не збігається з оригінальним планом",
+          });
+        }
+        if (expBin !== null && observedBinarySha !== null && observedBinarySha !== expBin) {
+          s05Failed = true;
+          findings.push({
+            code: "binary_sha256_mismatch",
+            stage: "S05",
+            field: "delivery.observed.binary_sha256",
+            severity: "error",
+            message: "binary_sha256 не збігається з оригінальним планом",
+          });
+        }
+        if (expMeas !== null && observedMeasureSha !== null && observedMeasureSha !== expMeas) {
+          s05Failed = true;
+          findings.push({
+            code: "measure_sha256_mismatch",
+            stage: "S05",
+            field: "delivery.observed.measure_sha256",
+            severity: "error",
+            message: "measure_sha256 не збігається з оригінальним планом",
+          });
+        }
+        if (expAdp !== null && observedAdapterSha !== null && observedAdapterSha !== expAdp) {
+          s05Failed = true;
+          findings.push({
+            code: "adapter_sha256_mismatch",
+            stage: "S05",
+            field: "delivery.observed.adapter_sha256",
+            severity: "error",
+            message: "adapter_sha256 не збігається з оригінальним планом",
+          });
+        }
+      }
+    }
+    // For B11.14 also independently verify exec_pkg_sha256 from pass-1/verification.json if present
+    if (expectedProfileVersion === "legacy-B11.14") {
+      const verJson = readJsonFile("pass-1/verification.json", true);
+      if (isJsonObject(verJson)) {
+        const execInVer = resolveJsonPointer(verJson, "/hashes_and_linkages/exec_pkg_sha256");
+        if (typeof execInVer === "string" && observedExecPkgSha !== null && observedExecPkgSha !== execInVer) {
+          s05Failed = true;
+          findings.push({
+            code: "exec_package_mismatch",
+            stage: "S05",
+            field: "delivery.observed.exec_pkg_sha256",
+            severity: "error",
+            message: "exec_pkg_sha256 не збігається з pass-1/verification.json",
+          });
+        }
+      }
+    }
+  }
+
   // Check control-supplied expected tool digests (including exec_pkg_sha256!)
   const ev = control.evidence;
   const toolChecks: { name: string; expected: string | null | undefined; actual: string | null }[] = [
@@ -1447,26 +1856,107 @@ export function validateExternalBytes(
   let s06Reason: string | null = null;
 
   if (plan === null) {
-    s06Status = "not_applicable";
+    if (reportStatus !== "not_run") {
+      s06Failed = true;
+      findings.push({
+        code: "invalid_status_for_stop",
+        stage: "S06",
+        field: "report.status",
+        severity: "error",
+        message: "Для історичної зупинки без плану report.status має бути 'not_run'",
+      });
+    }
+    s06Status = s06Failed ? "failed" : "not_applicable";
     s06Reason = getStr(attempt, "reason") ?? "startup_failed";
   } else if (control.operation === "reconciliation_only") {
-    s06Status = "not_applicable";
+    if (reportStatus !== "processed") {
+      s06Failed = true;
+      findings.push({
+        code: "invalid_status_for_operation",
+        stage: "S06",
+        field: "report.status",
+        severity: "error",
+        message: "Для operation='reconciliation_only' report.status має бути 'processed'",
+      });
+    }
+    s06Status = s06Failed ? "failed" : "not_applicable";
     s06Reason = "reconciliation_only_no_assessment_synthesis";
+  } else if (getStr(attempt, "phase") !== "finished") {
+    // R2: Non-finished phase (e.g. startup/startup_failed) cannot produce a processed assessment!
+    if (reportStatus === "processed") {
+      s06Failed = true;
+      findings.push({
+        code: "phase_status_mismatch",
+        stage: "S06",
+        field: "delivery.attempt.phase",
+        severity: "error",
+        message: `Незавершена фаза '${getStr(attempt, "phase")}' не може мати звіт status='processed' з оцінкою`,
+      });
+    }
+    s06Status = s06Failed ? "failed" : "not_applicable";
+    s06Reason = getStr(attempt, "reason") ?? getStr(attempt, "phase");
+  } else if (reportStatus !== "processed") {
+    // R2: Finished phase with operation=assessment CANNOT be skipped via not_run/rejected!
+    s06Failed = true;
+    findings.push({
+      code: "report_status_mismatch",
+      stage: "S06",
+      field: "report.status",
+      severity: "error",
+      message: `Завершена фаза в режимі assessment вимагає report.status='processed', отримано '${reportStatus}'`,
+    });
   } else if (expectedProfileId === "fixture.p95" && expectedProfileVersion === "1") {
     const rawVal = readJsonFile("raw.json", false);
-    const otherVal = loadedFiles.has("other.json") ? readJsonFile("other.json", false) : null;
-    if (otherVal !== null) {
-      // Conflict fixture: two incompatible datasets for the same obligation
-      for (const ob of obligations.values()) {
-        computedById.set(ob.id, {
-          usability: "unknown",
-          p95_ns: null,
-          p95_ms: null,
-          rps: null,
-          outcome: null,
-          reason: null,
-          usability_reasons: ["conflicting_evidence"],
+    const hasOther = loadedFiles.has("other.json");
+    if (hasOther) {
+      // R6: Actually parse and compare BOTH datasets — identical data is NOT a conflict!
+      const otherVal = readJsonFile("other.json", false);
+      if (rawVal === null || otherVal === null) {
+        s06Failed = true;
+        findings.push({
+          code: "invalid_conflict_evidence",
+          stage: "S06",
+          field: "evidence.other.json",
+          severity: "error",
+          message: "Обидва набори даних для конфлікту мають бути валідним JSON",
         });
+      } else {
+        for (const ob of obligations.values()) {
+          const evA = evaluateFixtureP95(rawVal, ob.limit_ms, ob.rps);
+          const evB = evaluateFixtureP95(otherVal, ob.limit_ms, ob.rps);
+          if (!evA.ok || !evB.ok) {
+            s06Failed = true;
+            findings.push({
+              code: "invalid_conflict_evidence",
+              stage: "S06",
+              field: "evidence",
+              severity: "error",
+              message: "Обидва набори даних у конфлікті мають відповідати формату fixture.p95@1",
+            });
+          } else if (
+            extJsonDeepEqual(rawVal, otherVal) ||
+            (evA.p95_ns === evB.p95_ns && evA.p95_ms === evB.p95_ms && evA.outcome === evB.outcome)
+          ) {
+            s06Failed = true;
+            findings.push({
+              code: "not_conflicting_evidence",
+              stage: "S06",
+              field: "evidence.other.json",
+              severity: "error",
+              message: "Набори raw.json і other.json не суперечать один одному — conflict не підтверджено",
+            });
+          } else {
+            computedById.set(ob.id, {
+              usability: "unknown",
+              p95_ns: null,
+              p95_ms: null,
+              rps: null,
+              outcome: null,
+              reason: null,
+              usability_reasons: ["conflicting_evidence"],
+            });
+          }
+        }
       }
     } else if (rawVal === null) {
       s06Failed = true;
@@ -1773,6 +2263,20 @@ export function validateExternalBytes(
               message: `reason='${getStr(repAssess, "reason")}' не збігається з перерахованим '${comp.reason}'`,
             });
           }
+          // R5: Verify assessment.source matches expected origin provenance
+          const expectedSource =
+            control.origin === "fixture" ? "fixture" : "synthetic-external";
+          const actualSource = getStr(repAssess, "source");
+          if (actualSource !== expectedSource) {
+            s06Failed = true;
+            findings.push({
+              code: "assessment_source_mismatch",
+              stage: "S06",
+              field: `report.results.${i}.assessment.source`,
+              severity: "error",
+              message: `assessment.source='${actualSource}' не відповідає очікуваному '${expectedSource}'`,
+            });
+          }
         }
       } else if (repAssess !== null) {
         s06Failed = true;
@@ -1783,6 +2287,57 @@ export function validateExternalBytes(
           severity: "error",
           message: "За конфлікту або відсутності оцінювання assessment має бути null",
         });
+      }
+
+      // R5: Verify result.reasons strictly matches recomputed usability_reasons
+      const repReasons = (getArr(row, "reasons") ?? [])
+        .filter((r): r is string => typeof r === "string")
+        .sort();
+      const expReasons = [...comp.usability_reasons].sort();
+      if (
+        repReasons.length !== expReasons.length ||
+        repReasons.some((r, idx) => r !== expReasons[idx])
+      ) {
+        s06Failed = true;
+        findings.push({
+          code: "result_reasons_mismatch",
+          stage: "S06",
+          field: `report.results.${i}.reasons`,
+          severity: "error",
+          message: `report.reasons=[${repReasons.join(",")}] не збігається з перерахованим [${expReasons.join(",")}]`,
+        });
+      }
+
+      // R5: Verify result.evidence is non-empty and references the profile's primary raw file
+      const repEvidence = (getArr(row, "evidence") ?? []).filter(
+        (e): e is string => typeof e === "string",
+      );
+      if (repEvidence.length === 0) {
+        s06Failed = true;
+        findings.push({
+          code: "missing_result_evidence",
+          stage: "S06",
+          field: `report.results.${i}.evidence`,
+          severity: "error",
+          message: "Список evidence у результаті не може бути порожнім",
+        });
+      } else if (getStr(row, "match") === "matched") {
+        const requiredPrimaryEvidence =
+          expectedProfileVersion === "legacy-B11.14"
+            ? "input/raw/main-series.json"
+            : expectedProfileVersion === "legacy-B11.2"
+              ? "raw/main-series.json"
+              : "raw.json";
+        if (!repEvidence.includes(requiredPrimaryEvidence)) {
+          s06Failed = true;
+          findings.push({
+            code: "missing_primary_evidence",
+            stage: "S06",
+            field: `report.results.${i}.evidence`,
+            severity: "error",
+            message: `Результат не посилається на первинні дані '${requiredPrimaryEvidence}'`,
+          });
+        }
       }
     }
   }
@@ -1804,6 +2359,20 @@ export function validateExternalBytes(
         field: "report.results",
         severity: "error",
         message: "Для not_run/rejected масив results має бути порожнім",
+      });
+    }
+    if (
+      plan !== null &&
+      control.operation === "assessment" &&
+      getStr(attempt, "phase") === "finished"
+    ) {
+      s07Failed = true;
+      findings.push({
+        code: "report_status_mismatch",
+        stage: "S07",
+        field: "report.status",
+        severity: "error",
+        message: `Звіт зі статусом '${reportStatus}' не може скасувати оцінювання завершеної фази`,
       });
     }
     checks.set("S07", {

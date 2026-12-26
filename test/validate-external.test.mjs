@@ -34,6 +34,7 @@ import {
 
 const CLI_PATH = process.env.SQF_TEST_CLI ?? resolve("dist/cli.js");
 const KIT_DIR = process.env.SQF_B12_KIT_DIR ?? null;
+const REG_DIR = process.env.SQF_B12_4_REG_DIR ?? null;
 
 function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
@@ -720,8 +721,65 @@ if (KIT_DIR !== null && existsSync(KIT_DIR)) {
       const execMismatch = validateExternalBytes(b14Ctrl, b14DelBytes, b14RepBytes, b14Zip);
       assert.equal(execMismatch.status, "invalid");
       assert.ok(execMismatch.findings.some((f) => f.code === "exec_package_mismatch"));
+
+      // 6) R7: Legacy --evidence directory containing archive.name ZIP works identically
+      const legacyEvDir = join(tmp, "legacy-ev-dir");
+      mkdirSync(legacyEvDir, { recursive: true });
+      cpSync(b14Zip, join(legacyEvDir, b14Del.archive.name));
+      const b14CtrlDir = makeLegacyControl(b14Del);
+      const legDirRes = validateExternalBytes(b14CtrlDir, b14DelBytes, b14RepBytes, legacyEvDir);
+      assert.equal(legDirRes.status, "valid_with_limitations");
+
+      // 7) R2 symmetric test: report.status = "rejected" cannot cancel finished assessment
+      const b14RepRejected = JSON.parse(b14RepBytes.toString("utf8"));
+      b14RepRejected.status = "rejected";
+      b14RepRejected.reasons = ["manual_reject"];
+      b14RepRejected.results = [];
+      b14RepRejected.list_completeness = null;
+      b14RepRejected.summary = null;
+      const rejRes = validateExternalBytes(
+        b14CtrlDir,
+        b14DelBytes,
+        Buffer.from(JSON.stringify(b14RepRejected)),
+        legacyEvDir,
+      );
+      assert.equal(rejRes.status, "invalid");
+      assert.ok(rejRes.findings.some((f) => f.code === "report_status_mismatch"));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+}
+
+// ============================================================================
+// B12.4 regression suite (1 baseline + 13 negative cases)
+// Enabled by SQF_B12_4_REG_DIR=/abs/path/to/extracted/SQF_B12.4_Regression_Cases
+// ============================================================================
+if (REG_DIR !== null && existsSync(REG_DIR)) {
+  const regMatrix = JSON.parse(readFileSync(join(REG_DIR, "matrix.json"), "utf8"));
+  for (const row of regMatrix) {
+    test(`B12.4 regression: ${row.case} -> expected exit ${row.expected_exit}`, () => {
+      const caseDir = join(REG_DIR, row.case);
+      const res = runCli([
+        "validate-external",
+        "--control", join(caseDir, "c.json"),
+        "--delivery", join(caseDir, "d.json"),
+        "--report", join(caseDir, "r.json"),
+        "--evidence", join(REG_DIR, row.evidence),
+      ]);
+      assert.equal(
+        res.status,
+        row.expected_exit,
+        `${row.case}: expected exit ${row.expected_exit}, got ${res.status}\n${res.stdout}\n${res.stderr}`,
+      );
+      if (row.expected_exit === 1) {
+        assert.equal(res.json.status, "invalid");
+        assert.ok(res.json.findings.length > 0, `${row.case} must report at least one finding`);
+      } else {
+        assert.ok(
+          res.json.status === "valid" || res.json.status === "valid_with_limitations",
+        );
+      }
+    });
+  }
 }

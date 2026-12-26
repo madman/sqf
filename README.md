@@ -67,7 +67,8 @@ sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report R
 ```
 
 - Для `fixture` та `native` параметр `--evidence` вказує на каталог, який містить **лише** файли з `inventory` (контроль, delivery та report зберігаються поза ним).
-- Для `legacy` параметр `--evidence` вказує на оригінальний ZIP-архів; валідатор перевіряє його SHA-256 і читає лише записи з `inventory`.
+- Для `legacy` параметр `--evidence` вказує на каталог, що містить оригінальний ZIP із назвою `delivery.archive.name` (додатково підтримується прямий шлях до ZIP-файла); валідатор перевіряє відсутність симлінків, SHA-256 архіву та читає лише записи з `inventory`.
+- Для запуску інтеграційних тестів `test/validate-external.test.mjs` задайте `SQF_B12_KIT_DIR` (каталог із розпакованим комплектом, де B12.2 знаходиться в `b12.2_ref/`) і за потреби `SQF_B12_4_REG_DIR` (каталог із розпакованим `SQF_B12.4_Regression_Cases.zip`).
 - Коди завершення для `validate-external`:
   - `0` — `valid` або `valid_with_limitations` (зокрема коректно задокументовані `Fail`, `Inconclusive`, `conflict`, зупинка `startup_failed`).
   - `1` — `invalid` (структурні або семантичні помилки `S01`–`S08`, невідома версія, непідтримуваний профіль, підміна походження/хешів/даних).

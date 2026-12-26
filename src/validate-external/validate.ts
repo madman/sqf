@@ -738,6 +738,62 @@ export function validateExternalBytes(
     }
   }
 
+  // B12.10-01: Single shared helper for legacy-B11.2 expected path.
+  // Requires an indexed, readable, valid raw/setup.json with a non-empty string `code`.
+  function resolveB112ExpectedPath(stage: "S06" | "S07"): { path: string | null; finding: Finding | null } {
+    if (!inventoryMap.has("raw/setup.json")) {
+      return {
+        path: null,
+        finding: {
+          code: "missing_setup",
+          stage,
+          field: "raw/setup.json",
+          severity: "error",
+          message: "Для перевірки шляху B11.2 файл raw/setup.json має бути присутній в inventory",
+        },
+      };
+    }
+    if (!loadedFiles.has("raw/setup.json")) {
+      return {
+        path: null,
+        finding: {
+          code: "missing_setup",
+          stage,
+          field: "raw/setup.json",
+          severity: "error",
+          message: "Файл raw/setup.json відсутній у перевіреному архіві B11.2",
+        },
+      };
+    }
+    const setupVal = readJsonFile("raw/setup.json", true);
+    if (!isJsonObject(setupVal)) {
+      return {
+        path: null,
+        finding: {
+          code: "invalid_setup",
+          stage,
+          field: "raw/setup.json",
+          severity: "error",
+          message: "Файл raw/setup.json має бути валідним JSON-об'єктом",
+        },
+      };
+    }
+    const code = getStr(setupVal, "code");
+    if (code === null || code.trim().length === 0) {
+      return {
+        path: null,
+        finding: {
+          code: "missing_setup_code",
+          stage,
+          field: "raw/setup.json.code",
+          severity: "error",
+          message: "У raw/setup.json відсутній або порожній рядок code",
+        },
+      };
+    }
+    return { path: `/${code}`, finding: null };
+  }
+
   // =========================================================================
   // S02: Plan, Expectation Hash, Profile Hash, Obligation Sets
   // =========================================================================
@@ -2305,13 +2361,14 @@ export function validateExternalBytes(
     expectedProfileId === "goshort-redirect" &&
     expectedProfileVersion === "legacy-B11.2"
   ) {
-    const setupVal = readJsonFile("raw/setup.json", true);
+    const setupRes = resolveB112ExpectedPath("S06");
+    if (setupRes.finding !== null) {
+      s06Failed = true;
+      findings.push(setupRes.finding);
+    }
     const mainVal = readJsonFile("raw/main-series.json", true);
     const targetUrl = legacyPlanJson ? getStr(legacyPlanJson, "target_url") : null;
-    const expectedPath =
-      isJsonObject(setupVal) && getStr(setupVal, "code") !== null
-        ? `/${getStr(setupVal, "code")}`
-        : null;
+    const expectedPath = setupRes.path;
 
     if (mainVal === null || targetUrl === null) {
       s06Failed = true;
@@ -2322,7 +2379,7 @@ export function validateExternalBytes(
         severity: "error",
         message: "Відсутній main-series.json для B11.2",
       });
-    } else {
+    } else if (expectedPath !== null) {
       const ms = evaluateGoShortSeries(mainVal, 300, 30, 10, expectedPath, targetUrl);
       for (const ob of obligations.values()) {
         if (ms.usability === "usable" && ms.p95_ns !== null && ms.p95_ms !== null) {
@@ -2820,19 +2877,19 @@ export function validateExternalBytes(
               const targetUrl = legacyPlanJson ? getStr(legacyPlanJson, "target_url") : null;
               let expectedReasons: readonly string[] | null = null;
               if (expectedProfileVersion === "legacy-B11.2" && targetUrl !== null) {
-                const setupVal = readJsonFile("raw/setup.json", true);
+                const setupRes = resolveB112ExpectedPath("S07");
+                if (setupRes.finding !== null) {
+                  s07Failed = true;
+                  findings.push(setupRes.finding);
+                }
                 const mainVal = readJsonFile("raw/main-series.json", true);
-                const expectedPath =
-                  isJsonObject(setupVal) && getStr(setupVal, "code") !== null
-                    ? `/${getStr(setupVal, "code")}`
-                    : null;
-                if (mainVal !== null) {
+                if (mainVal !== null && setupRes.path !== null) {
                   expectedReasons = evaluateGoShortSeries(
                     mainVal,
                     300,
                     30,
                     10,
-                    expectedPath,
+                    setupRes.path,
                     targetUrl,
                   ).usability_reasons;
                 }

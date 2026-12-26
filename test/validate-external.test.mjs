@@ -40,6 +40,7 @@ const REG6_DIR = process.env.SQF_B12_6_REG_DIR ?? null;
 const REG7_DIR = process.env.SQF_B12_7_REG_DIR ?? null;
 const REG8_DIR = process.env.SQF_B12_8_REG_DIR ?? null;
 const REG9_DIR = process.env.SQF_B12_9_REG_DIR ?? null;
+const REG10_DIR = process.env.SQF_B12_10_REG_DIR ?? null;
 
 function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
@@ -979,6 +980,39 @@ if (REG9_DIR !== null && existsSync(REG9_DIR)) {
           ),
           `${row.case}: expected result_reasons_mismatch on report.results.0.reasons, got ${JSON.stringify(res.json.findings)}`,
         );
+      } else {
+        assert.ok(
+          res.json.status === "valid" || res.json.status === "valid_with_limitations",
+        );
+      }
+    });
+  }
+}
+
+// ============================================================================
+// B12.10 regression suite (10 cases for B11.2 setup.json completeness)
+// Enabled by SQF_B12_10_REG_DIR=/abs/path/to/extracted/SQF_B12.10_Regression_Cases
+// ============================================================================
+if (REG10_DIR !== null && existsSync(REG10_DIR)) {
+  const reg10Matrix = JSON.parse(readFileSync(join(REG10_DIR, "matrix.json"), "utf8"));
+  for (const row of reg10Matrix) {
+    test(`B12.10 regression: ${row.case} -> expected exit ${row.expected_exit}`, () => {
+      const caseDir = join(REG10_DIR, row.case);
+      const res = runCli([
+        "validate-external",
+        "--control", join(caseDir, "control.json"),
+        "--delivery", join(caseDir, "delivery.json"),
+        "--report", join(caseDir, "report.json"),
+        "--evidence", join(REG10_DIR, row.evidence),
+      ]);
+      assert.equal(
+        res.status,
+        row.expected_exit,
+        `${row.case}: expected exit ${row.expected_exit}, got ${res.status}\n${res.stdout}\n${res.stderr}`,
+      );
+      if (row.expected_exit === 1) {
+        assert.equal(res.json.status, "invalid");
+        assert.ok(res.json.findings.length > 0, `${row.case} must report at least one finding`);
       } else {
         assert.ok(
           res.json.status === "valid" || res.json.status === "valid_with_limitations",

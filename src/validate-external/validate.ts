@@ -465,6 +465,8 @@ export function validateExternalBytes(
     }
   }
 
+  // Track all entry paths in the legacy ZIP central directory (independent of delivery.inventory!)
+  const allLegacyArchivePaths = new Set<string>();
   // Load evidence files from either directory (fixture/native) or ZIP (legacy)
   const loadedFiles = new Map<string, Uint8Array>();
   if (control.origin === "legacy") {
@@ -609,6 +611,9 @@ export function validateExternalBytes(
         }
         for (const [k, v] of zipRes.files.entries()) {
           loadedFiles.set(k, v);
+        }
+        for (const ap of zipRes.allPaths) {
+          allLegacyArchivePaths.add(ap);
         }
         const unindexedCount = [...zipRes.allPaths].filter((p) => !inventoryMap.has(p)).length;
         if (unindexedCount > 0) {
@@ -915,6 +920,51 @@ export function validateExternalBytes(
               severity: "error",
               message: `Профіль не відповідає історичному плану (очікується goshort-redirect@${expectedLegVersion})`,
             });
+          }
+          // B12.5-03: Verify canonical repository identity (host + name) for legacy GoShort/SQF profiles
+          if (expectedProductRepo !== null) {
+            if (getStr(expectedProductRepo, "host") !== "github.com") {
+              s02Failed = true;
+              findings.push({
+                code: "repo_identity_mismatch",
+                stage: "S02",
+                field: "delivery.plan.product.host",
+                severity: "error",
+                message: `Канонічний host product для історичного профілю має бути 'github.com', отримано '${getStr(expectedProductRepo, "host")}'`,
+              });
+            }
+            if (getStr(expectedProductRepo, "name") !== "madman/goshort") {
+              s02Failed = true;
+              findings.push({
+                code: "repo_identity_mismatch",
+                stage: "S02",
+                field: "delivery.plan.product.name",
+                severity: "error",
+                message: `Канонічне ім'я product для історичного профілю має бути 'madman/goshort', отримано '${getStr(expectedProductRepo, "name")}'`,
+              });
+            }
+          }
+          if (expectedSqfRepo !== null) {
+            if (getStr(expectedSqfRepo, "host") !== "github.com") {
+              s02Failed = true;
+              findings.push({
+                code: "repo_identity_mismatch",
+                stage: "S02",
+                field: "delivery.plan.sqf.host",
+                severity: "error",
+                message: `Канонічний host sqf для історичного профілю має бути 'github.com', отримано '${getStr(expectedSqfRepo, "host")}'`,
+              });
+            }
+            if (getStr(expectedSqfRepo, "name") !== "madman/sqf") {
+              s02Failed = true;
+              findings.push({
+                code: "repo_identity_mismatch",
+                stage: "S02",
+                field: "delivery.plan.sqf.name",
+                severity: "error",
+                message: `Канонічне ім'я sqf для історичного профілю має бути 'madman/sqf', отримано '${getStr(expectedSqfRepo, "name")}'`,
+              });
+            }
           }
           // Strictly reconstruct obligations from original pilot-plan.json (never trust projection!)
           const legObs = getArr(origJson, "obligations");
@@ -1521,6 +1571,54 @@ export function validateExternalBytes(
     const value = fact.get("value")!;
     const file = getStr(fact, "file")!;
     const locator = getStr(fact, "locator")!;
+    const level = getStr(fact, "level")!;
+    const invRole = inventoryMap.get(file)?.role ?? null;
+
+    // B12.5-02: Disallow unsubstantiated `level: "verified"` claims without external proof
+    if (level === "verified" && (control.origin === "legacy" || control.origin === "fixture")) {
+      s05Failed = true;
+      findings.push({
+        code: "unverified_level_claim",
+        stage: "S05",
+        field: `delivery.observed.${i}.level`,
+        severity: "error",
+        message: `Безпідставний рівень 'verified' для observed[${role}] без незалежного зовнішнього підтвердження`,
+      });
+    }
+
+    // B12.5-02: Role-specific provenance rules — plan cannot serve as evidence for execution!
+    if (role === "exec_pkg_sha256") {
+      if (invRole === "plan" || (plan !== null && file === getStr(plan, "original"))) {
+        s05Failed = true;
+        findings.push({
+          code: "invalid_fact_source",
+          stage: "S05",
+          field: `delivery.observed.${i}.file`,
+          severity: "error",
+          message: `exec_pkg_sha256 не може посилатися на план ('${file}') замість запису виконання`,
+        });
+      }
+      if (expectedProfileVersion === "legacy-B11.14" && invRole !== "legacy_verification") {
+        s05Failed = true;
+        findings.push({
+          code: "invalid_fact_source",
+          stage: "S05",
+          field: `delivery.observed.${i}.file`,
+          severity: "error",
+          message: `Для B11.14 exec_pkg_sha256 має походити з файлу перевірки виконання (legacy_verification)`,
+        });
+      }
+    }
+    if (role === "product" && control.origin === "legacy" && invRole !== "build") {
+      s05Failed = true;
+      findings.push({
+        code: "invalid_fact_source",
+        stage: "S05",
+        field: `delivery.observed.${i}.file`,
+        severity: "error",
+        message: `Для legacy product має походити з артефакту збірки (role='build'), отримано '${invRole}'`,
+      });
+    }
 
     const bytes = loadedFiles.get(file);
     if (bytes === undefined) {
@@ -1634,6 +1732,16 @@ export function validateExternalBytes(
           message: `Хеш у '${file}' (column 1) не збігається з observed[${role}]`,
         });
       }
+    } else {
+      // B12.5-02: Unknown/unsupported locator must NEVER pass silently!
+      s05Failed = true;
+      findings.push({
+        code: "unsupported_locator",
+        stage: "S05",
+        field: `delivery.observed.${i}.locator`,
+        severity: "error",
+        message: `Невідомий або непідтримуваний locator '${locator}' для '${file}'`,
+      });
     }
 
     // Role checks against plan
@@ -1760,20 +1868,31 @@ export function validateExternalBytes(
         }
       }
     }
-    // For B11.14 also independently verify exec_pkg_sha256 from pass-1/verification.json if present
+    // For B11.14 REQUIRE pass-1/verification.json in inventory and cross-check exec_pkg_sha256
     if (expectedProfileVersion === "legacy-B11.14") {
-      const verJson = readJsonFile("pass-1/verification.json", true);
-      if (isJsonObject(verJson)) {
-        const execInVer = resolveJsonPointer(verJson, "/hashes_and_linkages/exec_pkg_sha256");
-        if (typeof execInVer === "string" && observedExecPkgSha !== null && observedExecPkgSha !== execInVer) {
-          s05Failed = true;
-          findings.push({
-            code: "exec_package_mismatch",
-            stage: "S05",
-            field: "delivery.observed.exec_pkg_sha256",
-            severity: "error",
-            message: "exec_pkg_sha256 не збігається з pass-1/verification.json",
-          });
+      if (!inventoryMap.has("pass-1/verification.json")) {
+        s05Failed = true;
+        findings.push({
+          code: "missing_execution_verification",
+          stage: "S05",
+          field: "delivery.inventory.pass-1/verification.json",
+          severity: "error",
+          message: "Для B11.14 файл підтвердження виконання pass-1/verification.json обов'язковий в inventory",
+        });
+      } else {
+        const verJson = readJsonFile("pass-1/verification.json", true);
+        if (isJsonObject(verJson)) {
+          const execInVer = resolveJsonPointer(verJson, "/hashes_and_linkages/exec_pkg_sha256");
+          if (typeof execInVer === "string" && observedExecPkgSha !== null && observedExecPkgSha !== execInVer) {
+            s05Failed = true;
+            findings.push({
+              code: "exec_package_mismatch",
+              stage: "S05",
+              field: "delivery.observed.exec_pkg_sha256",
+              severity: "error",
+              message: "exec_pkg_sha256 не збігається з pass-1/verification.json",
+            });
+          }
         }
       }
     }
@@ -1854,6 +1973,37 @@ export function validateExternalBytes(
   const computedById = new Map<string, ComputedObligation>();
   let s06Status: CheckStatus = "passed";
   let s06Reason: string | null = null;
+
+  // B12.5-01: Derive true attempt phase independently from primary archive evidence
+  const declaredPhase = getStr(attempt, "phase")!;
+  const declaredReason = getStr(attempt, "reason");
+  const hasFinishedSeriesEvidence =
+    (expectedProfileVersion === "legacy-B11.14" &&
+      (allLegacyArchivePaths.has("input/raw/main-series.json") ||
+        allLegacyArchivePaths.has("pass-1/verification.json"))) ||
+    (expectedProfileVersion === "legacy-B11.2" &&
+      allLegacyArchivePaths.has("raw/main-series.json"));
+
+  if (plan !== null && hasFinishedSeriesEvidence && declaredPhase !== "finished") {
+    s06Failed = true;
+    findings.push({
+      code: "attempt_phase_mismatch",
+      stage: "S06",
+      field: "delivery.attempt.phase",
+      severity: "error",
+      message: `Первинні дані архіву містять завершену серію, але delivery.attempt.phase='${declaredPhase}'`,
+    });
+  }
+  if (declaredPhase === "finished" && declaredReason !== null) {
+    s06Failed = true;
+    findings.push({
+      code: "attempt_reason_mismatch",
+      stage: "S06",
+      field: "delivery.attempt.reason",
+      severity: "error",
+      message: `Завершена фаза 'finished' не може мати причину зупинки '${declaredReason}'`,
+    });
+  }
 
   if (plan === null) {
     if (reportStatus !== "not_run") {
@@ -2454,6 +2604,22 @@ export function validateExternalBytes(
             message: `Необґрунтований пропуск '${id}' у режимі operation='assessment'`,
           });
         }
+        // B12.5-04: In reconciliation_only mode, if id WAS submitted in control.reconciled_ids,
+        // it cannot be silently reported as missing!
+        if (
+          control.operation === "reconciliation_only" &&
+          control.reconciled_ids !== null &&
+          control.reconciled_ids.includes(id)
+        ) {
+          s07Failed = true;
+          findings.push({
+            code: "missing_submitted_result",
+            stage: "S07",
+            field: `report.results.${i}.match`,
+            severity: "error",
+            message: `ID '${id}' був поданий до звірки у control.reconciled_ids, але позначений як 'missing'`,
+          });
+        }
       } else if (match === "conflict") {
         conflictCount += 1;
         if (evArr.length < 2) {
@@ -2465,6 +2631,19 @@ export function validateExternalBytes(
             severity: "error",
             message: "Для конфлікту потрібно щонайменше 2 незалежних посилання на джерела",
           });
+        } else if (expectedProfileId === "fixture.p95" && expectedProfileVersion === "1") {
+          // B12.5-05: Evidence must actually reference both conflicting datasets!
+          const evStrings = evArr.filter((e): e is string => typeof e === "string");
+          if (!evStrings.includes("raw.json") || !evStrings.includes("other.json")) {
+            s07Failed = true;
+            findings.push({
+              code: "conflict_invalid_sources",
+              stage: "S07",
+              field: `report.results.${i}.evidence`,
+              severity: "error",
+              message: "Посилання конфлікту для fixture.p95@1 мають вказувати на обидва порівнювані набори ('raw.json' і 'other.json')",
+            });
+          }
         }
         if (getObj(row, "assessment") !== null) {
           s07Failed = true;

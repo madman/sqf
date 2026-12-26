@@ -57,3 +57,42 @@ npx --offline --yes --ignore-scripts --package /abs/path/to/sqf-0.1.0.tgz sqf de
 - `engines.node`: `>=24.0.0` (цільова гілка за B-T01–10 — Node.js 24; локальна перевірка виконувалася на **Node.js v26.12.0**, **npm 11.20.0**, macOS)
 - `devDependencies`: `typescript@5.9.3`, `@types/node@24.19.5`
 - Runtime-залежностей: **0**
+
+## `sqf validate-external` (B12.3)
+
+Автономна команда перевірки зовнішніх поставок `external-project/1`:
+
+```sh
+sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report REPORT.json --evidence DIR_OR_ZIP
+```
+
+- Для `fixture` та `native` параметр `--evidence` вказує на каталог, який містить **лише** файли з `inventory` (контроль, delivery та report зберігаються поза ним).
+- Для `legacy` параметр `--evidence` вказує на каталог, що містить оригінальний ZIP із назвою `delivery.archive.name` (додатково підтримується прямий шлях до ZIP-файла); валідатор перевіряє відсутність симлінків, SHA-256 архіву та читає лише записи з `inventory`.
+- Для запуску інтеграційних тестів `test/validate-external.test.mjs` задайте `SQF_B12_KIT_DIR` (каталог із розпакованим комплектом, де B12.2 знаходиться в `b12.2_ref/`) і за потреби `SQF_B12_4_REG_DIR` (каталог із розпакованим `SQF_B12.4_Regression_Cases.zip`).
+- Коди завершення для `validate-external`:
+  - `0` — `valid` або `valid_with_limitations` (зокрема коректно задокументовані `Fail`, `Inconclusive`, `conflict`, зупинка `startup_failed`).
+  - `1` — `invalid` (структурні або семантичні помилки `S01`–`S08`, невідома версія, непідтримуваний профіль, підміна походження/хешів/даних).
+  - `2` — помилка аргументів, недоступний кореневий вхід, невалідний `control` або внутрішній збій.
+
+### Формат контролю `b12.3-control-v1`
+
+Контрольний файл належить одержувачу та не може створюватися з перевірюваних файлів. Невідомі поля відхиляються.
+
+| Поле | Вимога |
+|---|---|
+| `version` | `"b12.3-control-v1"` |
+| `origin` | `"native"`, `"legacy"` або `"fixture"` (забороняє зниження вимог через `delivery.origin`) |
+| `expectation_sha256` | 64 lowercase hex або `null` (лише для історичної зупинки `legacy` без плану) |
+| `profile_sha256` | 64 lowercase hex або `null` (лише для історичної зупинки `legacy` без плану) |
+| `archive_sha256` | Обов’язковий 64 lowercase hex для `legacy`; для інших `null` |
+| `source` | `{ "kind": "local", "collector": "..." }` або `{ "kind": "ci", "provider", "repository_id", "workflow", "event", "ref", "mode" }` |
+| `run_id`, `attempt_id` | Рядок або `null` (явне позначення відсутності для `legacy`) |
+| `operation` | `"assessment"` або `"reconciliation_only"` |
+| `reconciled_ids` | Обов’язковий масив унікальних ID (може бути `[]`) для `reconciliation_only`; відсутній або `null` для `assessment` |
+| `evidence` | Необов’язковий об’єкт: `trusted_receipt_sources`, `expected_package_sha256`, `expected_exec_pkg_sha256`, `expected_binary_sha256`, `expected_adapter_sha256`, `expected_measure_sha256`, `notes` |
+
+### Результат і обмеження
+
+- `stdout` — один детермінований JSON `b12.3-validation-v1` (`status`, `origin`, `delivery_sha256`, `report_sha256`, `checks` для `S01`–`S08`, відсортовані `findings`, `limitations`, `decision: null`, `executed_actions: []`, `product_completeness: "not_established"`).
+- Незмінна схема `external-project.schema.json` (B12.2 Draft 2020-12) постачається в `dist/validate-external/`. Перевірка схеми виконується вбудованим автономним валідатором без нових runtime-залежностей і без мережевих викликів, зі збереженням точної `bigint`-арифметики та суворої перевірки календарних дат UTC.
+- **Обмеження B12.3:** живі інтеграції CI для `origin="native"` повертають `unsupported_source`; зовнішній сервіс незалежного підтвердження часу (TSA) поза обсягом (самозаявлений `binding.status="verified"` без довіреного джерела в `control.evidence.trusted_receipt_sources` відхиляється як `unsupported_binding`). Перевірка історії повторів виконується лише за явно переданим `priorDeliveries` у бібліотечному API без глобального сховища.

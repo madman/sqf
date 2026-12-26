@@ -37,6 +37,10 @@ import { formatReportJson } from "./report/json.js";
 import { RouteDecodeError, decodeRouteInputBytes } from "./route/decode.js";
 import { formatRouteReportJson } from "./route/report.js";
 import { route } from "./route/route.js";
+import {
+  formatValidationResultJson,
+  validateExternalFiles,
+} from "./validate-external/validate.js";
 
 function writeStderr(message: string): void {
   process.stderr.write(`sqf: ${message}\n`);
@@ -305,6 +309,88 @@ async function runPrepareCi(args: readonly string[]): Promise<number> {
   return 0;
 }
 
+function parseValidateExternalArgs(
+  args: readonly string[],
+): {
+  controlPath: string;
+  deliveryPath: string;
+  reportPath: string;
+  evidencePath: string;
+} | null {
+  if (args.length !== 9) {
+    return null;
+  }
+  let controlPath: string | null = null;
+  let deliveryPath: string | null = null;
+  let reportPath: string | null = null;
+  let evidencePath: string | null = null;
+  for (let i = 1; i < args.length; i += 2) {
+    const flag = args[i];
+    const value = args[i + 1];
+    if (value === undefined || value.length === 0) {
+      return null;
+    }
+    if (flag === "--control" && controlPath === null) {
+      controlPath = value;
+    } else if (flag === "--delivery" && deliveryPath === null) {
+      deliveryPath = value;
+    } else if (flag === "--report" && reportPath === null) {
+      reportPath = value;
+    } else if (flag === "--evidence" && evidencePath === null) {
+      evidencePath = value;
+    } else {
+      return null;
+    }
+  }
+  if (
+    controlPath === null ||
+    deliveryPath === null ||
+    reportPath === null ||
+    evidencePath === null
+  ) {
+    return null;
+  }
+  return { controlPath, deliveryPath, reportPath, evidencePath };
+}
+
+async function runValidateExternal(args: readonly string[]): Promise<number> {
+  const parsed = parseValidateExternalArgs(args);
+  if (parsed === null) {
+    writeStderr(
+      "usage: sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report REPORT.json --evidence DIR",
+    );
+    return 2;
+  }
+
+  let outcome;
+  try {
+    outcome = validateExternalFiles(
+      parsed.controlPath,
+      parsed.deliveryPath,
+      parsed.reportPath,
+      parsed.evidencePath,
+    );
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    writeStderr(`internal validate-external error: ${detail}`);
+    return 2;
+  }
+
+  if (outcome.errorMessage !== undefined) {
+    writeStderr(outcome.errorMessage);
+  }
+
+  try {
+    await writeStdoutAll(formatValidationResultJson(outcome.result));
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    writeStderr(`cannot write output: ${detail}`);
+    return 2;
+  }
+
+  return outcome.exitCode;
+}
+
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
   const command = args[0];
@@ -314,6 +400,9 @@ async function main(): Promise<number> {
   if (command === "prepare-ci") {
     return runPrepareCi(args);
   }
+  if (command === "validate-external") {
+    return runValidateExternal(args);
+  }
   const filePath = args[1];
   if (
     args.length !== 2 ||
@@ -322,7 +411,7 @@ async function main(): Promise<number> {
     filePath.length === 0
   ) {
     writeStderr(
-      "usage: sqf <demo|reconcile|route> FILE | sqf import-ci --control CONTROL.json --case CASE.json | sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR",
+      "usage: sqf <demo|reconcile|route> FILE | sqf import-ci --control CONTROL.json --case CASE.json | sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR | sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report REPORT.json --evidence DIR",
     );
     return 2;
   }

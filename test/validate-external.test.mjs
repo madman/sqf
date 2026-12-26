@@ -39,6 +39,7 @@ const REG5_DIR = process.env.SQF_B12_5_REG_DIR ?? null;
 const REG6_DIR = process.env.SQF_B12_6_REG_DIR ?? null;
 const REG7_DIR = process.env.SQF_B12_7_REG_DIR ?? null;
 const REG8_DIR = process.env.SQF_B12_8_REG_DIR ?? null;
+const REG9_DIR = process.env.SQF_B12_9_REG_DIR ?? null;
 
 function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
@@ -912,6 +913,72 @@ if (REG8_DIR !== null && existsSync(REG8_DIR)) {
       if (row.expected_exit === 1) {
         assert.equal(res.json.status, "invalid");
         assert.ok(res.json.findings.length > 0, `${row.case} must report at least one finding`);
+      } else {
+        assert.ok(
+          res.json.status === "valid" || res.json.status === "valid_with_limitations",
+        );
+      }
+    });
+  }
+}
+
+// Unit test requested by B12.9: series with confirmed request_error AND multiple simultaneous reasons
+test("B12.9 unit: evaluateGoShortSeries confirms request_error and multiple simultaneous reasons", () => {
+  const t0 = 1000000000000n;
+  const rows = Array.from({ length: 300 }, (_, i) => {
+    const start = t0 + BigInt(i) * 100000000n;
+    const isErr = i === 10;
+    const isBadLoc = i === 20;
+    return new Map([
+      ["slot", BigInt(i)],
+      ["actual_start_ns", start],
+      ["end_ns", start + 1000000n],
+      ["duration_ns", 1000000n],
+      ["path", "/AbCdEfGh"],
+      ["status", 302n],
+      ["location", isBadLoc ? "https://wrong.example" : "https://example.org/a"],
+      ["error", isErr ? "connection_reset" : null],
+    ]);
+  });
+  const series = new Map([
+    ["t0_monotonic_ns", t0],
+    ["usable", true],
+    ["rows", rows],
+  ]);
+  const res = evaluateGoShortSeries(series, 300, 30, 10, "/AbCdEfGh", "https://example.org/a");
+  assert.equal(res.usability, "unusable");
+  assert.deepEqual(res.usability_reasons, ["location_mismatch", "request_error"]);
+});
+
+// ============================================================================
+// B12.9 regression suite (40 paired cases across assessment & reconciliation_only)
+// Enabled by SQF_B12_9_REG_DIR=/abs/path/to/extracted/SQF_B12.9_Regression_Cases
+// ============================================================================
+if (REG9_DIR !== null && existsSync(REG9_DIR)) {
+  const reg9Matrix = JSON.parse(readFileSync(join(REG9_DIR, "matrix.json"), "utf8"));
+  for (const row of reg9Matrix) {
+    test(`B12.9 regression: ${row.case} -> expected exit ${row.expected_exit}`, () => {
+      const caseDir = join(REG9_DIR, row.case);
+      const res = runCli([
+        "validate-external",
+        "--control", join(caseDir, "control.json"),
+        "--delivery", join(caseDir, "delivery.json"),
+        "--report", join(caseDir, "report.json"),
+        "--evidence", join(REG9_DIR, row.evidence),
+      ]);
+      assert.equal(
+        res.status,
+        row.expected_exit,
+        `${row.case}: expected exit ${row.expected_exit}, got ${res.status}\n${res.stdout}\n${res.stderr}`,
+      );
+      if (row.expected_exit === 1) {
+        assert.equal(res.json.status, "invalid");
+        assert.ok(
+          res.json.findings.some(
+            (f) => f.code === "result_reasons_mismatch" && f.field === "report.results.0.reasons",
+          ),
+          `${row.case}: expected result_reasons_mismatch on report.results.0.reasons, got ${JSON.stringify(res.json.findings)}`,
+        );
       } else {
         assert.ok(
           res.json.status === "valid" || res.json.status === "valid_with_limitations",

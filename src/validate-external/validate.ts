@@ -71,6 +71,12 @@ function getObj(obj: ExtJsonObject, key: string): ExtJsonObject | null {
   return isJsonObject(v) ? v : null;
 }
 
+function reasonSetsEqual(actual: readonly string[], expected: readonly string[]): boolean {
+  const a = [...actual].sort();
+  const e = [...expected].sort();
+  return a.length === e.length && a.every((v, idx) => v === e[idx]);
+}
+
 function sortFindings(findings: Finding[]): Finding[] {
   return [...findings].sort((a, b) => {
     if (a.stage !== b.stage) return a.stage < b.stage ? -1 : 1;
@@ -2485,21 +2491,17 @@ export function validateExternalBytes(
       }
 
       // R5: Verify result.reasons strictly matches recomputed usability_reasons
-      const repReasons = (getArr(row, "reasons") ?? [])
-        .filter((r): r is string => typeof r === "string")
-        .sort();
-      const expReasons = [...comp.usability_reasons].sort();
-      if (
-        repReasons.length !== expReasons.length ||
-        repReasons.some((r, idx) => r !== expReasons[idx])
-      ) {
+      const repReasons = (getArr(row, "reasons") ?? []).filter(
+        (r): r is string => typeof r === "string",
+      );
+      if (!reasonSetsEqual(repReasons, comp.usability_reasons)) {
         s06Failed = true;
         findings.push({
           code: "result_reasons_mismatch",
           stage: "S06",
           field: `report.results.${i}.reasons`,
           severity: "error",
-          message: `report.reasons=[${repReasons.join(",")}] не збігається з перерахованим [${expReasons.join(",")}]`,
+          message: `report.reasons=[${[...repReasons].sort().join(",")}] не збігається з перерахованим [${[...comp.usability_reasons].sort().join(",")}]`,
         });
       }
 
@@ -2813,17 +2815,62 @@ export function validateExternalBytes(
                 message: `Для придатної серії з оцінкою '${savedOutcome}' список reasons має бути порожнім, отримано [${repReasons.join(",")}]`,
               });
             } else if (savedUsable !== true && savedOutcome === "Inconclusive") {
-              // B12.8-C: Assessment outcome reasons (within_limit / above_limit) cannot appear as series usability reasons!
-              const forbiddenOutcomeReasons = new Set(["within_limit", "above_limit", "missing_result"]);
-              const bad = repReasons.filter((r) => forbiddenOutcomeReasons.has(r));
-              if (repReasons.length === 0 || bad.length > 0) {
+              // B12.9-01: Derive exact confirmed usability reasons from primary raw records in the verified archive
+              // (without creating a new assessment) and require full-set equality via shared helper!
+              const targetUrl = legacyPlanJson ? getStr(legacyPlanJson, "target_url") : null;
+              let expectedReasons: readonly string[] | null = null;
+              if (expectedProfileVersion === "legacy-B11.2" && targetUrl !== null) {
+                const setupVal = readJsonFile("raw/setup.json", true);
+                const mainVal = readJsonFile("raw/main-series.json", true);
+                const expectedPath =
+                  isJsonObject(setupVal) && getStr(setupVal, "code") !== null
+                    ? `/${getStr(setupVal, "code")}`
+                    : null;
+                if (mainVal !== null) {
+                  expectedReasons = evaluateGoShortSeries(
+                    mainVal,
+                    300,
+                    30,
+                    10,
+                    expectedPath,
+                    targetUrl,
+                  ).usability_reasons;
+                }
+              } else if (expectedProfileVersion === "legacy-B11.14" && targetUrl !== null) {
+                const pfVal = readJsonFile("input/raw/preflight.json", true);
+                const mainVal = readJsonFile("input/raw/main-series.json", true);
+                const pfRes = pfVal !== null ? evaluateGoShortPreflight(pfVal) : null;
+                const expectedPath =
+                  pfRes !== null && pfRes.ok && pfRes.codeA !== null ? `/${pfRes.codeA}` : null;
+                if (mainVal !== null) {
+                  expectedReasons = evaluateGoShortSeries(
+                    mainVal,
+                    300,
+                    30,
+                    10,
+                    expectedPath,
+                    targetUrl,
+                  ).usability_reasons;
+                }
+              }
+
+              if (expectedReasons === null) {
+                s07Failed = true;
+                findings.push({
+                  code: "unverified_unusable_reasons",
+                  stage: "S07",
+                  field: `report.results.${i}.reasons`,
+                  severity: "error",
+                  message: "Недостатньо первинних даних для підтвердження причин непридатності серії",
+                });
+              } else if (!reasonSetsEqual(repReasons, expectedReasons)) {
                 s07Failed = true;
                 findings.push({
                   code: "result_reasons_mismatch",
                   stage: "S07",
                   field: `report.results.${i}.reasons`,
                   severity: "error",
-                  message: `Неприпустимі причини непридатності [${repReasons.join(",")}] для Inconclusive / missing_observation`,
+                  message: `report.reasons=[${[...repReasons].sort().join(",")}] не збігається з підтвердженими доказами [${[...expectedReasons].sort().join(",")}]`,
                 });
               }
             }

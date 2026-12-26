@@ -2798,7 +2798,7 @@ export function validateExternalBytes(
               }
             }
 
-            // B12.7-A: For usable Pass/Fail saved assessment, reasons must be empty!
+            // B12.7-A & B12.8-C: Verify reasons consistency for BOTH usable AND unusable saved assessments!
             const savedUsable = savedObsObj ? savedObsObj.get("usable") : undefined;
             const repReasons = (getArr(row, "reasons") ?? []).filter(
               (r): r is string => typeof r === "string",
@@ -2812,6 +2812,20 @@ export function validateExternalBytes(
                 severity: "error",
                 message: `Для придатної серії з оцінкою '${savedOutcome}' список reasons має бути порожнім, отримано [${repReasons.join(",")}]`,
               });
+            } else if (savedUsable !== true && savedOutcome === "Inconclusive") {
+              // B12.8-C: Assessment outcome reasons (within_limit / above_limit) cannot appear as series usability reasons!
+              const forbiddenOutcomeReasons = new Set(["within_limit", "above_limit", "missing_result"]);
+              const bad = repReasons.filter((r) => forbiddenOutcomeReasons.has(r));
+              if (repReasons.length === 0 || bad.length > 0) {
+                s07Failed = true;
+                findings.push({
+                  code: "result_reasons_mismatch",
+                  stage: "S07",
+                  field: `report.results.${i}.reasons`,
+                  severity: "error",
+                  message: `Неприпустимі причини непридатності [${repReasons.join(",")}] для Inconclusive / missing_observation`,
+                });
+              }
             }
           }
         } else if (control.operation === "reconciliation_only") {
@@ -2837,6 +2851,37 @@ export function validateExternalBytes(
         });
       } else if (match === "missing") {
         missingCount += 1;
+        // B12.8-A: Enforce complete `missing` row invariants (no synthesized observation, usability, evaluation, or outcome reason!)
+        if (getStr(row, "evaluation") !== "not_evaluated") {
+          s07Failed = true;
+          findings.push({
+            code: "missing_invalid_evaluation",
+            stage: "S07",
+            field: `report.results.${i}.evaluation`,
+            severity: "error",
+            message: "Для позиції missing поле evaluation має дорівнювати 'not_evaluated'",
+          });
+        }
+        if (getStr(row, "usability") !== "unknown") {
+          s07Failed = true;
+          findings.push({
+            code: "missing_invalid_usability",
+            stage: "S07",
+            field: `report.results.${i}.usability`,
+            severity: "error",
+            message: "Для позиції missing поле usability має дорівнювати 'unknown'",
+          });
+        }
+        if (getObj(row, "observation") !== null) {
+          s07Failed = true;
+          findings.push({
+            code: "missing_has_observation",
+            stage: "S07",
+            field: `report.results.${i}.observation`,
+            severity: "error",
+            message: "Для позиції missing поле observation має бути null",
+          });
+        }
         if (getObj(row, "assessment") !== null) {
           s07Failed = true;
           findings.push({
@@ -2845,6 +2890,19 @@ export function validateExternalBytes(
             field: `report.results.${i}.assessment`,
             severity: "error",
             message: "Для позиції missing assessment має бути null",
+          });
+        }
+        const missReasons = (getArr(row, "reasons") ?? []).filter(
+          (r): r is string => typeof r === "string",
+        );
+        if (missReasons.length !== 1 || missReasons[0] !== "missing_result") {
+          s07Failed = true;
+          findings.push({
+            code: "missing_invalid_reasons",
+            stage: "S07",
+            field: `report.results.${i}.reasons`,
+            severity: "error",
+            message: `Для позиції missing очікується reasons=['missing_result'], отримано [${missReasons.join(",")}]`,
           });
         }
         // In assessment mode, an unexplained missing result when data exists is invalid!
@@ -2876,6 +2934,32 @@ export function validateExternalBytes(
         }
       } else if (match === "conflict") {
         conflictCount += 1;
+        // B12.8-B: In reconciliation_only mode, fixture.p95@1 has no independently saved conflicting assessments;
+        // reject unsupported conflict reconciliation explicitly!
+        if (control.operation === "reconciliation_only") {
+          s07Failed = true;
+          findings.push({
+            code: "unsupported_reconciliation_conflict",
+            stage: "S07",
+            field: `report.results.${i}.match`,
+            severity: "error",
+            message: `Профіль ${expectedProfileId}@${expectedProfileVersion} не підтримує перевірку conflict у режимі reconciliation_only без окремих збережених оцінок`,
+          });
+        }
+        // B12.8-B: Conflict row must carry reasons=['conflicting_evidence'] (never within_limit/above_limit)!
+        const confReasons = (getArr(row, "reasons") ?? []).filter(
+          (r): r is string => typeof r === "string",
+        );
+        if (confReasons.length !== 1 || confReasons[0] !== "conflicting_evidence") {
+          s07Failed = true;
+          findings.push({
+            code: "conflict_invalid_reasons",
+            stage: "S07",
+            field: `report.results.${i}.reasons`,
+            severity: "error",
+            message: `Для позиції conflict очікується reasons=['conflicting_evidence'], отримано [${confReasons.join(",")}]`,
+          });
+        }
         // B12.7-B: Legacy profiles (B11.14 / B11.2) contain only a single authoritative assessment;
         // unverified conflict claims cannot be accepted!
         if (expectedProfileVersion === "legacy-B11.14" || expectedProfileVersion === "legacy-B11.2") {

@@ -37,6 +37,7 @@ const KIT_DIR = process.env.SQF_B12_KIT_DIR ?? null;
 const REG_DIR = process.env.SQF_B12_4_REG_DIR ?? null;
 const REG5_DIR = process.env.SQF_B12_5_REG_DIR ?? null;
 const REG6_DIR = process.env.SQF_B12_6_REG_DIR ?? null;
+const REG7_DIR = process.env.SQF_B12_7_REG_DIR ?? null;
 
 function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
@@ -835,6 +836,39 @@ if (REG6_DIR !== null && existsSync(REG6_DIR)) {
         "--delivery", join(caseDir, "delivery.json"),
         "--report", join(caseDir, "report.json"),
         "--evidence", reg6History,
+      ]);
+      assert.equal(
+        res.status,
+        row.expected_exit,
+        `${row.case}: expected exit ${row.expected_exit}, got ${res.status}\n${res.stdout}\n${res.stderr}`,
+      );
+      if (row.expected_exit === 1) {
+        assert.equal(res.json.status, "invalid");
+        assert.ok(res.json.findings.length > 0, `${row.case} must report at least one finding`);
+      } else {
+        assert.ok(
+          res.json.status === "valid" || res.json.status === "valid_with_limitations",
+        );
+      }
+    });
+  }
+}
+
+// ============================================================================
+// B12.7 regression suite (13 cases)
+// Enabled by SQF_B12_7_REG_DIR=/abs/path/to/extracted/SQF_B12.7_Regression_Cases
+// ============================================================================
+if (REG7_DIR !== null && existsSync(REG7_DIR)) {
+  const reg7Matrix = JSON.parse(readFileSync(join(REG7_DIR, "matrix.json"), "utf8"));
+  for (const row of reg7Matrix) {
+    test(`B12.7 regression: ${row.case} -> expected exit ${row.expected_exit}`, () => {
+      const caseDir = join(REG7_DIR, row.case);
+      const res = runCli([
+        "validate-external",
+        "--control", join(caseDir, "control.json"),
+        "--delivery", join(caseDir, "delivery.json"),
+        "--report", join(caseDir, "report.json"),
+        "--evidence", join(REG7_DIR, row.evidence),
       ]);
       assert.equal(
         res.status,

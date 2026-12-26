@@ -19,9 +19,11 @@ import {
   sha256Hex,
 } from "./evidence.js";
 import {
+  ceilDivMs,
   evaluateFixtureP95,
   evaluateGoShortPreflight,
   evaluateGoShortSeries,
+  parseDurationNsString,
 } from "./profiles.js";
 import { validateDocumentByKind } from "./schema.js";
 import { compareExactUtc, parseExactUtcDateTime } from "./time.js";
@@ -2711,7 +2713,117 @@ export function validateExternalBytes(
                 message: `rps=${getBig(repObs, "rps")} не збігається зі збереженим ${savedRps}`,
               });
             }
+
+            // B12.7-A: Verify exact p95_ns against authoritative saved calculation/verification files
+            // (without recomputing percentile from raw), plus rounding invariant, evidence, and reasons!
+            if (repObs !== null) {
+              const repP95NsStr = getStr(repObs, "p95_ns");
+              const repP95Ms = getBig(repObs, "p95_ms");
+              const repP95Ns = repP95NsStr !== null ? parseDurationNsString(repP95NsStr) : null;
+              if (repP95Ns === null) {
+                s07Failed = true;
+                findings.push({
+                  code: "invalid_duration_value",
+                  stage: "S07",
+                  field: `report.results.${i}.observation.p95_ns`,
+                  severity: "error",
+                  message: `Некоректне значення p95_ns='${repP95NsStr}'`,
+                });
+              } else if (repP95Ms !== null && ceilDivMs(repP95Ns) !== repP95Ms) {
+                s07Failed = true;
+                findings.push({
+                  code: "p95_ms_mismatch",
+                  stage: "S07",
+                  field: `report.results.${i}.observation.p95_ms`,
+                  severity: "error",
+                  message: `p95_ms=${repP95Ms} не відповідає точному округленню p95_ns=${repP95Ns} (${ceilDivMs(repP95Ns)})`,
+                });
+              }
+
+              if (repP95Ns !== null && expectedProfileVersion === "legacy-B11.14") {
+                const calcJson = readJsonFile("input/raw/calculation.json", true);
+                const calcP95Ns = isJsonObject(calcJson) ? getBig(calcJson, "p95_ns") : null;
+                if (calcP95Ns !== null && repP95Ns !== calcP95Ns) {
+                  s07Failed = true;
+                  findings.push({
+                    code: "submitted_p95_ns_mismatch",
+                    stage: "S07",
+                    field: `report.results.${i}.observation.p95_ns`,
+                    severity: "error",
+                    message: `p95_ns=${repP95Ns} не збігається зі збереженим calculation.json (${calcP95Ns})`,
+                  });
+                }
+                const verJson = readJsonFile("pass-1/verification.json", true);
+                const verP95Ns = isJsonObject(verJson)
+                  ? resolveJsonPointer(verJson, "/recomputation/official_p95_ns")
+                  : undefined;
+                if (typeof verP95Ns === "bigint" && repP95Ns !== verP95Ns) {
+                  s07Failed = true;
+                  findings.push({
+                    code: "submitted_p95_ns_mismatch",
+                    stage: "S07",
+                    field: `report.results.${i}.observation.p95_ns`,
+                    severity: "error",
+                    message: `p95_ns=${repP95Ns} не збігається зі збереженим verification.json (${verP95Ns})`,
+                  });
+                }
+              }
+            }
+
+            // B12.7-A: Verify evidence is non-empty and references primary raw file
+            const repEv = evArr.filter((e): e is string => typeof e === "string");
+            if (repEv.length === 0) {
+              s07Failed = true;
+              findings.push({
+                code: "missing_result_evidence",
+                stage: "S07",
+                field: `report.results.${i}.evidence`,
+                severity: "error",
+                message: "Список evidence у результаті не може бути порожнім",
+              });
+            } else {
+              const reqEv =
+                expectedProfileVersion === "legacy-B11.14"
+                  ? "input/raw/main-series.json"
+                  : "raw/main-series.json";
+              if (!repEv.includes(reqEv)) {
+                s07Failed = true;
+                findings.push({
+                  code: "missing_primary_evidence",
+                  stage: "S07",
+                  field: `report.results.${i}.evidence`,
+                  severity: "error",
+                  message: `Результат не посилається на первинні дані '${reqEv}'`,
+                });
+              }
+            }
+
+            // B12.7-A: For usable Pass/Fail saved assessment, reasons must be empty!
+            const savedUsable = savedObsObj ? savedObsObj.get("usable") : undefined;
+            const repReasons = (getArr(row, "reasons") ?? []).filter(
+              (r): r is string => typeof r === "string",
+            );
+            if (savedUsable === true && repReasons.length > 0) {
+              s07Failed = true;
+              findings.push({
+                code: "result_reasons_mismatch",
+                stage: "S07",
+                field: `report.results.${i}.reasons`,
+                severity: "error",
+                message: `Для придатної серії з оцінкою '${savedOutcome}' список reasons має бути порожнім, отримано [${repReasons.join(",")}]`,
+              });
+            }
           }
+        } else if (control.operation === "reconciliation_only") {
+          // B12.7-C: Reject unsupported matched result in reconciliation_only without saved authoritative assessment!
+          s07Failed = true;
+          findings.push({
+            code: "unsupported_reconciliation_match",
+            stage: "S07",
+            field: `report.results.${i}.match`,
+            severity: "error",
+            message: `Профіль ${expectedProfileId}@${expectedProfileVersion} не містить збереженої оцінки для перевірки matched у режимі reconciliation_only`,
+          });
         }
       } else if (match === "unchecked") {
         // B12.6-02: `processed` report cannot leave an obligation `unchecked`!
@@ -2764,6 +2876,18 @@ export function validateExternalBytes(
         }
       } else if (match === "conflict") {
         conflictCount += 1;
+        // B12.7-B: Legacy profiles (B11.14 / B11.2) contain only a single authoritative assessment;
+        // unverified conflict claims cannot be accepted!
+        if (expectedProfileVersion === "legacy-B11.14" || expectedProfileVersion === "legacy-B11.2") {
+          s07Failed = true;
+          findings.push({
+            code: "unsupported_conflict_for_profile",
+            stage: "S07",
+            field: `report.results.${i}.match`,
+            severity: "error",
+            message: `Історичний профіль ${expectedProfileId}@${expectedProfileVersion} не містить двох незалежних суперечливих оцінок для підтвердження conflict`,
+          });
+        }
         // B12.6-02: In reconciliation_only mode, an unsubmitted ID cannot be turned into a conflict!
         if (
           control.operation === "reconciliation_only" &&

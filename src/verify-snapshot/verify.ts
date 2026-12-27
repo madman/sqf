@@ -218,6 +218,9 @@ export function verifyB13Snapshot(raw: B13RawInput): B13Result {
 
   // Step 4: Select run
   const expectedTitle = `${plan.request_id}/${plan.mode}/${planSha256}`;
+  const selectorCandidates = allRuns.filter((r) => runSourceMatchesPlan(r, plan));
+  const exactMatches = selectorCandidates.filter((r) => r.display_title === expectedTitle);
+  const unknownMatches = selectorCandidates.filter((r) => r.display_title === null);
   let selectedRun: B13RunItem;
 
   if (d.dispatch.response_id !== null) {
@@ -234,28 +237,27 @@ export function verifyB13Snapshot(raw: B13RawInput): B13Result {
     if (!runSourceMatchesPlan(found, plan)) {
       return reject("source_mismatch");
     }
+    if (exactMatches.length > 1) {
+      return reject("ambiguous_run");
+    }
+    if (unknownMatches.length > 0) {
+      return reject("selection_unverified");
+    }
     if (found.run_attempt !== plan.attempt) {
       return reject("attempt_mismatch");
     }
     selectedRun = found;
   } else {
-    const matching = allRuns.filter((r) => r.display_title === expectedTitle);
-    if (matching.length === 0) {
-      const unknownCandidate = allRuns.find(
-        (r) => r.display_title === null && runSourceMatchesPlan(r, plan),
-      );
-      if (unknownCandidate !== undefined) {
-        return reject("selection_unverified");
-      }
-      return reject("missing_run");
-    }
-    if (matching.length > 1) {
+    if (exactMatches.length > 1) {
       return reject("ambiguous_run");
     }
-    const candidate = matching[0]!;
-    if (!runSourceMatchesPlan(candidate, plan)) {
-      return reject("source_mismatch");
+    if (unknownMatches.length > 0) {
+      return reject("selection_unverified");
     }
+    if (exactMatches.length === 0) {
+      return reject("missing_run");
+    }
+    const candidate = exactMatches[0]!;
     if (candidate.run_attempt !== plan.attempt) {
       return reject("attempt_mismatch");
     }
@@ -306,30 +308,7 @@ export function verifyB13Snapshot(raw: B13RawInput): B13Result {
     return reject("invalid_time");
   }
 
-  // Step 6: Roles, jobs completeness, single job, artifacts completeness
-  if (d.roles === null) {
-    return reject("selection_unverified");
-  }
-  for (const r of B13_ROLE_NAMES) {
-    if (d.roles[r].format === "unknown") {
-      return reject("format_unverified");
-    }
-  }
-  for (const r of B13_ROLE_NAMES) {
-    const obs = d.roles[r];
-    const exp = plan.roles[r];
-    if (
-      obs.host !== exp.host ||
-      obs.name !== exp.name ||
-      obs.repository_id !== exp.repository_id ||
-      obs.object_type !== exp.object_type ||
-      obs.format !== exp.format ||
-      obs.oid !== exp.oid
-    ) {
-      return reject("revision_mismatch");
-    }
-  }
-
+  // Step 5 (job chronology) & Step 6: jobs completeness, single job, roles, artifacts completeness
   if (d.jobs === null) {
     return reject("selection_unverified");
   }
@@ -353,13 +332,48 @@ export function verifyB13Snapshot(raw: B13RawInput): B13Result {
     return reject("selection_unverified");
   }
 
-  // Full timestamp sequence: sent_at <= created_at <= run_started_at <= job.started_at <= job.completed_at <= captured_at
+  // Full timestamp sequence (Step 5): sent_at <= created_at <= run_started_at <= job.started_at <= job.completed_at <= captured_at
   if (
     cmpTs(a.run_started_at, job.started_at) > 0 ||
     cmpTs(job.started_at, job.completed_at) > 0 ||
     cmpTs(job.completed_at, snapshot.captured_at) > 0
   ) {
     return reject("invalid_time");
+  }
+
+  // Step 6: Roles (observed format, cross-role format consistency per host+repository_id, exact plan match)
+  if (d.roles === null) {
+    return reject("selection_unverified");
+  }
+  for (const r of B13_ROLE_NAMES) {
+    if (d.roles[r].format === "unknown") {
+      return reject("format_unverified");
+    }
+  }
+  const formatByRepo = new Map<string, string>();
+  for (const r of B13_ROLE_NAMES) {
+    const exp = plan.roles[r];
+    const repoKey = `${exp.host}\0${exp.repository_id}`;
+    const prevFormat = formatByRepo.get(repoKey);
+    if (prevFormat === undefined) {
+      formatByRepo.set(repoKey, exp.format);
+    } else if (prevFormat !== exp.format) {
+      return reject("revision_mismatch");
+    }
+  }
+  for (const r of B13_ROLE_NAMES) {
+    const obs = d.roles[r];
+    const exp = plan.roles[r];
+    if (
+      obs.host !== exp.host ||
+      obs.name !== exp.name ||
+      obs.repository_id !== exp.repository_id ||
+      obs.object_type !== exp.object_type ||
+      obs.format !== exp.format ||
+      obs.oid !== exp.oid
+    ) {
+      return reject("revision_mismatch");
+    }
   }
 
   if (d.artifacts === null) {
@@ -394,6 +408,9 @@ export function verifyB13Snapshot(raw: B13RawInput): B13Result {
     if (group.length === 0) {
       return reject("artifact_absent");
     }
+  }
+  for (const role of requiredRoles) {
+    const group = byRole.get(role)!;
     if (group.length > 1) {
       return reject("artifact_two");
     }
@@ -415,27 +432,50 @@ export function verifyB13Snapshot(raw: B13RawInput): B13Result {
     uploadByArtifactId.set(u.artifact_id, u.digest);
   }
 
+  // Evaluate each check across ALL artifacts in exact §4 step 7 priority order
+  const artifactIdSet = new Set<string>(orderedArtifacts.map((art) => art.id));
   for (const art of orderedArtifacts) {
     if (art.workflow_run_id !== selectedRun.id) {
       return reject("artifact_foreign");
     }
+  }
+  for (const art of orderedArtifacts) {
     if (art.expired) {
       return reject("artifact_expired");
     }
+  }
+  const zipByArtifactId = new Map<string, Uint8Array>();
+  for (const art of orderedArtifacts) {
     const zipBytes = d.fileBytes.get(`${art.id}.zip`);
     if (zipBytes === undefined) {
       return reject("artifact_missing_file");
     }
+    zipByArtifactId.set(art.id, zipBytes);
+  }
+  for (const art of orderedArtifacts) {
+    const zipBytes = zipByArtifactId.get(art.id)!;
     if (BigInt(zipBytes.byteLength) !== art.size_in_bytes) {
       return reject("artifact_size");
     }
-    const uploadDigest = uploadByArtifactId.get(art.id);
-    if (uploadDigest === undefined) {
+  }
+  for (const art of orderedArtifacts) {
+    if (!uploadByArtifactId.has(art.id)) {
       return reject("selection_unverified");
     }
+  }
+  for (const uploadId of uploadByArtifactId.keys()) {
+    if (!artifactIdSet.has(uploadId)) {
+      return reject("selection_unverified");
+    }
+  }
+  for (const art of orderedArtifacts) {
+    const uploadDigest = uploadByArtifactId.get(art.id)!;
     if (uploadDigest !== art.digest) {
       return reject("artifact_digest");
     }
+  }
+  for (const art of orderedArtifacts) {
+    const zipBytes = zipByArtifactId.get(art.id)!;
     if (`sha256:${sha256Hex(zipBytes)}` !== art.digest) {
       return reject("artifact_bytes");
     }

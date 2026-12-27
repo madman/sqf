@@ -19,7 +19,16 @@ import { classifyB13Replay } from "../dist/verify-snapshot/replay.js";
 import { verifyB13Snapshot } from "../dist/verify-snapshot/verify.js";
 
 const REF_DIR = process.env.SQF_B13_REF_DIR ?? "";
+const REG_DIR = process.env.SQF_B13_REG_DIR ?? "";
+const REQUIRE_EXTERNAL = process.env.SQF_B13_REQUIRE_REF === "1";
 const HAS_REF = REF_DIR.length > 0 && existsSync(resolve(REF_DIR, "index.json"));
+const HAS_REG = REG_DIR.length > 0 && existsSync(resolve(REG_DIR, "cases"));
+
+if (REQUIRE_EXTERNAL && (!HAS_REF || !HAS_REG)) {
+  throw new Error(
+    `SQF_B13_REQUIRE_REF=1 requires valid SQF_B13_REF_DIR (${REF_DIR}) and SQF_B13_REG_DIR (${REG_DIR})`,
+  );
+}
 
 function sha256(buf) {
   return createHash("sha256").update(buf).digest("hex");
@@ -668,8 +677,150 @@ test("artifact permutation updates snapshot_sha256 while preserving C1 role orde
   assert.deepEqual(r2.c1.artifact_ids, ["801", "802"]);
 });
 
+test("B13.4-01 & M4: run correlation ambiguity, selector filtering, and response_id conflict", () => {
+  // M1/M2: unknown display_title candidate with matching selector blocks C1 in both orders
+  for (const unknownFirst of [false, true]) {
+    const base = makeSyntheticBase();
+    const dispatchNoId = { ...base.dispatchObj, response_id: null };
+    const unknownRun = { ...base.runItem, id: "902", display_title: null };
+    const items = unknownFirst ? [unknownRun, base.runItem] : [base.runItem, unknownRun];
+    base.files.set("dispatch.json", encJson(dispatchNoId));
+    base.files.set("runs.json", encJson([{ page: 1, next: null, total_count: 2, items }]));
+    const res = verifyB13Snapshot(base.toInput());
+    assert.equal(res.status, "rejected", `unknownFirst=${unknownFirst}`);
+    assert.equal(res.reason, "selection_unverified", `unknownFirst=${unknownFirst}`);
+    assert.equal(res.c1, null);
+  }
+
+  // M3: unrelated actor with display_title=null does not block selection
+  {
+    const base = makeSyntheticBase();
+    const dispatchNoId = { ...base.dispatchObj, response_id: null };
+    const otherActor = { ...base.runItem, id: "902", actor_id: "99", display_title: null };
+    base.files.set("dispatch.json", encJson(dispatchNoId));
+    base.files.set(
+      "runs.json",
+      encJson([{ page: 1, next: null, total_count: 2, items: [base.runItem, otherActor] }]),
+    );
+    const res = verifyB13Snapshot(base.toInput());
+    assert.equal(res.status, "selected");
+    assert.equal(res.reason, "ok");
+  }
+
+  // M5: same display_title with different actor is excluded by selector before counting
+  {
+    const base = makeSyntheticBase();
+    const dispatchNoId = { ...base.dispatchObj, response_id: null };
+    const otherActorSameTitle = { ...base.runItem, id: "902", actor_id: "99" };
+    base.files.set("dispatch.json", encJson(dispatchNoId));
+    base.files.set(
+      "runs.json",
+      encJson([
+        { page: 1, next: null, total_count: 2, items: [base.runItem, otherActorSameTitle] },
+      ]),
+    );
+    const res = verifyB13Snapshot(base.toInput());
+    assert.equal(res.status, "selected");
+    assert.equal(res.reason, "ok");
+  }
+
+  // M4: response_id points to one of two exact matching runs -> ambiguous_run
+  {
+    const base = makeSyntheticBase();
+    const dupRun = { ...base.runItem, id: "902" };
+    base.files.set(
+      "runs.json",
+      encJson([{ page: 1, next: null, total_count: 2, items: [base.runItem, dupRun] }]),
+    );
+    const res = verifyB13Snapshot(base.toInput());
+    assert.equal(res.status, "rejected");
+    assert.equal(res.reason, "ambiguous_run");
+    assert.equal(res.c1, null);
+  }
+});
+
+test("B13.4-02: mixed git-sha1/git-sha256 for same host+repository_id returns revision_mismatch", () => {
+  const base = makeSyntheticBase();
+  base.planObj.roles.product = {
+    ...base.planObj.roles.product,
+    format: "git-sha256",
+    oid: "a".repeat(64),
+  };
+  const planBytes = encJson(base.planObj);
+  const planSha = sha256(planBytes);
+  const c0Bytes = encJson({ ...base.c0Obj, plan_sha256: planSha });
+  const title = `${base.planObj.request_id}/${base.planObj.mode}/${planSha}`;
+  base.files.set("dispatch.json", encJson({ ...base.dispatchObj, plan_sha256: planSha }));
+  base.files.set("roles.json", encJson(base.planObj.roles));
+  base.files.set(
+    "runs.json",
+    encJson([{ page: 1, next: null, total_count: 1, items: [{ ...base.runItem, display_title: title }] }]),
+  );
+  base.files.set("attempt.json", encJson({ ...base.attemptObj, display_title: title }));
+  const res = verifyB13Snapshot({
+    trusted: { c0: c0Bytes, plan: planBytes, profile: base.profileBytes },
+    untrusted: { snapshot: buildSnapshotBytes(base.files), files: base.files },
+  });
+  assert.equal(res.status, "rejected");
+  assert.equal(res.reason, "revision_mismatch");
+  assert.equal(res.c1, null);
+});
+
+test("B13.4-03 & U1: job time beats roles, artifact priority across full set, reverse upload check", () => {
+  // P1: job chronology violation beats role mismatch
+  {
+    const base = makeSyntheticBase();
+    const badJobs = structuredClone(base.jobsObj);
+    badJobs[0].items[0].completed_at = "2026-12-26T10:00:01Z";
+    const badRoles = structuredClone(base.planObj.roles);
+    badRoles.product.oid = "9".repeat(40);
+    base.files.set("jobs.json", encJson(badJobs));
+    base.files.set("roles.json", encJson(badRoles));
+    const res = verifyB13Snapshot(base.toInput());
+    assert.equal(res.status, "rejected");
+    assert.equal(res.reason, "invalid_time");
+  }
+
+  // P2: two build + zero raw -> artifact_absent beats artifact_two
+  {
+    const base = makeSyntheticBase();
+    const arts = structuredClone(base.artifactsObj);
+    arts[0].items[1].name = "build";
+    base.files.set("artifacts.json", encJson(arts));
+    const res = verifyB13Snapshot(base.toInput());
+    assert.equal(res.status, "rejected");
+    assert.equal(res.reason, "artifact_absent");
+  }
+
+  // P3: corrupted build ZIP bytes + raw upload digest mismatch -> artifact_digest beats artifact_bytes
+  {
+    const base = makeSyntheticBase();
+    base.files.set("801.zip", new Uint8Array(Buffer.from("CORRUPTED-BUI", "utf8")));
+    const arts = structuredClone(base.artifactsObj);
+    arts[0].items[1].digest = `sha256:${"0".repeat(64)}`;
+    base.files.set("artifacts.json", encJson(arts));
+    const res = verifyB13Snapshot(base.toInput());
+    assert.equal(res.status, "rejected");
+    assert.equal(res.reason, "artifact_digest");
+  }
+
+  // U1: extra upload in job.uploads missing from complete artifacts.json -> selection_unverified
+  {
+    const base = makeSyntheticBase();
+    const jobs = structuredClone(base.jobsObj);
+    jobs[0].items[0].uploads.push({
+      artifact_id: "899",
+      digest: `sha256:${"1".repeat(64)}`,
+    });
+    base.files.set("jobs.json", encJson(jobs));
+    const res = verifyB13Snapshot(base.toInput());
+    assert.equal(res.status, "rejected");
+    assert.equal(res.reason, "selection_unverified");
+  }
+});
+
 test(
-  "B13.2 reference package: 87 cases (pass 1 + pass 2 renamed/reordered), history, and replay",
+  "B13.2 reference package rc.2: 87 cases (pass 1 + pass 2 renamed/reordered), history, and replay",
   { skip: !HAS_REF },
   () => {
     const index = JSON.parse(readFileSync(resolve(REF_DIR, "index.json"), "utf8"));
@@ -692,17 +843,7 @@ test(
         if (actual.reason === "invalid_input") {
           invalidInputs.push(entry.case);
         }
-
-        if (entry.case === "artifact-digest") {
-          // Documented B13.2 fixture discrepancy: in cases/artifact-digest,
-          // artifacts.json and jobs.json uploads BOTH contain sha256:0000...0000,
-          // while 802.zip has sha256:6912e81b... Under literal §4 step 7, this is artifact_bytes.
-          assert.equal(actual.status, "rejected");
-          assert.equal(actual.reason, "artifact_bytes");
-          assert.equal(actual.c1, null);
-        } else {
-          assert.deepStrictEqual(actual, expected, `Pass 1 mismatch on ${entry.case}`);
-        }
+        assert.deepStrictEqual(actual, expected, `Pass 1 mismatch on ${entry.case}`);
       }
 
       assert.equal(counts.selected, 19);
@@ -770,6 +911,38 @@ test(
         });
         assert.equal(out.outcome, rc.expected);
         assert.equal(out.new_measurements, 0);
+      }
+    } finally {
+      rmSync(workRoot, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "B13.4 regression package: all 10 cases match expected full objects in both orders",
+  { skip: !HAS_REG },
+  () => {
+    const casesDir = resolve(REG_DIR, "cases");
+    const expectedDir = resolve(REG_DIR, "expected");
+    const names = readdirSync(casesDir).sort();
+    assert.equal(names.length, 10);
+
+    const workRoot = mkdtempSync(join(tmpdir(), "sqf-b13-reg-"));
+    try {
+      const pass1 = new Map();
+      for (const name of names) {
+        const expected = JSON.parse(readFileSync(resolve(expectedDir, `${name}.json`), "utf8"));
+        const input = loadIsolatedCaseFromDir(resolve(casesDir, name), workRoot);
+        const actual = verifyB13Snapshot(input);
+        pass1.set(name, actual);
+        assert.deepStrictEqual(actual, expected, `B13.4 pass 1 mismatch on ${name}`);
+      }
+      for (const name of [...names].reverse()) {
+        const renamed = mkdtempSync(join(workRoot, "reg-renamed-"));
+        cpSync(resolve(casesDir, name), renamed, { recursive: true });
+        const input = loadIsolatedCaseFromDir(renamed, workRoot);
+        const actual2 = verifyB13Snapshot(input);
+        assert.deepStrictEqual(actual2, pass1.get(name), `B13.4 pass 2 mismatch on ${name}`);
       }
     } finally {
       rmSync(workRoot, { recursive: true, force: true });

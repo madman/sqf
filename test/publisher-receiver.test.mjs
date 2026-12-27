@@ -1244,7 +1244,8 @@ if (KIT) {
       process.stderr.write = origStderrWrite;
     }
 
-    // R13: scan all recorded artifacts, child worker stdout/stderr, parent writes, and SQLite/WAL/SHM
+    // R13: scan all recorded in-memory artifacts, child worker stdout/stderr, parent writes,
+    // SQLite/WAL/SHM, AND (when SQF_B1316_OUT_DIR is set) actual written report files from disk.
     {
       const needles = [...allForbiddenSecrets];
       let totalLeaks = 0;
@@ -1255,24 +1256,25 @@ if (KIT) {
         const hits = scanBufferForLeaks(Buffer.from(art, "utf8"), needles);
         if (hits.length > 0) {
           totalLeaks += hits.length;
-          leakSources.push(`artifact-${idx}`);
+          leakSources.push(`artifact-${idx} (${hits.length})`);
         }
       }
       for (const ws of workerStreamsForScan) {
         const hits = scanBufferForLeaks(ws.buf, needles);
         if (hits.length > 0) {
           totalLeaks += hits.length;
-          leakSources.push(ws.label);
+          leakSources.push(`${ws.label} (${hits.length})`);
         }
       }
       for (const pw of parentCaptured) {
         const hits = scanBufferForLeaks(pw.buf, needles);
         if (hits.length > 0) {
           totalLeaks += hits.length;
-          leakSources.push(`parent-${pw.stream}`);
+          leakSources.push(`parent-${pw.stream} (${hits.length})`);
         }
       }
 
+      const outDir = process.env.SQF_B1316_OUT_DIR;
       seqReport.R13 = {
         status: totalLeaks === 0 ? "pass" : "fail",
         leaks_found: totalLeaks,
@@ -1281,8 +1283,55 @@ if (KIT) {
         db_files_scanned: dbBuffersForScan.length,
         artifacts_scanned: recordedArtifactsForScan.length,
         parent_writes_scanned: parentWritesScanned,
+        report_files_status: outDir ? "pending_post_write_scan" : "skipped_no_out_dir",
       };
       writeJsonIfConfigured("sequences-report.json", seqReport);
+
+      // Post-write verification: read back the exact bytes of all 3 written report files
+      // without overwriting them afterward. Report final disk-scan status separately.
+      let diskFilesScanned = 0;
+      let diskLeaksFound = 0;
+      const diskLeakSources = [];
+      if (outDir) {
+        const expectedReportFiles = [
+          "results-forward.jsonl",
+          "results-reverse.jsonl",
+          "sequences-report.json",
+        ];
+        for (const filename of expectedReportFiles) {
+          const filePath = resolve(outDir, filename);
+          assert.ok(
+            existsSync(filePath),
+            `R13 post-write scan missing required report file: ${filename}`,
+          );
+          let rawBytes;
+          try {
+            rawBytes = readFileSync(filePath);
+          } catch {
+            assert.fail(`R13 post-write scan failed to read report file: ${filename}`);
+          }
+          diskFilesScanned += 1;
+          const hits = scanBufferForLeaks(rawBytes, needles);
+          if (hits.length > 0) {
+            diskLeaksFound += hits.length;
+            diskLeakSources.push({ file: filename, hits: hits.length });
+            leakSources.push(`report-file:${filename} (${hits.length})`);
+          }
+        }
+        totalLeaks += diskLeaksFound;
+      }
+
+      const diskScanSummary = {
+        status: totalLeaks === 0 ? "pass" : "fail",
+        report_files_status: outDir ? "scanned" : "skipped_no_out_dir",
+        report_files_scanned: diskFilesScanned,
+        disk_leaks_found: diskLeaksFound,
+        disk_leak_sources: diskLeakSources,
+        total_leaks_found: totalLeaks,
+        needles_checked: needles.length,
+      };
+      // Safe diagnostic output only (no raw values, tokens, or matched strings)
+      console.log(`R13_DISK_SCAN ${JSON.stringify(diskScanSummary)}`);
 
       assert.equal(
         totalLeaks,

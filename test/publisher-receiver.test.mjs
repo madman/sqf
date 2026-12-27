@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { fork, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import {
+  cpSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -380,6 +381,101 @@ test("standalone: rejects corrupted registration and reports storage_error on cl
     // Closed storage must yield storage_error, NOT replay
     const closedRes = await rx.submit({ body: fx.body, jwt: fx.jwt });
     assert.deepEqual(closedRes, { outcome: "rejected", reason: "storage_error" });
+    // Reading or counting after close must throw controlled storage_error, not look like "not found"
+    assert.throws(
+      () => rx.readReceipt(fx.receiptKey),
+      (err) => err instanceof ReceiverConfigError && err.reason === "storage_error",
+    );
+    assert.throws(
+      () => rx.countReceipts(),
+      (err) => err instanceof ReceiverConfigError && err.reason === "storage_error",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("standalone: B13.17-01 captures entry clock synchronously before first await", async () => {
+  const dir = makeTempDir("sqf-b1317-clk-");
+  try {
+    const T = 1800000000;
+    // before-start: clock is T-1 on call, advances to T synchronously before await
+    {
+      const fx = makeLocalFixture({ now: T, start: T, end: T + 30 });
+      let now = T - 1;
+      const clocks = [];
+      const rx = createPublisherReceiver({
+        policy: fx.policy,
+        dbPath: join(dir, "before-start.sqlite"),
+        clock: () => {
+          clocks.push(now);
+          return now;
+        },
+      });
+      assert.equal(rx.register(fx.registration).ok, true);
+      const pending = rx.submit({ body: fx.body, jwt: fx.jwt });
+      now = T;
+      const res = await pending;
+      assert.deepEqual(res, { outcome: "rejected", reason: "window" });
+      assert.equal(clocks[0], T - 1);
+      assert.equal(rx.countReceipts(), 0);
+      rx.close();
+    }
+
+    // before-nbf: clock is T-11 on call (iat=nbf=T-10), advances to T synchronously before await
+    {
+      const fx = makeLocalFixture({ now: T, start: T - 30, end: T + 30 });
+      let now = T - 11;
+      const clocks = [];
+      const rx = createPublisherReceiver({
+        policy: fx.policy,
+        dbPath: join(dir, "before-nbf.sqlite"),
+        clock: () => {
+          clocks.push(now);
+          return now;
+        },
+      });
+      assert.equal(rx.register(fx.registration).ok, true);
+      const pending = rx.submit({ body: fx.body, jwt: fx.jwt });
+      now = T;
+      const res = await pending;
+      assert.deepEqual(res, { outcome: "rejected", reason: "token_time" });
+      assert.equal(clocks[0], T - 11);
+      assert.equal(rx.countReceipts(), 0);
+      rx.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("standalone: B13.17-02 requires manifestBytes and synthetic profile rejects attempt!=1", async () => {
+  const dir = makeTempDir("sqf-b1317-reg-");
+  try {
+    const fx = makeLocalFixture();
+    const rx = createPublisherReceiver({
+      policy: fx.policy,
+      dbPath: join(dir, "r.sqlite"),
+      clock: () => fx.now,
+    });
+    const noManifest = { ...fx.registration };
+    delete noManifest.manifestBytes;
+    assert.deepEqual(rx.register(noManifest), { ok: false, reason: "registration_invalid" });
+    assert.equal(rx.countReceipts(), 0);
+
+    const fxAttempt2 = makeLocalFixture({ attempt: "2" });
+    assert.deepEqual(rx.register(fxAttempt2.registration), {
+      ok: false,
+      reason: "registration_invalid",
+    });
+    assert.equal(rx.countReceipts(), 0);
+
+    // Control with valid manifestBytes and attempt="1" passes
+    assert.equal(rx.register(fx.registration).ok, true);
+    const res = await rx.submit({ body: fx.body, jwt: fx.jwt });
+    assert.equal(res.outcome, "accepted");
+    assert.equal(rx.countReceipts(), 1);
+    rx.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -507,8 +603,71 @@ test("standalone: SQF_B1316_REQUIRE=1 without SQF_B1316_DIR fails non-zero", () 
 // =====================================================================
 
 if (KIT) {
+  test("kit: B13.17-04 rejects incomplete or tampered SHA256SUMS index", () => {
+    const dir = makeTempDir("sqf-b1317-idx-");
+    try {
+      const makeCopy = (name) => {
+        const dst = join(dir, name);
+        cpSync(KIT.absDir, dst, { recursive: true });
+        return dst;
+      };
+
+      // Missing expected.json entry in SHA256SUMS
+      const c1 = makeCopy("missing-expected");
+      const sums1 = readFileSync(join(c1, "SHA256SUMS"), "utf8");
+      writeFileSync(
+        join(c1, "SHA256SUMS"),
+        sums1
+          .split(/\r?\n/)
+          .filter((l) => !l.endsWith("expected.json"))
+          .join("\n"),
+      );
+      assert.throws(() => loadKit(c1, true), /Missing required file in SHA256SUMS index: expected\.json/);
+
+      // Missing vectors.mjs entry in SHA256SUMS
+      const c2 = makeCopy("missing-vectors");
+      const sums2 = readFileSync(join(c2, "SHA256SUMS"), "utf8");
+      writeFileSync(
+        join(c2, "SHA256SUMS"),
+        sums2
+          .split(/\r?\n/)
+          .filter((l) => !l.endsWith("vectors.mjs"))
+          .join("\n"),
+      );
+      assert.throws(() => loadKit(c2, true), /Missing required file in SHA256SUMS index: vectors\.mjs/);
+
+      // Duplicate line in SHA256SUMS
+      const c3 = makeCopy("dup-line");
+      const sums3 = readFileSync(join(c3, "SHA256SUMS"), "utf8").trim().split(/\r?\n/);
+      writeFileSync(join(c3, "SHA256SUMS"), [...sums3, sums3[0]].join("\n") + "\n");
+      assert.throws(() => loadKit(c3, true), /Duplicate entry in SHA256SUMS/);
+
+      // Unindexed file present in kit directory
+      const c4 = makeCopy("unindexed");
+      writeFileSync(join(c4, "extra.txt"), "unindexed\n");
+      assert.throws(() => loadKit(c4, true), /Unindexed file in kit directory/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   const allForbiddenSecrets = new Set(["canary-jti-", "canary-body", "canary-token"]);
   const recordedArtifactsForScan = [];
+  const workerStreamsForScan = [];
+  const dbBuffersForScan = [];
+  let parentWritesScanned = 0;
+
+  const scanDbFilesNow = (dbPath, needles, label) => {
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const p = dbPath + suffix;
+      if (existsSync(p)) {
+        const buf = readFileSync(p);
+        dbBuffersForScan.push({ label: `${label}${suffix}`, buf });
+        const hits = scanBufferForLeaks(buf, needles);
+        assert.deepEqual(hits, [], `Secret leak in ${label}${suffix}`);
+      }
+    }
+  };
 
   test("kit: 58 cases forward and reverse order with fresh DB per case", async () => {
     const { cases, make } = await KIT.importVectors();
@@ -539,6 +698,13 @@ if (KIT) {
 
           const res = await rx.submit({ body: v.body, jwt: v.jwt });
           const countAfter = rx.countReceipts();
+
+          // Scan SQLite DB + WAL + SHM BEFORE close() (B13.17-03)
+          scanDbFilesNow(
+            dbPath,
+            [v.jwt, "canary-jti-", "canary-body", "canary-token"],
+            `${orderName}-${caseId}-before-close`,
+          );
           rx.close();
 
           const expectedReason = KIT.expected[caseId];
@@ -565,19 +731,12 @@ if (KIT) {
             receipt: actualOutcome === "accepted" ? safeReceiptProjection(res.receipt) : null,
           });
 
-          // Scan SQLite DB + WAL bytes for R13
-          for (const suffix of ["", "-wal", "-shm"]) {
-            const p = dbPath + suffix;
-            if (existsSync(p)) {
-              const hits = scanBufferForLeaks(readFileSync(p), [
-                v.jwt,
-                "canary-jti-",
-                "canary-body",
-                "canary-token",
-              ]);
-              assert.deepEqual(hits, [], `Secret leak in ${caseId} DB file (${suffix}): ${hits}`);
-            }
-          }
+          // Scan again after close() as well
+          scanDbFilesNow(
+            dbPath,
+            [v.jwt, "canary-jti-", "canary-body", "canary-token"],
+            `${orderName}-${caseId}-after-close`,
+          );
         } finally {
           rmSync(dir, { recursive: true, force: true });
         }
@@ -606,445 +765,530 @@ if (KIT) {
     const { make } = await KIT.importVectors();
     const seqReport = {};
 
-    const makeVec = (id, variant = 0, options = {}) => {
-      const v = make(id, variant, options);
-      allForbiddenSecrets.add(v.jwt);
-      return v;
+    const origStdoutWrite = process.stdout.write.bind(process.stdout);
+    const origStderrWrite = process.stderr.write.bind(process.stderr);
+    const parentCaptured = [];
+    const interceptWrite = (orig, streamName) => (chunk, encoding, cb) => {
+      parentWritesScanned += 1;
+      parentCaptured.push({
+        stream: streamName,
+        buf: Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(String(chunk), typeof encoding === "string" ? encoding : "utf8"),
+      });
+      return orig(chunk, encoding, cb);
     };
+    process.stdout.write = interceptWrite(origStdoutWrite, "stdout");
+    process.stderr.write = interceptWrite(origStderrWrite, "stderr");
 
-    const getKey = (v) => {
-      const plan = JSON.parse(Buffer.from(v.registration.plan).toString("utf8"));
-      return {
-        repository_id: plan.repository_id,
-        request_id: plan.request_id,
-        run_id: v.registration.run_id,
-        attempt: v.registration.attempt,
+    try {
+      const makeVec = (id, variant = 0, options = {}) => {
+        const v = make(id, variant, options);
+        allForbiddenSecrets.add(v.jwt);
+        return v;
       };
-    };
 
-    // R01: submit A, read twice, replay A
-    {
-      const dir = makeTempDir("sqf-r01-");
-      try {
-        const dbPath = join(dir, "r.sqlite");
-        const A = makeVec("A01");
-        const rx = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-        assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-        const s1 = await rx.submit({ body: A.body, jwt: A.jwt });
-        assert.equal(s1.outcome, "accepted");
-        const r1 = rx.readReceipt(getKey(A));
-        const r2 = rx.readReceipt(getKey(A));
-        assert.deepEqual(r1, r2);
-        const s2 = await rx.submit({ body: A.body, jwt: A.jwt });
-        assert.deepEqual(s2, { outcome: "rejected", reason: "replay" });
-        assert.equal(rx.countReceipts(), 1);
-        rx.close();
-        seqReport.R01 = { status: "pass", count: 1, replay_reason: s2.reason };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
+      const getKey = (v) => {
+        const plan = JSON.parse(Buffer.from(v.registration.plan).toString("utf8"));
+        return {
+          repository_id: plan.repository_id,
+          request_id: plan.request_id,
+          run_id: v.registration.run_id,
+          attempt: v.registration.attempt,
+        };
+      };
 
-    // R02: submit A then B (issuer+jti collision)
-    {
-      const dir = makeTempDir("sqf-r02-");
-      try {
-        const dbPath = join(dir, "r.sqlite");
-        const A = makeVec("A01");
-        const B = makeVec("A01", 1, { serial: 0 });
-        const rx = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-        assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-        assert.equal(rx.register({ ...B.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-        const sA = await rx.submit({ body: A.body, jwt: A.jwt });
-        assert.equal(sA.outcome, "accepted");
-        const sB = await rx.submit({ body: B.body, jwt: B.jwt });
-        assert.deepEqual(sB, { outcome: "rejected", reason: "replay" });
-        assert.equal(rx.countReceipts(), 1);
-        assert.deepEqual(rx.readReceipt(getKey(A)), sA.receipt);
-        rx.close();
-        seqReport.R02 = { status: "pass", count: 1, collision_reason: sB.reason };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
-
-    // R03: submit A then C (challenge collision)
-    {
-      const dir = makeTempDir("sqf-r03-");
-      try {
-        const dbPath = join(dir, "r.sqlite");
-        const A = makeVec("A01");
-        const C = makeVec("A01", 1, { nonce: 0 });
-        const rx = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-        assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-        const sA = await rx.submit({ body: A.body, jwt: A.jwt });
-        assert.equal(sA.outcome, "accepted");
-        const regC = rx.register({ ...C.registration, manifestBytes: KIT.manifestBytes });
-        assert.deepEqual(regC, { ok: false, reason: "replay" });
-        assert.equal(rx.countReceipts(), 1);
-        assert.deepEqual(rx.readReceipt(getKey(A)), sA.receipt);
-        rx.close();
-        seqReport.R03 = { status: "pass", count: 1, blocked_at: "register", reason: regC.reason };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
-
-    // R04: submit A then D (business key collision)
-    {
-      const dir = makeTempDir("sqf-r04-");
-      try {
-        const dbPath = join(dir, "r.sqlite");
-        const A = makeVec("A01");
-        const D = makeVec("A01", 0, { nonce: 1, serial: 1 });
-        const rx = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-        assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-        const sA = await rx.submit({ body: A.body, jwt: A.jwt });
-        assert.equal(sA.outcome, "accepted");
-        const regD = rx.register({ ...D.registration, manifestBytes: KIT.manifestBytes });
-        assert.deepEqual(regD, { ok: false, reason: "replay" });
-        assert.equal(rx.countReceipts(), 1);
-        assert.deepEqual(rx.readReceipt(getKey(A)), sA.receipt);
-        rx.close();
-        seqReport.R04 = { status: "pass", count: 1, blocked_at: "register", reason: regD.reason };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
-
-    // R05: submit A then E (independent inputs -> 2 receipts)
-    {
-      const dir = makeTempDir("sqf-r05-");
-      try {
-        const dbPath = join(dir, "r.sqlite");
-        const A = makeVec("A01");
-        const E = makeVec("A01", 1);
-        const rx = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-        assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-        assert.equal(rx.register({ ...E.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-        const sA = await rx.submit({ body: A.body, jwt: A.jwt });
-        const sE = await rx.submit({ body: E.body, jwt: E.jwt });
-        assert.equal(sA.outcome, "accepted");
-        assert.equal(sE.outcome, "accepted");
-        assert.equal(rx.countReceipts(), 2);
-        rx.close();
-        seqReport.R05 = { status: "pass", count: 2 };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
-
-    // R06: 10 rounds of 2 concurrent child processes with IPC ready barrier
-    {
-      const rounds = [];
-      for (let round = 1; round <= 10; round += 1) {
-        const dir = makeTempDir(`sqf-r06-${round}-`);
+      // R01: submit A, read twice, replay A
+      {
+        const dir = makeTempDir("sqf-r01-");
         try {
           const dbPath = join(dir, "r.sqlite");
-          const A = makeVec("A01", round);
-          const rxInit = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-          assert.equal(rxInit.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-          rxInit.close();
-
-          const spawnPrepared = () =>
-            new Promise((resolveReady, rejectReady) => {
-              const child = fork(WORKER_PATH, [], { stdio: ["ignore", "pipe", "pipe", "ipc"] });
-              let message = null;
-              let ready = false;
-              const donePromise = new Promise((resolveDone) => {
-                child.on("exit", (code) => resolveDone({ code, message }));
-              });
-              child.on("error", rejectReady);
-              child.on("message", (m) => {
-                if (m && m.event === "ready" && !ready) {
-                  ready = true;
-                  resolveReady({
-                    go: () => child.send({ cmd: "go" }),
-                    donePromise,
-                  });
-                } else {
-                  message = m;
-                }
-              });
-              child.send({
-                cmd: "prepare",
-                policy: A.policy,
-                dbPath,
-                now: A.now,
-                bodyBytes: Array.from(A.body),
-                jwt: A.jwt,
-                busyTimeoutMs: 5000,
-              });
-            });
-
-          const [w1, w2] = await Promise.all([spawnPrepared(), spawnPrepared()]);
-          // Release both processes simultaneously after barrier
-          w1.go();
-          w2.go();
-          const [res1, res2] = await Promise.all([w1.donePromise, w2.donePromise]);
-          assert.equal(res1.code, 0);
-          assert.equal(res2.code, 0);
-
-          const outcomes = [res1.message.result.outcome, res2.message.result.outcome].sort();
-          assert.deepEqual(outcomes, ["accepted", "rejected"]);
-          const rejectedRes =
-            res1.message.result.outcome === "rejected" ? res1.message.result : res2.message.result;
-          assert.equal(rejectedRes.reason, "replay");
-
-          const rxCheck = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-          const finalCount = rxCheck.countReceipts();
-          rxCheck.close();
-          assert.equal(finalCount, 1);
-
-          rounds.push({ round, outcomes, rejected_reason: rejectedRes.reason, final_count: finalCount });
+          const A = makeVec("A01");
+          const rx = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+          assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+          const s1 = await rx.submit({ body: A.body, jwt: A.jwt });
+          assert.equal(s1.outcome, "accepted");
+          const r1 = rx.readReceipt(getKey(A));
+          const r2 = rx.readReceipt(getKey(A));
+          assert.deepEqual(r1, r2);
+          const s2 = await rx.submit({ body: A.body, jwt: A.jwt });
+          assert.deepEqual(s2, { outcome: "rejected", reason: "replay" });
+          assert.equal(rx.countReceipts(), 1);
+          scanDbFilesNow(dbPath, [A.jwt, "canary-jti-", "canary-body", "canary-token"], "R01-before-close");
+          rx.close();
+          seqReport.R01 = { status: "pass", count: 1, replay_reason: s2.reason };
         } finally {
           rmSync(dir, { recursive: true, force: true });
         }
       }
-      seqReport.R06 = { status: "pass", rounds_count: rounds.length, rounds };
-    }
 
-    // R07: submit A, close, reopen, replay A
-    {
-      const dir = makeTempDir("sqf-r07-");
-      try {
-        const dbPath = join(dir, "r.sqlite");
-        const A = makeVec("A01");
-        const rx1 = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-        assert.equal(rx1.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-        const s1 = await rx1.submit({ body: A.body, jwt: A.jwt });
-        assert.equal(s1.outcome, "accepted");
-        rx1.close();
-
-        const rx2 = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-        const s2 = await rx2.submit({ body: A.body, jwt: A.jwt });
-        assert.deepEqual(s2, { outcome: "rejected", reason: "replay" });
-        const readAfter = rx2.readReceipt(getKey(A));
-        assert.deepEqual(readAfter, s1.receipt);
-        assert.equal(rx2.countReceipts(), 1);
-        rx2.close();
-        seqReport.R07 = { status: "pass", count: 1, same_receipt: true };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
-
-    // R08: exit before commit A, reopen (0 durable rows), submit A (1 receipt)
-    {
-      const dir = makeTempDir("sqf-r08-");
-      try {
-        const dbPath = join(dir, "r.sqlite");
-        const A = makeVec("A01");
-        const rxInit = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-        assert.equal(rxInit.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-        rxInit.close();
-
-        const crash = await runWorker({
-          policy: A.policy,
-          dbPath,
-          now: A.now,
-          body: A.body,
-          jwt: A.jwt,
-          hook: "exit-before-commit",
-        });
-        assert.equal(crash.code, 99);
-
-        const rxAfter = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-        const countBeforeRetry = rxAfter.countReceipts();
-        assert.equal(countBeforeRetry, 0);
-        const retry = await rxAfter.submit({ body: A.body, jwt: A.jwt });
-        assert.equal(retry.outcome, "accepted");
-        const countAfterRetry = rxAfter.countReceipts();
-        assert.equal(countAfterRetry, 1);
-        rxAfter.close();
-        seqReport.R08 = {
-          status: "pass",
-          worker_exit_code: crash.code,
-          count_before_retry: countBeforeRetry,
-          count_after_retry: countAfterRetry,
-        };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
-
-    // R09: exit after commit A before reply, reopen, read, replay A
-    {
-      const dir = makeTempDir("sqf-r09-");
-      try {
-        const dbPath = join(dir, "r.sqlite");
-        const A = makeVec("A01");
-        const rxInit = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-        assert.equal(rxInit.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-        rxInit.close();
-
-        const crash = await runWorker({
-          policy: A.policy,
-          dbPath,
-          now: A.now,
-          body: A.body,
-          jwt: A.jwt,
-          hook: "exit-after-commit",
-        });
-        assert.equal(crash.code, 98);
-
-        const rxAfter = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-        const countAfterCrash = rxAfter.countReceipts();
-        assert.equal(countAfterCrash, 1);
-        const existing = rxAfter.readReceipt(getKey(A));
-        assert.ok(existing !== null);
-        const replay = await rxAfter.submit({ body: A.body, jwt: A.jwt });
-        assert.deepEqual(replay, { outcome: "rejected", reason: "replay" });
-        assert.equal(rxAfter.countReceipts(), 1);
-        rxAfter.close();
-        seqReport.R09 = {
-          status: "pass",
-          worker_exit_code: crash.code,
-          count_after_crash: countAfterCrash,
-          replay_reason: replay.reason,
-        };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
-
-    // R10: reject K07 then submit A
-    {
-      const dir = makeTempDir("sqf-r10-");
-      try {
-        const dbPath = join(dir, "r.sqlite");
-        const K07 = makeVec("K07", 0);
-        const A = makeVec("A01", 0);
-        const rx = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
-        assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-        const rK07 = await rx.submit({ body: K07.body, jwt: K07.jwt });
-        assert.deepEqual(rK07, { outcome: "rejected", reason: "audience" });
-        assert.equal(rx.countReceipts(), 0);
-        const rA = await rx.submit({ body: A.body, jwt: A.jwt });
-        assert.equal(rA.outcome, "accepted");
-        assert.equal(rx.countReceipts(), 1);
-        rx.close();
-        seqReport.R10 = { status: "pass", count_after_k07: 0, count_after_a: 1 };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
-
-    // R11: reject K02 with unavailable refresh
-    {
-      const dir = makeTempDir("sqf-r11-");
-      try {
-        const dbPath = join(dir, "r.sqlite");
-        const K02 = makeVec("K02", 0);
-        let refreshCalls = 0;
-        const policy = {
-          ...K02.policy,
-          refreshKeys: async () => {
-            refreshCalls += 1;
-            throw new Error("local refresh unavailable");
-          },
-        };
-        const rx = createPublisherReceiver({ policy, dbPath, clock: () => K02.now });
-        assert.equal(rx.register({ ...K02.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-        const res = await rx.submit({ body: K02.body, jwt: K02.jwt });
-        assert.deepEqual(res, { outcome: "rejected", reason: "key_unknown" });
-        assert.equal(refreshCalls, 1);
-        assert.equal(rx.countReceipts(), 0);
-        rx.close();
-        seqReport.R11 = { status: "pass", refresh_calls: refreshCalls, count: 0 };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
-
-    // R12: open non-test mode with test policy or key
-    {
-      const dir = makeTempDir("sqf-r12-");
-      try {
-        const dbPath = join(dir, "r.sqlite");
-        const A = makeVec("A01");
-        let threw = false;
+      // R02: submit A then B (issuer+jti collision)
+      {
+        const dir = makeTempDir("sqf-r02-");
         try {
-          createPublisherReceiver({
-            policy: { ...A.policy, mode: "real" },
+          const dbPath = join(dir, "r.sqlite");
+          const A = makeVec("A01");
+          const B = makeVec("A01", 1, { serial: 0 });
+          const rx = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+          assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+          assert.equal(rx.register({ ...B.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+          const sA = await rx.submit({ body: A.body, jwt: A.jwt });
+          assert.equal(sA.outcome, "accepted");
+          const sB = await rx.submit({ body: B.body, jwt: B.jwt });
+          assert.deepEqual(sB, { outcome: "rejected", reason: "replay" });
+          assert.equal(rx.countReceipts(), 1);
+          assert.deepEqual(rx.readReceipt(getKey(A)), sA.receipt);
+          scanDbFilesNow(dbPath, [A.jwt, B.jwt, "canary-jti-", "canary-body", "canary-token"], "R02-before-close");
+          rx.close();
+          seqReport.R02 = { status: "pass", count: 1, collision_reason: sB.reason };
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // R03: submit A then C (challenge collision)
+      {
+        const dir = makeTempDir("sqf-r03-");
+        try {
+          const dbPath = join(dir, "r.sqlite");
+          const A = makeVec("A01");
+          const C = makeVec("A01", 1, { nonce: 0 });
+          const rx = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+          assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+          const sA = await rx.submit({ body: A.body, jwt: A.jwt });
+          assert.equal(sA.outcome, "accepted");
+          const regC = rx.register({ ...C.registration, manifestBytes: KIT.manifestBytes });
+          assert.deepEqual(regC, { ok: false, reason: "replay" });
+          assert.equal(rx.countReceipts(), 1);
+          assert.deepEqual(rx.readReceipt(getKey(A)), sA.receipt);
+          scanDbFilesNow(dbPath, [A.jwt, C.jwt, "canary-jti-", "canary-body", "canary-token"], "R03-before-close");
+          rx.close();
+          seqReport.R03 = { status: "pass", count: 1, blocked_at: "register", reason: regC.reason };
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // R04: submit A then D (business key collision)
+      {
+        const dir = makeTempDir("sqf-r04-");
+        try {
+          const dbPath = join(dir, "r.sqlite");
+          const A = makeVec("A01");
+          const D = makeVec("A01", 0, { nonce: 1, serial: 1 });
+          const rx = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+          assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+          const sA = await rx.submit({ body: A.body, jwt: A.jwt });
+          assert.equal(sA.outcome, "accepted");
+          const regD = rx.register({ ...D.registration, manifestBytes: KIT.manifestBytes });
+          assert.deepEqual(regD, { ok: false, reason: "replay" });
+          assert.equal(rx.countReceipts(), 1);
+          assert.deepEqual(rx.readReceipt(getKey(A)), sA.receipt);
+          scanDbFilesNow(dbPath, [A.jwt, D.jwt, "canary-jti-", "canary-body", "canary-token"], "R04-before-close");
+          rx.close();
+          seqReport.R04 = { status: "pass", count: 1, blocked_at: "register", reason: regD.reason };
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // R05: submit A then E (independent inputs -> 2 receipts)
+      {
+        const dir = makeTempDir("sqf-r05-");
+        try {
+          const dbPath = join(dir, "r.sqlite");
+          const A = makeVec("A01");
+          const E = makeVec("A01", 1);
+          const rx = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+          assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+          assert.equal(rx.register({ ...E.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+          const sA = await rx.submit({ body: A.body, jwt: A.jwt });
+          const sE = await rx.submit({ body: E.body, jwt: E.jwt });
+          assert.equal(sA.outcome, "accepted");
+          assert.equal(sE.outcome, "accepted");
+          assert.equal(rx.countReceipts(), 2);
+          scanDbFilesNow(dbPath, [A.jwt, E.jwt, "canary-jti-", "canary-body", "canary-token"], "R05-before-close");
+          rx.close();
+          seqReport.R05 = { status: "pass", count: 2 };
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // R06: 10 rounds of 2 concurrent child processes with IPC ready barrier
+      {
+        const rounds = [];
+        for (let round = 1; round <= 10; round += 1) {
+          const dir = makeTempDir(`sqf-r06-${round}-`);
+          try {
+            const dbPath = join(dir, "r.sqlite");
+            const A = makeVec("A01", round);
+            const rxInit = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+            assert.equal(rxInit.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+            rxInit.close();
+
+            const spawnPrepared = (workerIdx) =>
+              new Promise((resolveReady, rejectReady) => {
+                const child = fork(WORKER_PATH, [], { stdio: ["ignore", "pipe", "pipe", "ipc"] });
+                let message = null;
+                let stdout = "";
+                let stderr = "";
+                let ready = false;
+                child.stdout?.on("data", (c) => {
+                  stdout += c.toString("utf8");
+                });
+                child.stderr?.on("data", (c) => {
+                  stderr += c.toString("utf8");
+                });
+                const donePromise = new Promise((resolveDone) => {
+                  child.on("exit", (code) => {
+                    workerStreamsForScan.push({ label: `R06-r${round}-w${workerIdx}-stdout`, buf: Buffer.from(stdout, "utf8") });
+                    workerStreamsForScan.push({ label: `R06-r${round}-w${workerIdx}-stderr`, buf: Buffer.from(stderr, "utf8") });
+                    resolveDone({ code, message, stdout, stderr });
+                  });
+                });
+                child.on("error", rejectReady);
+                child.on("message", (m) => {
+                  if (m && m.event === "ready" && !ready) {
+                    ready = true;
+                    resolveReady({
+                      go: () => child.send({ cmd: "go" }),
+                      donePromise,
+                    });
+                  } else {
+                    message = m;
+                  }
+                });
+                child.send({
+                  cmd: "prepare",
+                  policy: A.policy,
+                  dbPath,
+                  now: A.now,
+                  bodyBytes: Array.from(A.body),
+                  jwt: A.jwt,
+                  busyTimeoutMs: 5000,
+                });
+              });
+
+            const [w1, w2] = await Promise.all([spawnPrepared(1), spawnPrepared(2)]);
+            w1.go();
+            w2.go();
+            const [res1, res2] = await Promise.all([w1.donePromise, w2.donePromise]);
+            assert.equal(res1.code, 0);
+            assert.equal(res2.code, 0);
+
+            const outcomes = [res1.message.result.outcome, res2.message.result.outcome].sort();
+            assert.deepEqual(outcomes, ["accepted", "rejected"]);
+            const rejectedRes =
+              res1.message.result.outcome === "rejected" ? res1.message.result : res2.message.result;
+            assert.equal(rejectedRes.reason, "replay");
+
+            const rxCheck = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+            const finalCount = rxCheck.countReceipts();
+            scanDbFilesNow(dbPath, [A.jwt, "canary-jti-", "canary-body", "canary-token"], `R06-r${round}-before-close`);
+            rxCheck.close();
+            assert.equal(finalCount, 1);
+
+            rounds.push({ round, outcomes, rejected_reason: rejectedRes.reason, final_count: finalCount });
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+          }
+        }
+        seqReport.R06 = { status: "pass", rounds_count: rounds.length, rounds };
+      }
+
+      // R07: submit A, close, reopen, replay A
+      {
+        const dir = makeTempDir("sqf-r07-");
+        try {
+          const dbPath = join(dir, "r.sqlite");
+          const A = makeVec("A01");
+          const rx1 = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+          assert.equal(rx1.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+          const s1 = await rx1.submit({ body: A.body, jwt: A.jwt });
+          assert.equal(s1.outcome, "accepted");
+          scanDbFilesNow(dbPath, [A.jwt, "canary-jti-", "canary-body", "canary-token"], "R07-before-close-1");
+          rx1.close();
+
+          const rx2 = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+          const s2 = await rx2.submit({ body: A.body, jwt: A.jwt });
+          assert.deepEqual(s2, { outcome: "rejected", reason: "replay" });
+          const readAfter = rx2.readReceipt(getKey(A));
+          assert.deepEqual(readAfter, s1.receipt);
+          assert.equal(rx2.countReceipts(), 1);
+          scanDbFilesNow(dbPath, [A.jwt, "canary-jti-", "canary-body", "canary-token"], "R07-before-close-2");
+          rx2.close();
+          seqReport.R07 = { status: "pass", count: 1, same_receipt: true };
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // R08: exit before commit A, reopen (0 durable rows), submit A (1 receipt)
+      {
+        const dir = makeTempDir("sqf-r08-");
+        try {
+          const dbPath = join(dir, "r.sqlite");
+          const A = makeVec("A01");
+          const rxInit = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+          assert.equal(rxInit.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+          rxInit.close();
+
+          const crash = await runWorker({
+            policy: A.policy,
+            dbPath,
+            now: A.now,
+            body: A.body,
+            jwt: A.jwt,
+            hook: "exit-before-commit",
+          });
+          assert.equal(crash.code, 99);
+          workerStreamsForScan.push({ label: "R08-stdout", buf: Buffer.from(crash.stdout, "utf8") });
+          workerStreamsForScan.push({ label: "R08-stderr", buf: Buffer.from(crash.stderr, "utf8") });
+          scanDbFilesNow(dbPath, [A.jwt, "canary-jti-", "canary-body", "canary-token"], "R08-after-crash");
+
+          const rxAfter = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+          const countBeforeRetry = rxAfter.countReceipts();
+          assert.equal(countBeforeRetry, 0);
+          const retry = await rxAfter.submit({ body: A.body, jwt: A.jwt });
+          assert.equal(retry.outcome, "accepted");
+          const countAfterRetry = rxAfter.countReceipts();
+          assert.equal(countAfterRetry, 1);
+          scanDbFilesNow(dbPath, [A.jwt, "canary-jti-", "canary-body", "canary-token"], "R08-before-close");
+          rxAfter.close();
+          seqReport.R08 = {
+            status: "pass",
+            worker_exit_code: crash.code,
+            count_before_retry: countBeforeRetry,
+            count_after_retry: countAfterRetry,
+          };
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // R09: exit after commit A before reply, reopen, read, replay A
+      {
+        const dir = makeTempDir("sqf-r09-");
+        try {
+          const dbPath = join(dir, "r.sqlite");
+          const A = makeVec("A01");
+          const rxInit = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+          assert.equal(rxInit.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+          rxInit.close();
+
+          const crash = await runWorker({
+            policy: A.policy,
+            dbPath,
+            now: A.now,
+            body: A.body,
+            jwt: A.jwt,
+            hook: "exit-after-commit",
+          });
+          assert.equal(crash.code, 98);
+          workerStreamsForScan.push({ label: "R09-stdout", buf: Buffer.from(crash.stdout, "utf8") });
+          workerStreamsForScan.push({ label: "R09-stderr", buf: Buffer.from(crash.stderr, "utf8") });
+          scanDbFilesNow(dbPath, [A.jwt, "canary-jti-", "canary-body", "canary-token"], "R09-after-crash");
+
+          const rxAfter = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+          const countAfterCrash = rxAfter.countReceipts();
+          assert.equal(countAfterCrash, 1);
+          const existing = rxAfter.readReceipt(getKey(A));
+          assert.ok(existing !== null);
+          const replay = await rxAfter.submit({ body: A.body, jwt: A.jwt });
+          assert.deepEqual(replay, { outcome: "rejected", reason: "replay" });
+          assert.equal(rxAfter.countReceipts(), 1);
+          scanDbFilesNow(dbPath, [A.jwt, "canary-jti-", "canary-body", "canary-token"], "R09-before-close");
+          rxAfter.close();
+          seqReport.R09 = {
+            status: "pass",
+            worker_exit_code: crash.code,
+            count_after_crash: countAfterCrash,
+            replay_reason: replay.reason,
+          };
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // R10: reject K07 then submit A
+      {
+        const dir = makeTempDir("sqf-r10-");
+        try {
+          const dbPath = join(dir, "r.sqlite");
+          const K07 = makeVec("K07", 0);
+          const A = makeVec("A01", 0);
+          const rx = createPublisherReceiver({ policy: A.policy, dbPath, clock: () => A.now });
+          assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+          const rK07 = await rx.submit({ body: K07.body, jwt: K07.jwt });
+          assert.deepEqual(rK07, { outcome: "rejected", reason: "audience" });
+          assert.equal(rx.countReceipts(), 0);
+          const rA = await rx.submit({ body: A.body, jwt: A.jwt });
+          assert.equal(rA.outcome, "accepted");
+          assert.equal(rx.countReceipts(), 1);
+          scanDbFilesNow(dbPath, [K07.jwt, A.jwt, "canary-jti-", "canary-body", "canary-token"], "R10-before-close");
+          rx.close();
+          seqReport.R10 = { status: "pass", count_after_k07: 0, count_after_a: 1 };
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // R11: reject K02 with unavailable refresh
+      {
+        const dir = makeTempDir("sqf-r11-");
+        try {
+          const dbPath = join(dir, "r.sqlite");
+          const K02 = makeVec("K02", 0);
+          let refreshCalls = 0;
+          const policy = {
+            ...K02.policy,
+            refreshKeys: async () => {
+              refreshCalls += 1;
+              throw new Error("local refresh unavailable");
+            },
+          };
+          const rx = createPublisherReceiver({ policy, dbPath, clock: () => K02.now });
+          assert.equal(rx.register({ ...K02.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+          const res = await rx.submit({ body: K02.body, jwt: K02.jwt });
+          assert.deepEqual(res, { outcome: "rejected", reason: "key_unknown" });
+          assert.equal(refreshCalls, 1);
+          assert.equal(rx.countReceipts(), 0);
+          scanDbFilesNow(dbPath, [K02.jwt, "canary-jti-", "canary-body", "canary-token"], "R11-before-close");
+          rx.close();
+          seqReport.R11 = { status: "pass", refresh_calls: refreshCalls, count: 0 };
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // R12: open non-test mode with test policy or key
+      {
+        const dir = makeTempDir("sqf-r12-");
+        try {
+          const dbPath = join(dir, "r.sqlite");
+          const A = makeVec("A01");
+          let threw = false;
+          try {
+            createPublisherReceiver({
+              policy: { ...A.policy, mode: "real" },
+              dbPath,
+              clock: () => A.now,
+            });
+          } catch (err) {
+            threw = err instanceof ReceiverConfigError;
+          }
+          assert.equal(threw, true);
+          seqReport.R12 = { status: "pass", startup_refused: true };
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // R14: hold write lock past deadline -> controlled storage_error, no partial receipt
+      {
+        const dir = makeTempDir("sqf-r14-");
+        try {
+          const dbPath = join(dir, "r.sqlite");
+          const A = makeVec("A01");
+          const rx = createPublisherReceiver({
+            policy: A.policy,
             dbPath,
             clock: () => A.now,
+            busyTimeoutMs: 50,
           });
-        } catch (err) {
-          threw = err instanceof ReceiverConfigError;
+          assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+
+          const lockHolder = new DatabaseSync(dbPath);
+          lockHolder.exec("BEGIN IMMEDIATE;");
+          const res = await rx.submit({ body: A.body, jwt: A.jwt });
+          lockHolder.exec("ROLLBACK;");
+          lockHolder.close();
+
+          assert.deepEqual(res, { outcome: "rejected", reason: "storage_error" });
+          assert.equal(rx.countReceipts(), 0);
+          scanDbFilesNow(dbPath, [A.jwt, "canary-jti-", "canary-body", "canary-token"], "R14-before-close");
+          rx.close();
+          seqReport.R14 = { status: "pass", reason: res.reason, count: 0 };
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
         }
-        assert.equal(threw, true);
-        seqReport.R12 = { status: "pass", startup_refused: true };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
       }
+
+      // R15: time advancing to exp before commit check -> refuse, 0 receipts
+      {
+        const dir = makeTempDir("sqf-r15-");
+        try {
+          const dbPath = join(dir, "r.sqlite");
+          const A = makeVec("A01");
+          let tick = 0;
+          const rx = createPublisherReceiver({
+            policy: A.policy,
+            dbPath,
+            clock: () => {
+              tick += 1;
+              return tick === 1 ? A.now : A.now + 20;
+            },
+          });
+          assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+          const res = await rx.submit({ body: A.body, jwt: A.jwt });
+          assert.deepEqual(res, { outcome: "rejected", reason: "token_time" });
+          assert.equal(rx.countReceipts(), 0);
+          scanDbFilesNow(dbPath, [A.jwt, "canary-jti-", "canary-body", "canary-token"], "R15-before-close");
+          rx.close();
+          seqReport.R15 = { status: "pass", reason: res.reason, clock_reads: tick, count: 0 };
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      process.stdout.write = origStdoutWrite;
+      process.stderr.write = origStderrWrite;
     }
 
-    // R14: hold write lock past deadline -> controlled storage_error, no partial receipt
+    // R13: scan all recorded artifacts, child worker stdout/stderr, parent writes, and SQLite/WAL/SHM
     {
-      const dir = makeTempDir("sqf-r14-");
-      try {
-        const dbPath = join(dir, "r.sqlite");
-        const A = makeVec("A01");
-        const rx = createPublisherReceiver({
-          policy: A.policy,
-          dbPath,
-          clock: () => A.now,
-          busyTimeoutMs: 50,
-        });
-        assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
+      const needles = [...allForbiddenSecrets];
+      let totalLeaks = 0;
+      const leakSources = [];
 
-        const lockHolder = new DatabaseSync(dbPath);
-        lockHolder.exec("BEGIN IMMEDIATE;");
-        const res = await rx.submit({ body: A.body, jwt: A.jwt });
-        lockHolder.exec("ROLLBACK;");
-        lockHolder.close();
-
-        assert.deepEqual(res, { outcome: "rejected", reason: "storage_error" });
-        assert.equal(rx.countReceipts(), 0);
-        rx.close();
-        seqReport.R14 = { status: "pass", reason: res.reason, count: 0 };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
-
-    // R15: time advancing to exp before commit check -> refuse, 0 receipts
-    {
-      const dir = makeTempDir("sqf-r15-");
-      try {
-        const dbPath = join(dir, "r.sqlite");
-        const A = makeVec("A01");
-        let tick = 0;
-        const rx = createPublisherReceiver({
-          policy: A.policy,
-          dbPath,
-          clock: () => {
-            tick += 1;
-            // First read on entry is A.now; second read inside write lock is exp (A.now + 20)
-            return tick === 1 ? A.now : A.now + 20;
-          },
-        });
-        assert.equal(rx.register({ ...A.registration, manifestBytes: KIT.manifestBytes }).ok, true);
-        const res = await rx.submit({ body: A.body, jwt: A.jwt });
-        assert.deepEqual(res, { outcome: "rejected", reason: "token_time" });
-        assert.equal(rx.countReceipts(), 0);
-        rx.close();
-        seqReport.R15 = { status: "pass", reason: res.reason, clock_reads: tick, count: 0 };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
-
-    // R13: scan all recorded artifacts & safe outputs for secrets / canaries
-    {
       recordedArtifactsForScan.push(JSON.stringify(seqReport));
-      const combined = Buffer.from(recordedArtifactsForScan.join("\n"), "utf8");
-      const hits = scanBufferForLeaks(combined, [...allForbiddenSecrets]);
-      assert.deepEqual(hits, [], `R13 leak detected: ${hits}`);
-      seqReport.R13 = { status: "pass", leaks_found: 0, needles_checked: allForbiddenSecrets.size };
-    }
+      for (const [idx, art] of recordedArtifactsForScan.entries()) {
+        const hits = scanBufferForLeaks(Buffer.from(art, "utf8"), needles);
+        if (hits.length > 0) {
+          totalLeaks += hits.length;
+          leakSources.push(`artifact-${idx}`);
+        }
+      }
+      for (const ws of workerStreamsForScan) {
+        const hits = scanBufferForLeaks(ws.buf, needles);
+        if (hits.length > 0) {
+          totalLeaks += hits.length;
+          leakSources.push(ws.label);
+        }
+      }
+      for (const pw of parentCaptured) {
+        const hits = scanBufferForLeaks(pw.buf, needles);
+        if (hits.length > 0) {
+          totalLeaks += hits.length;
+          leakSources.push(`parent-${pw.stream}`);
+        }
+      }
 
-    writeJsonIfConfigured("sequences-report.json", seqReport);
+      seqReport.R13 = {
+        status: totalLeaks === 0 ? "pass" : "fail",
+        leaks_found: totalLeaks,
+        needles_checked: needles.length,
+        worker_streams_scanned: workerStreamsForScan.length,
+        db_files_scanned: dbBuffersForScan.length,
+        artifacts_scanned: recordedArtifactsForScan.length,
+        parent_writes_scanned: parentWritesScanned,
+      };
+      writeJsonIfConfigured("sequences-report.json", seqReport);
+
+      assert.equal(
+        totalLeaks,
+        0,
+        `R13 leak detected (${totalLeaks} hits in sources: ${leakSources.join(", ")})`,
+      );
+    }
   });
 }

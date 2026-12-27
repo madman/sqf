@@ -93,6 +93,12 @@ export function createPublisherReceiver(
   }
 
   async function submit(input: SubmitInput): Promise<SubmitResult> {
+    // Capture entry clock synchronously BEFORE any await (B13.17-01)
+    const nowEntry = options.clock();
+    if (!isSafeUnixSeconds(nowEntry)) {
+      return reject("token_time");
+    }
+
     if (input === null || typeof input !== "object") {
       return reject("body_format");
     }
@@ -139,15 +145,11 @@ export function createPublisherReceiver(
     }
     const jtiSha256 = sha256Hex(jti);
 
-    // 3. Check token time claims (strict integer Unix seconds, zero skew)
+    // 3. Check token time claims (strict integer Unix seconds, zero skew) using entry clock
     const iat = parseJwtIntegerSeconds(payload.get("iat"));
     const nbf = parseJwtIntegerSeconds(payload.get("nbf"));
     const exp = parseJwtIntegerSeconds(payload.get("exp"));
     if (iat === null || nbf === null || exp === null) {
-      return reject("token_time");
-    }
-    const nowEntry = options.clock();
-    if (!isSafeUnixSeconds(nowEntry)) {
       return reject("token_time");
     }
     if (!(iat <= nowEntry && nbf <= nowEntry && nowEntry < exp)) {

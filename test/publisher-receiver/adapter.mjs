@@ -1,6 +1,14 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { resolve } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const REQUIRED_KIT_FILES = [
@@ -13,8 +21,18 @@ export const REQUIRED_KIT_FILES = [
   "example.statement.json",
 ];
 
+const REQUIRED_INDEXED_FILES = REQUIRED_KIT_FILES.filter((f) => f !== "SHA256SUMS");
+
 function sha256Hex(buf) {
   return createHash("sha256").update(buf).digest("hex");
+}
+
+function isSafeRelativeEntry(relFile) {
+  if (!relFile || isAbsolute(relFile) || relFile.includes("\\") || relFile.includes("\0")) {
+    return false;
+  }
+  const parts = relFile.split("/");
+  return parts.every((p) => p.length > 0 && p !== "." && p !== "..");
 }
 
 export function loadKit(kitDir, requireKit) {
@@ -28,6 +46,7 @@ export function loadKit(kitDir, requireKit) {
   if (!existsSync(absDir)) {
     throw new Error(`SQF_B1316_DIR does not exist: ${absDir}`);
   }
+  const realRoot = realpathSync(absDir);
   for (const name of REQUIRED_KIT_FILES) {
     const filePath = resolve(absDir, name);
     if (!existsSync(filePath)) {
@@ -35,7 +54,8 @@ export function loadKit(kitDir, requireKit) {
     }
   }
 
-  // Verify SHA256SUMS strictly
+  // Verify SHA256SUMS strictly: exact 1-to-1 coverage, no duplicates,
+  // no traversal/symlinks escaping root, no unindexed files, exact hashes.
   const sumsText = readFileSync(resolve(absDir, "SHA256SUMS"), "utf8");
   const lines = sumsText
     .split(/\r?\n/)
@@ -44,19 +64,58 @@ export function loadKit(kitDir, requireKit) {
   if (lines.length === 0) {
     throw new Error("SHA256SUMS is empty");
   }
+
+  const indexed = new Map();
   for (const line of lines) {
     const match = /^([0-9a-f]{64})\s+\*?(.+)$/.exec(line);
     if (!match) {
-      throw new Error(`Malformed SHA256SUMS line`);
+      throw new Error("Malformed SHA256SUMS line");
     }
     const [, expectedHash, relFile] = match;
-    const target = resolve(absDir, relFile);
+    if (!isSafeRelativeEntry(relFile)) {
+      throw new Error(`Unsafe path in SHA256SUMS: ${relFile}`);
+    }
+    if (relFile === "SHA256SUMS") {
+      throw new Error("SHA256SUMS must not list itself");
+    }
+    if (indexed.has(relFile)) {
+      throw new Error(`Duplicate entry in SHA256SUMS: ${relFile}`);
+    }
+    const target = resolve(realRoot, relFile);
+    const relFromRoot = relative(realRoot, target);
+    if (relFromRoot.startsWith("..") || isAbsolute(relFromRoot)) {
+      throw new Error(`SHA256SUMS entry escapes kit directory: ${relFile}`);
+    }
     if (!existsSync(target)) {
       throw new Error(`File listed in SHA256SUMS missing: ${relFile}`);
+    }
+    const st = lstatSync(target);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Symlink not allowed in kit directory: ${relFile}`);
+    }
+    const realTarget = realpathSync(target);
+    const relReal = relative(realRoot, realTarget);
+    if (relReal.startsWith("..") || isAbsolute(relReal)) {
+      throw new Error(`Resolved path escapes kit directory: ${relFile}`);
     }
     const actualHash = sha256Hex(readFileSync(target));
     if (actualHash !== expectedHash) {
       throw new Error(`SHA256 mismatch for ${relFile}`);
+    }
+    indexed.set(relFile, expectedHash);
+  }
+
+  for (const required of REQUIRED_INDEXED_FILES) {
+    if (!indexed.has(required)) {
+      throw new Error(`Missing required file in SHA256SUMS index: ${required}`);
+    }
+  }
+
+  // Reject unindexed files present in kit directory
+  for (const entry of readdirSync(absDir)) {
+    if (entry === "SHA256SUMS") continue;
+    if (!indexed.has(entry)) {
+      throw new Error(`Unindexed file in kit directory: ${entry}`);
     }
   }
 

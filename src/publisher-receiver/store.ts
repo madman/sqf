@@ -1,12 +1,13 @@
 import { DatabaseSync } from "node:sqlite";
-import type {
-  JobSnapshot,
-  ReceiptKey,
-  RegisterResult,
-  RejectReason,
-  SafeReceipt,
-  SafeUpload,
-  StoredRegistration,
+import {
+  ReceiverConfigError,
+  type JobSnapshot,
+  type ReceiptKey,
+  type RegisterResult,
+  type RejectReason,
+  type SafeReceipt,
+  type SafeUpload,
+  type StoredRegistration,
 } from "./types.js";
 
 function isUniqueConstraintError(err: unknown): boolean {
@@ -535,7 +536,7 @@ export class ReceiverStore {
 
   readReceipt(key: ReceiptKey): SafeReceipt | null {
     if (this.closed) {
-      return null;
+      throw new ReceiverConfigError("storage_error", "Receiver store is closed");
     }
     const row = this.db
       .prepare(
@@ -550,7 +551,7 @@ export class ReceiverStore {
 
   countReceipts(): number {
     if (this.closed) {
-      return 0;
+      throw new ReceiverConfigError("storage_error", "Receiver store is closed");
     }
     const row = this.db.prepare(`SELECT COUNT(*) AS cnt FROM receipts`).get() as
       | { cnt: number }

@@ -164,14 +164,12 @@ export function validateRegistrationInput(
   if (plan === null) {
     return null;
   }
-  if (input.manifestBytes !== undefined) {
-    if (!(input.manifestBytes instanceof Uint8Array)) {
-      return null;
-    }
-    const manifestCopy = new Uint8Array(input.manifestBytes);
-    if (sha256Hex(manifestCopy) !== plan.manifest_sha256) {
-      return null;
-    }
+  if (!(input.manifestBytes instanceof Uint8Array)) {
+    return null;
+  }
+  const manifestCopy = new Uint8Array(input.manifestBytes);
+  if (sha256Hex(manifestCopy) !== plan.manifest_sha256) {
+    return null;
   }
   if (!isValidChallenge(input.challenge)) {
     return null;
@@ -181,6 +179,10 @@ export function validateRegistrationInput(
     return null;
   }
   if (!isPositiveDecimalString(input.run_id) || !isPositiveDecimalString(input.attempt)) {
+    return null;
+  }
+  // Synthetic profile S1 only permits attempt "1"
+  if (input.attempt !== "1") {
     return null;
   }
   if (typeof input.active !== "boolean") {

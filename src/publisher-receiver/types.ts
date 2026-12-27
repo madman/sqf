@@ -67,7 +67,7 @@ export interface RegistrationInput {
   readonly active: boolean;
   readonly start: number;
   readonly end: number;
-  readonly manifestBytes?: Uint8Array;
+  readonly manifestBytes: Uint8Array;
 }
 
 export interface ReceiptKey {

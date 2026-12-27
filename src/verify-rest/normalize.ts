@@ -20,7 +20,7 @@ export interface NormalizeContext {
   readonly artifactsByRole: ReadonlyMap<string, LocatedItem<B138ArtifactItem>>;
   readonly uploadIndexByRole: ReadonlyMap<string, number>;
   readonly zipRecByArtifactId: ReadonlyMap<string, DecodedRecord<null>>;
-  readonly channelVerified: boolean;
+  readonly digestModelBound: boolean;
 }
 
 /**
@@ -116,7 +116,7 @@ export function buildB138Facts(ctx: NormalizeContext): readonly B138Fact[] {
     },
   ];
 
-  const digestLevel = ctx.channelVerified ? "model_bound" : "reported";
+  const digestLevel = ctx.digestModelBound ? "model_bound" : "reported";
 
   for (const role of ctx.phaseRoles) {
     const artLoc = ctx.artifactsByRole.get(role);
@@ -143,14 +143,19 @@ export function buildB138Facts(ctx: NormalizeContext): readonly B138Fact[] {
       });
     }
     if (uploadIdx !== undefined) {
+      const upload = statement.uploads[uploadIdx];
+      const sources =
+        upload !== undefined && upload.digest === artLoc.item.digest
+          ? [
+              { file: stmtFile, pointer: `/uploads/${uploadIdx}/digest`, sha256: stmtSha },
+              { file: artLoc.file, pointer: `${artPtr}/digest`, sha256: artLoc.sha256 },
+            ]
+          : [{ file: artLoc.file, pointer: `${artPtr}/digest`, sha256: artLoc.sha256 }];
       facts.push({
         field: `${role}.digest`,
         value: artLoc.item.digest,
         level: digestLevel,
-        sources: [
-          { file: stmtFile, pointer: `/uploads/${uploadIdx}/digest`, sha256: stmtSha },
-          { file: artLoc.file, pointer: `${artPtr}/digest`, sha256: artLoc.sha256 },
-        ],
+        sources,
         transform: "identity",
       });
     }

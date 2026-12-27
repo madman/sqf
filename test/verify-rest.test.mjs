@@ -18,12 +18,14 @@ import { loadB138RawInput } from "../dist/verify-rest/load.js";
 import { verifyB138 } from "../dist/verify-rest/verify.js";
 
 const B138_REF_DIR = process.env.SQF_B13_8_REF_DIR ?? "";
+const B1310_REG_DIR = process.env.SQF_B13_10_REG_DIR ?? "";
 const REQUIRE_EXTERNAL = process.env.SQF_B13_REQUIRE_REF === "1";
 const HAS_B138 = B138_REF_DIR.length > 0 && existsSync(resolve(B138_REF_DIR, "catalog.json"));
+const HAS_B1310 = B1310_REG_DIR.length > 0 && existsSync(resolve(B1310_REG_DIR, "checks.json"));
 
-if (REQUIRE_EXTERNAL && !HAS_B138) {
+if (REQUIRE_EXTERNAL && (!HAS_B138 || !HAS_B1310)) {
   throw new Error(
-    `SQF_B13_REQUIRE_REF=1 requires valid SQF_B13_8_REF_DIR (${B138_REF_DIR})`,
+    `SQF_B13_REQUIRE_REF=1 requires valid SQF_B13_8_REF_DIR (${B138_REF_DIR}) and SQF_B13_10_REG_DIR (${B1310_REG_DIR})`,
   );
 }
 
@@ -115,6 +117,27 @@ test("B10.7 historical evaluation never derives response_id from 204", () => {
   assert.equal(res.api, "2022-11-28");
 });
 
+function assertFactProvenanceValid(caseDir, facts, forbidModelBound, label) {
+  for (const f of facts) {
+    if (forbidModelBound) {
+      assert.notEqual(f.level, "model_bound", `${label}: forbidden model_bound on fact ${f.field}`);
+    }
+    for (const src of f.sources) {
+      const full = resolve(caseDir, src.file);
+      const bytes = readFileSync(full);
+      assert.equal(sha256(bytes), src.sha256, `${label}: sha256 mismatch for ${src.file}`);
+      if (src.pointer !== "") {
+        const doc = JSON.parse(bytes.toString("utf8"));
+        const val = resolvePointer(doc, src.pointer);
+        assert.notEqual(val, undefined, `${label}: missing pointer ${src.pointer} in ${src.file}`);
+        if (f.transform === "identity") {
+          assert.equal(val, f.value, `${label}: identity fact ${f.field} value ${f.value} != source ${src.file}${src.pointer} (${val})`);
+        }
+      }
+    }
+  }
+}
+
 if (HAS_B138) {
   const catalog = JSON.parse(readFileSync(resolve(B138_REF_DIR, "catalog.json"), "utf8"));
 
@@ -132,6 +155,7 @@ if (HAS_B138) {
       assert.equal(out.result.native_c1, null);
       assert.equal(out.result.delivery, null);
       assert.equal(out.result.decision, null);
+      assertFactProvenanceValid(caseDir, out.facts, out.result.stage === "rejected", `b13.8:${entry.id}`);
       if (out.result.stage === "ready") ready += 1;
       else if (out.result.stage === "stopped") stopped += 1;
       else rejected += 1;
@@ -418,5 +442,88 @@ if (HAS_B138) {
         rmSync(tmpRoot, { recursive: true, force: true });
       }
     }
+
+    // 13. Duplicate query parameter in runs URL -> rejected
+    {
+      const r = cloneRaw(base);
+      rebuildIndex(r, (recs) => {
+        for (const rec of recs) {
+          if (rec.kind === "runs") {
+            rec.path = `${rec.path}&event=workflow_dispatch`;
+          }
+        }
+      });
+      const out = verifyB138(r.control, r.dispatch, r.capture, r.channel);
+      assert.equal(out.ok, true);
+      assert.equal(out.result.stage, "rejected");
+      assert.equal(out.result.selection, null);
+    }
+  });
+}
+
+if (HAS_B1310) {
+  const checks = JSON.parse(readFileSync(resolve(B1310_REG_DIR, "checks.json"), "utf8"));
+
+  test("B13.10 regression suite: all 23 cases (required + proposed B2/B3) and fact provenance", () => {
+    assert.equal(checks.length, 23);
+    for (const c of checks) {
+      const caseDir = resolve(B1310_REG_DIR, "cases", c.case);
+      const raw = loadCaseRaw(caseDir);
+      const out = verifyB138(raw.control, raw.dispatch, raw.capture, raw.channel);
+
+      if (c.check === "reject_or_controlled_error") {
+        if (out.ok) {
+          assert.equal(out.result.stage, "rejected", `${c.case} must be rejected`);
+          assert.equal(out.result.selection, null, `${c.case} must have null selection`);
+          assert.equal(out.result.native_c1, null);
+          assertFactProvenanceValid(caseDir, out.facts, true, `b13.10:${c.case}`);
+        } else {
+          assert.ok(out.error.length > 0, `${c.case} controlled error must carry message`);
+        }
+      } else if (c.check === "reject") {
+        assert.equal(out.ok, true, `${c.case} expected structured reject`);
+        assert.equal(out.result.stage, "rejected", `${c.case} must be rejected`);
+        assert.equal(out.result.reason, c.reason, `${c.case} reason mismatch`);
+        assert.equal(out.result.selection, null, `${c.case} must have null selection`);
+        assert.equal(out.result.native_c1, null);
+        assertFactProvenanceValid(caseDir, out.facts, true, `b13.10:${c.case}`);
+      } else if (c.check === "match_result" || c.check === "match_result_and_no_unjustified_binding") {
+        assert.equal(out.ok, true, `${c.case} failed: ${out.ok ? "" : out.error}`);
+        assert.deepEqual(out.result, c.result, `${c.case} result mismatch`);
+        assertFactProvenanceValid(
+          caseDir,
+          out.facts,
+          Boolean(c.forbid_model_bound) || out.result.stage === "rejected",
+          `b13.10:${c.case}`,
+        );
+      } else {
+        assert.fail(`Unknown check type: ${c.check}`);
+      }
+    }
+  });
+
+  test("B13.10 counterexample: C4-both priority holds with reversed artifact/upload order", () => {
+    const caseDir = resolve(B1310_REG_DIR, "cases", "C4-both");
+    const r = loadCaseRaw(caseDir);
+    for (const f of ["artifacts-1-1.json", "artifacts-2-1.json"]) {
+      const doc = JSON.parse(Buffer.from(r.capture.files.get(f)).toString("utf8"));
+      doc.artifacts.reverse();
+      r.capture.files.set(f, encJson(doc));
+    }
+    const stmt = JSON.parse(Buffer.from(r.capture.files.get("statement.json")).toString("utf8"));
+    stmt.uploads.reverse();
+    r.capture.files.set("statement.json", encJson(stmt));
+    rebuildIndex(r);
+    r.channel = encJson({
+      version: "b13.8-channel/1",
+      source: "external-test-harness",
+      statement_sha256: sha256(r.capture.files.get("statement.json")),
+    });
+    const out = verifyB138(r.control, r.dispatch, r.capture, r.channel);
+    assert.equal(out.ok, true);
+    assert.equal(out.result.stage, "rejected");
+    assert.equal(out.result.reason, "artifact_digest");
+    assert.equal(out.result.binding, "reported");
+    assert.equal(out.facts.some((f) => f.level === "model_bound"), false);
   });
 }

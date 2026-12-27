@@ -14,9 +14,37 @@ export interface ParsedNextLink {
   readonly page: bigint;
 }
 
+export interface ParsedUrlQuery {
+  readonly pathname: string;
+  readonly params: ReadonlyMap<string, string>;
+}
+
+/**
+ * Strictly parses a relative path+query, rejecting duplicate query keys.
+ */
+export function parseStrictPathQuery(pathWithQuery: string): ParsedUrlQuery | null {
+  if (!pathWithQuery.startsWith("/") || pathWithQuery.startsWith("//")) {
+    return null;
+  }
+  let u: URL;
+  try {
+    u = new URL(`https://local${pathWithQuery}`);
+  } catch {
+    return null;
+  }
+  const params = new Map<string, string>();
+  for (const [k, v] of u.searchParams.entries()) {
+    if (params.has(k)) {
+      return null;
+    }
+    params.set(k, v);
+  }
+  return { pathname: u.pathname, params };
+}
+
 /**
  * Strictly parses a Link header for a single `rel="next"` URL matching `expectedHost`.
- * Rejects malformed headers, multiple rel="next" entries, or foreign hosts.
+ * Rejects malformed headers, multiple rel="next" entries, duplicate query params, or foreign hosts.
  */
 export function parseNextLink(linkHeader: string, expectedHost: string): ParsedNextLink | null {
   const parts = linkHeader.split(",");
@@ -47,12 +75,17 @@ export function parseNextLink(linkHeader: string, expectedHost: string): ParsedN
     if (parsed.protocol !== "https:" || parsed.host !== expectedHost) {
       return null;
     }
-    const pageStr = parsed.searchParams.get("page");
-    if (pageStr === null || !/^[1-9][0-9]*$/.test(pageStr)) {
+    const pathWithQuery = parsed.pathname + parsed.search;
+    const strict = parseStrictPathQuery(pathWithQuery);
+    if (strict === null) {
+      return null;
+    }
+    const pageStr = strict.params.get("page");
+    if (pageStr === undefined || !/^[1-9][0-9]*$/.test(pageStr)) {
       return null;
     }
     found = {
-      pathWithQuery: parsed.pathname + parsed.search,
+      pathWithQuery,
       page: BigInt(pageStr),
     };
   }
@@ -63,6 +96,7 @@ export interface ValidatedList<T> {
   readonly ok: true;
   readonly totalCount: bigint;
   readonly items: readonly LocatedItem<T>[];
+  readonly normalizedFilters: ReadonlyMap<string, string>;
 }
 
 export type ListValidationResult<T> =
@@ -77,26 +111,22 @@ interface PageAccessor<P, T> {
 }
 
 function sameBasePathAndFilters(a: string, b: string): boolean {
-  try {
-    const ua = new URL(`https://local${a}`);
-    const ub = new URL(`https://local${b}`);
-    if (ua.pathname !== ub.pathname) {
-      return false;
-    }
-    const keysA = [...ua.searchParams.keys()].filter((k) => k !== "page").sort();
-    const keysB = [...ub.searchParams.keys()].filter((k) => k !== "page").sort();
-    if (keysA.length !== keysB.length) {
-      return false;
-    }
-    for (let i = 0; i < keysA.length; i += 1) {
-      const k = keysA[i]!;
-      if (k !== keysB[i]) return false;
-      if (ua.searchParams.get(k) !== ub.searchParams.get(k)) return false;
-    }
-    return true;
-  } catch {
+  const pa = parseStrictPathQuery(a);
+  const pb = parseStrictPathQuery(b);
+  if (pa === null || pb === null || pa.pathname !== pb.pathname) {
     return false;
   }
+  const keysA = [...pa.params.keys()].filter((k) => k !== "page").sort();
+  const keysB = [...pb.params.keys()].filter((k) => k !== "page").sort();
+  if (keysA.length !== keysB.length) {
+    return false;
+  }
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i]!;
+    if (k !== keysB[i]) return false;
+    if (pa.params.get(k) !== pb.params.get(k)) return false;
+  }
+  return true;
 }
 
 export function validatePaginatedRound<P, T>(
@@ -120,6 +150,7 @@ export function validatePaginatedRound<P, T>(
   const pageCount = BigInt(byPage.size);
   let totalCount: bigint | null = null;
   let firstPath: string | null = null;
+  const normalizedFilters = new Map<string, string>();
   const seenIds = new Set<string>();
   const visitedPages = new Set<bigint>();
   const items: LocatedItem<T>[] = [];
@@ -134,21 +165,26 @@ export function validatePaginatedRound<P, T>(
     }
     visitedPages.add(p);
 
+    const parsedPath = parseStrictPathQuery(rec.record.path);
+    if (parsedPath === null) {
+      return { ok: false, reason: "pagination_incomplete", message: `Invalid or duplicate-param path on page ${p}` };
+    }
+
     if (firstPath === null) {
       firstPath = rec.record.path;
+      for (const [k, v] of parsedPath.params.entries()) {
+        if (k !== "page") {
+          normalizedFilters.set(k, v);
+        }
+      }
     } else if (!sameBasePathAndFilters(firstPath, rec.record.path)) {
       return { ok: false, reason: "pagination_incomplete", message: `Filter/path changed on page ${p}` };
     }
 
     // Check URL page param matches record.page if present
-    try {
-      const u = new URL(`https://local${rec.record.path}`);
-      const urlPage = u.searchParams.get("page");
-      if (urlPage !== null && urlPage !== p.toString(10)) {
-        return { ok: false, reason: "pagination_incomplete", message: `URL page=${urlPage} != record.page=${p}` };
-      }
-    } catch {
-      return { ok: false, reason: "pagination_incomplete", message: `Invalid path on page ${p}` };
+    const urlPage = parsedPath.params.get("page");
+    if (urlPage !== undefined && urlPage !== p.toString(10)) {
+      return { ok: false, reason: "pagination_incomplete", message: `URL page=${urlPage} != record.page=${p}` };
     }
 
     const tc = accessor.getTotal(rec.data);
@@ -211,7 +247,15 @@ export function validatePaginatedRound<P, T>(
     };
   }
 
-  return { ok: true, totalCount, items };
+  return { ok: true, totalCount, items, normalizedFilters };
+}
+
+export function filtersEqual(a: ReadonlyMap<string, string>, b: ReadonlyMap<string, string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a.entries()) {
+    if (b.get(k) !== v) return false;
+  }
+  return true;
 }
 
 export function validateRunsRound(

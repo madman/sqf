@@ -42,7 +42,15 @@ export interface JwkPublicInput {
   readonly [key: string]: unknown;
 }
 
+/** Trusted local configuration. Never derive this from submitted bytes. */
+export interface RepositoryBinding {
+  readonly repository_id: string;
+  readonly repository_owner_id: string;
+  readonly format: "git-sha1" | "git-sha256";
+}
+
 export interface PolicyInput {
+  readonly repository: RepositoryBinding;
   readonly mode?: string;
   readonly iss: string;
   readonly sub: string;

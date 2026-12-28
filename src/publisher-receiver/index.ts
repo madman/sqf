@@ -16,6 +16,7 @@ export {
   type JobSnapshot,
   type JwkPublicInput,
   type PolicyInput,
+  type RepositoryBinding,
   type PublisherReceiver,
   type PublisherReceiverOptions,
   type ReceiptKey,

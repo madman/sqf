@@ -309,6 +309,11 @@ export function isSha1Hex(value: unknown): value is string {
   return typeof value === "string" && SHA1_HEX_RE.test(value);
 }
 
+/** Syntax only. The receiver must also enforce the repository binding. */
+export function isWorkflowOid(value: unknown): value is string {
+  return isSha1Hex(value) || isSha256Hex(value);
+}
+
 export function isValidChallenge(value: unknown): value is string {
   if (typeof value !== "string" || value.length !== 43 || !BASE64URL_RE.test(value)) {
     return false;

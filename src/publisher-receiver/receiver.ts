@@ -7,6 +7,7 @@ import {
 } from "./schema.js";
 import {
   isSafeUnixSeconds,
+  isSha1Hex,
   isSha256Hex,
   isValidChallenge,
   parseJwtIntegerSeconds,
@@ -26,6 +27,7 @@ import {
   type RegistrationInput,
   type RejectReason,
   type SafeReceipt,
+  type StoredRegistration,
   type SubmitInput,
   type SubmitResult,
 } from "./types.js";
@@ -75,17 +77,25 @@ export function createPublisherReceiver(
   const store = new ReceiverStore(options.dbPath, options.busyTimeoutMs ?? 2000);
   const testHooks = options.testHooks;
 
+  const binding = policy.repository;
+  const validOid = binding.format === "git-sha1" ? isSha1Hex : isSha256Hex;
+  function matchesRepository(reg: StoredRegistration): boolean {
+    return reg.repository_id === binding.repository_id &&
+      reg.repository_owner_id === binding.repository_owner_id &&
+      validOid(reg.workflow_oid);
+  }
+
   function register(input: RegistrationInput): RegisterResult {
     const registrationId = randomUUID();
     const validated = validateRegistrationInput(input, registrationId);
-    if (validated === null) {
+    if (validated === null || !matchesRepository(validated)) {
       return { ok: false, reason: "registration_invalid" };
     }
     return store.insertRegistration(validated);
   }
 
   function setActive(key: ReceiptKey, active: boolean): RegisterResult {
-    return store.setRegistrationActive(key, active);
+    return store.setRegistrationActive(key, active, binding);
   }
 
   function reject(reason: RejectReason): SubmitResult {
@@ -176,6 +186,11 @@ export function createPublisherReceiver(
       return reject("audience");
     }
 
+    // A durable registration can predate this receiver configuration.
+    if (!matchesRepository(reg)) {
+      return reject("binding");
+    }
+
     // 6. Strict body parse (UTF-8 no BOM, no duplicate keys, no extra fields, exact types)
     const stmt = parseStatementBytes(bodyCopy);
     if (stmt === null) {
@@ -257,6 +272,7 @@ export function createPublisherReceiver(
     const commitParams: Parameters<ReceiverStore["atomicAccept"]>[0] = {
       challengeSha256,
       receiptId,
+      expectedRegistration: reg,
       policyVersion: policy.version,
       bodySha256,
       jtiSha256,

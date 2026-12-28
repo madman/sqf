@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { compactVerify, importJWK } from "jose";
 import {
   decodeStrictUtf8NoBom,
+  isPositiveDecimalString,
   isBase64UrlSegment,
   parseStrictJwtJson,
   type JwtJsonValue,
@@ -32,6 +33,7 @@ export interface ValidatedJwk {
 }
 
 export interface ValidatedPolicy {
+  readonly repository: PolicyInput["repository"];
   readonly iss: string;
   readonly sub: string;
   readonly version: string;
@@ -111,8 +113,21 @@ export function validatePolicy(policy: PolicyInput): ValidatedPolicy {
   if (policy.refreshKeys !== undefined && typeof policy.refreshKeys !== "function") {
     throw new ReceiverConfigError("config", "Policy refreshKeys must be a function");
   }
+  const binding = policy.repository;
+  if (!binding || typeof binding !== "object" || Array.isArray(binding)) {
+    throw new ReceiverConfigError("config", "Repository binding required");
+  }
+  const { repository_id, repository_owner_id, format } = binding;
+  if (
+    !isPositiveDecimalString(repository_id) ||
+    !isPositiveDecimalString(repository_owner_id) ||
+    (format !== "git-sha1" && format !== "git-sha256")
+  ) {
+    throw new ReceiverConfigError("config", "Invalid repository binding");
+  }
   const keysByKid = buildKeyMap(policy.keys);
   return {
+    repository: { repository_id, repository_owner_id, format },
     iss: policy.iss,
     sub: policy.sub,
     version: policy.version,

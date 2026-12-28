@@ -1021,3 +1021,512 @@ if (REG10_DIR !== null && existsSync(REG10_DIR)) {
     });
   }
 }
+
+// ============================================================================
+// B13.22 (GAP-04): B11.14 exact bigint timing, offsets, duration bounds,
+// metadata spoofing immunity, diagnostics, P95 order statistic, and E2E tests
+// ============================================================================
+const B1322_SPACING_NS = 100_000_000n;
+const B1322_MAX_DURATION_NS = 2_000_000_000n;
+
+function makeB1322Series({
+  count,
+  t0 = 1285336725029045n,
+  path = "/ttb6FaXY",
+  location = "https://example.org/sqf-b11-a",
+  intervalMs = 100,
+  timeoutSeconds = 2,
+  rowMutator,
+}) {
+  const rows = Array.from({ length: count }, (_, i) => {
+    const slot = BigInt(i);
+    const plannedStart = t0 + slot * B1322_SPACING_NS;
+    const actualStart = plannedStart + 500_000n; // small launch delay allowed
+    const duration = 4_000_000n;
+    const row = new Map([
+      ["slot", slot],
+      ["planned_start_ns", plannedStart],
+      ["planned_offset_ns", plannedStart - t0],
+      ["actual_start_ns", actualStart],
+      ["actual_offset_ns", actualStart - t0],
+      ["end_ns", actualStart + duration],
+      ["duration_ns", duration],
+      ["path", path],
+      ["status", 302n],
+      ["location", location],
+      ["error", null],
+    ]);
+    if (rowMutator) {
+      rowMutator(row, i, t0, plannedStart, actualStart);
+    }
+    return row;
+  });
+  return new Map([
+    ["t0_monotonic_ns", t0],
+    ["interval_ms", BigInt(intervalMs)],
+    ["timeout_seconds", BigInt(timeoutSeconds)],
+    ["usable", true],
+    ["rows", rows],
+  ]);
+}
+
+for (const phaseCfg of [
+  { phase: "warmup", count: 50, buckets: 5, rps: 10, planIdx: 17, durIdx: 4 },
+  { phase: "main", count: 300, buckets: 30, rps: 10, planIdx: 17, durIdx: 68 },
+]) {
+  const constraints = {
+    phase: phaseCfg.phase,
+    spacingNs: B1322_SPACING_NS,
+    maxDurationNs: B1322_MAX_DURATION_NS,
+  };
+  const evalPhase = (series) =>
+    evaluateGoShortSeries(
+      series,
+      phaseCfg.count,
+      phaseCfg.buckets,
+      phaseCfg.rps,
+      "/ttb6FaXY",
+      "https://example.org/sqf-b11-a",
+      constraints,
+    );
+
+  test(`B13.22 (${phaseCfg.phase}): valid baseline, small delay, and exact duration bounds 1999999999/2000000000`, () => {
+    const okBase = evalPhase(makeB1322Series({ count: phaseCfg.count }));
+    assert.equal(okBase.usability, "usable");
+    assert.deepEqual(okBase.usability_reasons, []);
+    assert.deepEqual(okBase.errors, []);
+
+    for (const dur of [1_999_999_999n, 2_000_000_000n]) {
+      const res = evalPhase(
+        makeB1322Series({
+          count: phaseCfg.count,
+          rowMutator: (row, i, _t0, _ps, actualStart) => {
+            if (i === phaseCfg.durIdx) {
+              row.set("duration_ns", dur);
+              row.set("end_ns", actualStart + dur);
+            }
+          },
+        }),
+      );
+      assert.equal(res.usability, "usable", `duration ${dur} must be usable`);
+      assert.deepEqual(res.usability_reasons, []);
+    }
+  });
+
+  test(`B13.22 (${phaseCfg.phase}): planned_start_ns ±1 ns, missing, string, offset mismatch, and interval_ms spoof`, () => {
+    const cases = [
+      {
+        name: "plus_1ns",
+        code: "planned_start_mismatch",
+        mutate: (row) => {
+          row.set("planned_start_ns", row.get("planned_start_ns") + 1n);
+          row.set("planned_offset_ns", row.get("planned_offset_ns") + 1n);
+        },
+      },
+      {
+        name: "minus_1ns",
+        code: "planned_start_mismatch",
+        mutate: (row) => {
+          row.set("planned_start_ns", row.get("planned_start_ns") - 1n);
+          row.set("planned_offset_ns", row.get("planned_offset_ns") - 1n);
+        },
+      },
+      {
+        name: "missing",
+        code: "planned_start_missing",
+        mutate: (row) => {
+          row.delete("planned_start_ns");
+        },
+      },
+      {
+        name: "string_digits",
+        code: "planned_start_invalid_type",
+        mutate: (row) => {
+          row.set("planned_start_ns", String(row.get("planned_start_ns")));
+        },
+      },
+      {
+        name: "planned_offset_mismatch",
+        code: "planned_offset_mismatch",
+        mutate: (row) => {
+          row.set("planned_offset_ns", row.get("planned_offset_ns") + 1n);
+        },
+      },
+      {
+        name: "actual_offset_mismatch",
+        code: "actual_offset_mismatch",
+        mutate: (row) => {
+          row.set("actual_offset_ns", row.get("actual_offset_ns") + 1n);
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const res = evalPhase(
+        makeB1322Series({
+          count: phaseCfg.count,
+          rowMutator: (row, i) => {
+            if (i === phaseCfg.planIdx) tc.mutate(row);
+          },
+        }),
+      );
+      assert.equal(res.usability, "unusable", tc.name);
+      assert.deepEqual(res.usability_reasons, [tc.code], tc.name);
+      assert.equal(res.errors.length, 1, tc.name);
+      assert.equal(res.errors[0].code, tc.code, tc.name);
+      assert.ok(res.errors[0].message.includes(phaseCfg.phase), `${tc.name}: missing phase`);
+      assert.ok(
+        res.errors[0].message.includes(`slot=${phaseCfg.planIdx}`),
+        `${tc.name}: missing slot`,
+      );
+    }
+
+    // Metadata spoofing of interval_ms cannot weaken spacing check
+    const spoofedInterval = makeB1322Series({
+      count: phaseCfg.count,
+      rowMutator: (row, i) => {
+        if (i === phaseCfg.planIdx) {
+          row.set("planned_start_ns", row.get("planned_start_ns") + 17n);
+          row.set("planned_offset_ns", row.get("planned_offset_ns") + 17n);
+        }
+      },
+    });
+    spoofedInterval.set("interval_ms", { __kind: "float", raw: "100.000001", value: 100.000001 });
+    const rSpoofInt = evalPhase(spoofedInterval);
+    assert.equal(rSpoofInt.usability, "unusable");
+    assert.deepEqual(rSpoofInt.usability_reasons, ["planned_start_mismatch"]);
+  });
+
+  test(`B13.22 (${phaseCfg.phase}): duration 2000000001 (timeout), timeout_seconds spoof, negative, and inconsistent duration_ns`, () => {
+    const rOver = evalPhase(
+      makeB1322Series({
+        count: phaseCfg.count,
+        timeoutSeconds: 3, // spoofed timeout_seconds must be ignored
+        rowMutator: (row, i, _t0, _ps, actualStart) => {
+          if (i === phaseCfg.durIdx) {
+            row.set("duration_ns", 2_000_000_001n);
+            row.set("end_ns", actualStart + 2_000_000_001n);
+          }
+        },
+      }),
+    );
+    assert.equal(rOver.usability, "unusable");
+    assert.deepEqual(rOver.usability_reasons, ["request_timeout"]);
+    assert.ok(rOver.errors[0].message.includes(phaseCfg.phase));
+    assert.ok(rOver.errors[0].message.includes(`slot=${phaseCfg.durIdx}`));
+    assert.ok(rOver.errors[0].message.includes("2000000001"));
+
+    const rNeg = evalPhase(
+      makeB1322Series({
+        count: phaseCfg.count,
+        rowMutator: (row, i, _t0, _ps, actualStart) => {
+          if (i === phaseCfg.durIdx) {
+            row.set("end_ns", actualStart - 1n);
+            row.set("duration_ns", -1n);
+          }
+        },
+      }),
+    );
+    assert.equal(rNeg.usability, "unusable");
+    assert.ok(rNeg.usability_reasons.includes("negative_duration"));
+
+    const rMismatch = evalPhase(
+      makeB1322Series({
+        count: phaseCfg.count,
+        rowMutator: (row, i) => {
+          if (i === phaseCfg.durIdx) {
+            row.set("duration_ns", 4_000_001n);
+          }
+        },
+      }),
+    );
+    assert.equal(rMismatch.usability, "unusable");
+    assert.deepEqual(rMismatch.usability_reasons, ["duration_mismatch"]);
+
+    const rDurStr = evalPhase(
+      makeB1322Series({
+        count: phaseCfg.count,
+        rowMutator: (row, i) => {
+          if (i === phaseCfg.durIdx) {
+            row.set("duration_ns", "4000000");
+          }
+        },
+      }),
+    );
+    assert.equal(rDurStr.usability, "unusable");
+    assert.deepEqual(rDurStr.usability_reasons, ["duration_mismatch"]);
+  });
+
+  test(`B13.22 (${phaseCfg.phase}): exact bigint > 2^53 and stable sorted multi-reason order`, () => {
+    const bigT0 = 9_007_199_254_740_993n; // 2^53 + 1
+    const rBigOk = evalPhase(makeB1322Series({ count: phaseCfg.count, t0: bigT0 }));
+    assert.equal(rBigOk.usability, "usable");
+
+    const rBigPlus1 = evalPhase(
+      makeB1322Series({
+        count: phaseCfg.count,
+        t0: bigT0,
+        rowMutator: (row, i) => {
+          if (i === phaseCfg.planIdx) {
+            row.set("planned_start_ns", row.get("planned_start_ns") + 1n);
+            row.set("planned_offset_ns", row.get("planned_offset_ns") + 1n);
+          }
+        },
+      }),
+    );
+    assert.equal(rBigPlus1.usability, "unusable");
+    assert.deepEqual(rBigPlus1.usability_reasons, ["planned_start_mismatch"]);
+
+    // Simultaneous schedule + timeout violation preserves distinct, sorted reasons
+    const rBoth = evalPhase(
+      makeB1322Series({
+        count: phaseCfg.count,
+        rowMutator: (row, i, _t0, _ps, actualStart) => {
+          if (i === phaseCfg.planIdx) {
+            row.set("planned_start_ns", row.get("planned_start_ns") + 1n);
+            row.set("planned_offset_ns", row.get("planned_offset_ns") + 1n);
+          }
+          if (i === phaseCfg.durIdx) {
+            row.set("duration_ns", 2_000_000_001n);
+            row.set("end_ns", actualStart + 2_000_000_001n);
+          }
+        },
+      }),
+    );
+    assert.equal(rBoth.usability, "unusable");
+    assert.deepEqual(rBoth.usability_reasons, ["planned_start_mismatch", "request_timeout"]);
+  });
+
+  test(`B13.22 (${phaseCfg.phase}): slot is never substituted with array index`, () => {
+    const rSlotSwap = evalPhase(
+      makeB1322Series({
+        count: phaseCfg.count,
+        rowMutator: (row, i) => {
+          if (i === 1) {
+            row.set("slot", 2n);
+          } else if (i === 2) {
+            row.set("slot", 1n);
+          }
+        },
+      }),
+    );
+    assert.equal(rSlotSwap.usability, "unusable");
+    assert.deepEqual(rSlotSwap.usability_reasons, ["planned_start_mismatch"]);
+    assert.equal(rSlotSwap.errors.length, 2);
+  });
+}
+
+test("B13.22 P95: 285th order statistic of 300 and ceil rounding 100000000->100, 100000001->101", () => {
+  for (const [ns, expectedMs] of [
+    [100_000_000n, 100n],
+    [100_000_001n, 101n],
+  ]) {
+    const res = evaluateGoShortSeries(
+      makeB1322Series({
+        count: 300,
+        rowMutator: (row, i, _t0, _ps, actualStart) => {
+          const dur = i === 284 ? ns : i < 284 ? 1_000_000n : 200_000_000n;
+          row.set("duration_ns", dur);
+          row.set("end_ns", actualStart + dur);
+        },
+      }),
+      300,
+      30,
+      10,
+      "/ttb6FaXY",
+      "https://example.org/sqf-b11-a",
+      {
+        phase: "main",
+        spacingNs: B1322_SPACING_NS,
+        maxDurationNs: B1322_MAX_DURATION_NS,
+      },
+    );
+    assert.equal(res.usability, "usable");
+    assert.equal(res.p95_ns, ns);
+    assert.equal(res.p95_ms, expectedMs);
+  }
+});
+
+// End-to-end B13.22 regressions on historical B11.14 archive (when SQF_B12_KIT_DIR is set)
+if (KIT_DIR !== null && existsSync(join(KIT_DIR, "SQF_B11.14_GoShort_Evidence.zip"))) {
+  const b1114Zip = join(KIT_DIR, "SQF_B11.14_GoShort_Evidence.zip");
+  const b1114Ref = join(KIT_DIR, "b12.2_ref", "history", "B11.14");
+
+  function buildB1322E2eCase(tmpDir, variant) {
+    const pyScript = `
+import sys, json, hashlib, zipfile, io
+from pathlib import Path
+z, ref, out, variant = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+sha = lambda b: hashlib.sha256(b).hexdigest()
+enc = lambda d: (json.dumps(d, indent=2, ensure_ascii=False) + '\\n').encode()
+delivery = json.loads((ref / 'delivery.json').read_text())
+report = json.loads((ref / 'report.json').read_text())
+with zipfile.ZipFile(z) as a:
+    files = {n: a.read(n) for n in a.namelist() if not n.endswith('/')}
+main_p = 'input/raw/main-series.json'
+wu_p = 'input/raw/warmup.json'
+calc_p = 'input/raw/calculation.json'
+s = json.loads(files[main_p])
+c = json.loads(files[calc_p])
+if variant == 'main_plus_contradict':
+    r = s['rows'][17]
+    r['planned_start_ns'] += 1
+    r['planned_offset_ns'] += 1
+    files[main_p] = enc(s)
+elif variant == 'main_over_contradict':
+    r = s['rows'][68]
+    r['duration_ns'] = 2000000001
+    r['end_ns'] = r['actual_start_ns'] + r['duration_ns']
+    c['sorted_durations_ns'] = sorted(x['duration_ns'] for x in s['rows'])
+    c['max_ns'] = r['duration_ns']
+    files[main_p] = enc(s)
+    files[calc_p] = enc(c)
+elif variant == 'main_plus_consistent':
+    r = s['rows'][17]
+    r['planned_start_ns'] += 1
+    r['planned_offset_ns'] += 1
+    files[main_p] = enc(s)
+    res0 = report['results'][0]
+    res0['usability'] = 'unusable'
+    res0['observation'] = None
+    res0['assessment'] = {'outcome': 'Inconclusive', 'reason': 'missing_observation', 'source': 'synthetic-external'}
+    res0['reasons'] = ['planned_start_mismatch']
+elif variant == 'warmup_plus_contradict':
+    w = json.loads(files[wu_p])
+    r = w['rows'][17]
+    r['planned_start_ns'] += 1
+    r['planned_offset_ns'] += 1
+    files[wu_p] = enc(w)
+for prefix in ['input/', '']:
+    f = prefix + 'SHA256SUMS'
+    files[f] = ''.join(sha(files[prefix + line[66:]]) + '  ' + line[66:] + '\\n' for line in files[f].decode().splitlines()).encode()
+for item in delivery['inventory']:
+    b = files[item['path']]
+    item.update(size=len(b), sha256=sha(b))
+buf = io.BytesIO()
+with zipfile.ZipFile(buf, 'w') as wz:
+    for n, b in files.items():
+        wz.writestr(zipfile.ZipInfo(n), b)
+pkg = buf.getvalue()
+delivery['archive']['sha256'] = sha(pkg)
+db = enc(delivery)
+report['delivery_sha256'] = sha(db)
+rb = enc(report)
+ctrl = dict(
+    version='b12.3-control-v1',
+    origin='legacy',
+    expectation_sha256=delivery['plan']['sha256'],
+    profile_sha256=delivery['plan']['profile']['sha256'],
+    archive_sha256=delivery['archive']['sha256'],
+    source=dict(kind='local', collector='B11.14'),
+    run_id=delivery['attempt']['run_id'],
+    attempt_id=None,
+    operation='assessment',
+    evidence={},
+)
+(out / 'control.json').write_bytes(enc(ctrl))
+(out / 'delivery.json').write_bytes(db)
+(out / 'report.json').write_bytes(rb)
+(out / 'evidence.zip').write_bytes(pkg)
+`;
+    const r = spawnSync("python3", ["-c", pyScript, b1114Zip, b1114Ref, tmpDir, variant], {
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+  }
+
+  test("B13.22 E2E: Main[17] +1 ns with contradictory report -> exit 1, S06 failed, planned_start_mismatch", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "sqf-b1322-"));
+    try {
+      buildB1322E2eCase(tmp, "main_plus_contradict");
+      const res = runCli([
+        "validate-external",
+        "--control", join(tmp, "control.json"),
+        "--delivery", join(tmp, "delivery.json"),
+        "--report", join(tmp, "report.json"),
+        "--evidence", join(tmp, "evidence.zip"),
+      ]);
+      assert.equal(res.status, 1);
+      assert.equal(res.json.status, "invalid");
+      assert.equal(res.json.decision, null);
+      assert.deepEqual(res.json.executed_actions, []);
+      assert.equal(res.json.origin, "legacy");
+      assert.ok(res.json.checks.some((c) => c.id === "S06" && c.status === "failed"));
+      const f = res.json.findings.find((x) => x.stage === "S06" && x.code === "planned_start_mismatch");
+      assert.ok(f, `expected planned_start_mismatch finding, got ${JSON.stringify(res.json.findings)}`);
+      assert.ok(f.message.includes("main") && f.message.includes("slot=17"));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("B13.22 E2E: Main[68] 2000000001 ns with contradictory report -> exit 1, S06 failed, request_timeout", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "sqf-b1322-"));
+    try {
+      buildB1322E2eCase(tmp, "main_over_contradict");
+      const res = runCli([
+        "validate-external",
+        "--control", join(tmp, "control.json"),
+        "--delivery", join(tmp, "delivery.json"),
+        "--report", join(tmp, "report.json"),
+        "--evidence", join(tmp, "evidence.zip"),
+      ]);
+      assert.equal(res.status, 1);
+      assert.equal(res.json.status, "invalid");
+      assert.ok(res.json.checks.some((c) => c.id === "S06" && c.status === "failed"));
+      const f = res.json.findings.find((x) => x.stage === "S06" && x.code === "request_timeout");
+      assert.ok(f, `expected request_timeout finding, got ${JSON.stringify(res.json.findings)}`);
+      assert.ok(f.message.includes("main") && f.message.includes("slot=68"));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("B13.22 E2E: consistent unusable report for Main[17] +1 ns -> exit 0, valid_with_limitations", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "sqf-b1322-"));
+    try {
+      buildB1322E2eCase(tmp, "main_plus_consistent");
+      const res = runCli([
+        "validate-external",
+        "--control", join(tmp, "control.json"),
+        "--delivery", join(tmp, "delivery.json"),
+        "--report", join(tmp, "report.json"),
+        "--evidence", join(tmp, "evidence.zip"),
+      ]);
+      assert.equal(res.status, 0, JSON.stringify(res.json.findings));
+      assert.equal(res.json.status, "valid_with_limitations");
+      assert.equal(res.json.origin, "legacy");
+      assert.equal(res.json.decision, null);
+      assert.deepEqual(res.json.executed_actions, []);
+      assert.ok(res.json.checks.some((c) => c.id === "S06" && c.status === "passed"));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("B13.22 E2E: Warmup[17] +1 ns -> exit 1, S06 failed, warmup_invalid with phase and slot", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "sqf-b1322-"));
+    try {
+      buildB1322E2eCase(tmp, "warmup_plus_contradict");
+      const res = runCli([
+        "validate-external",
+        "--control", join(tmp, "control.json"),
+        "--delivery", join(tmp, "delivery.json"),
+        "--report", join(tmp, "report.json"),
+        "--evidence", join(tmp, "evidence.zip"),
+      ]);
+      assert.equal(res.status, 1);
+      assert.equal(res.json.status, "invalid");
+      assert.ok(res.json.checks.some((c) => c.id === "S06" && c.status === "failed"));
+      const f = res.json.findings.find((x) => x.stage === "S06" && x.code === "warmup_invalid");
+      assert.ok(f, `expected warmup_invalid finding, got ${JSON.stringify(res.json.findings)}`);
+      assert.ok(
+        f.message.includes("planned_start_mismatch") &&
+          f.message.includes("warmup") &&
+          f.message.includes("slot=17"),
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+}

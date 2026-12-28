@@ -23,8 +23,21 @@ import {
   evaluateFixtureP95,
   evaluateGoShortPreflight,
   evaluateGoShortSeries,
+  type GoShortTimingConstraints,
   parseDurationNsString,
 } from "./profiles.js";
+
+const B11_14_WARMUP_TIMING: GoShortTimingConstraints = {
+  phase: "warmup",
+  spacingNs: 100_000_000n,
+  maxDurationNs: 2_000_000_000n,
+};
+
+const B11_14_MAIN_TIMING: GoShortTimingConstraints = {
+  phase: "main",
+  spacingNs: 100_000_000n,
+  maxDurationNs: 2_000_000_000n,
+};
 import { validateDocumentByKind } from "./schema.js";
 import { compareExactUtc, parseExactUtcDateTime } from "./time.js";
 import type {
@@ -2078,6 +2091,7 @@ export function validateExternalBytes(
     usability_reasons: readonly string[];
   }
   const computedById = new Map<string, ComputedObligation>();
+  let b1114MainErrors: readonly { field: string; code: string; message: string }[] = [];
   let s06Status: CheckStatus = "passed";
   let s06Reason: string | null = null;
 
@@ -2308,15 +2322,27 @@ export function validateExternalBytes(
         message: "Відсутній warmup.json для B11.14",
       });
     } else {
-      const wu = evaluateGoShortSeries(warmupVal, 50, 5, 10, expectedPath, targetUrl);
+      const wu = evaluateGoShortSeries(
+        warmupVal,
+        50,
+        5,
+        10,
+        expectedPath,
+        targetUrl,
+        B11_14_WARMUP_TIMING,
+      );
       if (!wu.ok) {
         s06Failed = true;
+        const detail =
+          wu.errors.length > 0
+            ? wu.errors.map((e) => e.message).join("; ")
+            : wu.usability_reasons.join(", ");
         findings.push({
           code: "warmup_invalid",
           stage: "S06",
           field: "input/raw/warmup.json",
           severity: "error",
-          message: `Прогрів не пройшов перевірку: ${wu.usability_reasons.join(", ")}`,
+          message: `Прогрів не пройшов перевірку (${wu.usability_reasons.join(", ")}): ${detail}`,
         });
       }
     }
@@ -2331,7 +2357,16 @@ export function validateExternalBytes(
         message: "Відсутній main-series.json для B11.14",
       });
     } else {
-      const ms = evaluateGoShortSeries(mainVal, 300, 30, 10, expectedPath, targetUrl);
+      const ms = evaluateGoShortSeries(
+        mainVal,
+        300,
+        30,
+        10,
+        expectedPath,
+        targetUrl,
+        B11_14_MAIN_TIMING,
+      );
+      b1114MainErrors = ms.errors;
       for (const ob of obligations.values()) {
         if (ms.usability === "usable" && ms.p95_ns !== null && ms.p95_ms !== null) {
           const within = ms.p95_ms <= ob.limit_ms;
@@ -2592,6 +2627,17 @@ export function validateExternalBytes(
             message: `Результат не посилається на первинні дані '${requiredPrimaryEvidence}'`,
           });
         }
+      }
+    }
+    if (s06Failed && b1114MainErrors.length > 0) {
+      for (const err of b1114MainErrors) {
+        findings.push({
+          code: err.code,
+          stage: "S06",
+          field: err.field,
+          severity: "error",
+          message: err.message,
+        });
       }
     }
   }
@@ -2907,6 +2953,7 @@ export function validateExternalBytes(
                     10,
                     expectedPath,
                     targetUrl,
+                    B11_14_MAIN_TIMING,
                   ).usability_reasons;
                 }
               }

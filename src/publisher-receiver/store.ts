@@ -3,6 +3,7 @@ import {
   ReceiverConfigError,
   type JobSnapshot,
   type ReceiptKey,
+  type RepositoryBinding,
   type RegisterResult,
   type RejectReason,
   type SafeReceipt,
@@ -297,7 +298,7 @@ export class ReceiverStore {
     }
   }
 
-  setRegistrationActive(key: ReceiptKey, active: boolean): RegisterResult {
+  setRegistrationActive(key: ReceiptKey, active: boolean, binding: RepositoryBinding): RegisterResult {
     if (this.closed) {
       return { ok: false, reason: "storage_error" };
     }
@@ -306,6 +307,8 @@ export class ReceiverStore {
         UPDATE registrations
         SET active = ?
         WHERE repository_id = ? AND request_id = ? AND run_id = ? AND attempt = ?
+          AND repository_id = ? AND repository_owner_id = ?
+          AND length(workflow_oid) = ? AND workflow_oid NOT GLOB '*[^0-9a-f]*'
       `);
       const res = stmt.run(
         active ? 1 : 0,
@@ -313,6 +316,9 @@ export class ReceiverStore {
         key.request_id,
         key.run_id,
         key.attempt,
+        binding.repository_id,
+        binding.repository_owner_id,
+        binding.format === "git-sha1" ? 40 : 64,
       );
       if (res.changes !== 1) {
         return { ok: false, reason: "registration_invalid" };
@@ -359,6 +365,7 @@ export class ReceiverStore {
   atomicAccept(params: {
     challengeSha256: string;
     receiptId: string;
+    expectedRegistration: StoredRegistration;
     policyVersion: string;
     bodySha256: string;
     jtiSha256: string;
@@ -390,6 +397,18 @@ export class ReceiverStore {
         return { ok: false, reason: "audience" };
       }
       const reg = rowToRegistration(regRow);
+      const expected = params.expectedRegistration;
+      if (
+        reg.registration_id !== expected.registration_id ||
+        reg.repository_id !== expected.repository_id ||
+        reg.repository_owner_id !== expected.repository_owner_id ||
+        reg.workflow_oid !== expected.workflow_oid ||
+        reg.plan_sha256 !== expected.plan_sha256
+      ) {
+        this.db.exec("ROLLBACK;");
+        inTx = false;
+        return { ok: false, reason: "binding" };
+      }
       if (!reg.active) {
         this.db.exec("ROLLBACK;");
         inTx = false;

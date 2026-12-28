@@ -3,7 +3,7 @@ import {
   asObject,
   isPositiveDecimalString,
   isSafeUnixSeconds,
-  isSha1Hex,
+  isWorkflowOid,
   isSha256Hex,
   isValidChallenge,
   parseStrictJsonBytesNoBom,
@@ -117,7 +117,7 @@ export function parsePlanBytes(rawBytes: Uint8Array): ValidatedPlan | null {
     !isPositiveDecimalString(repository_owner_id) ||
     !isPositiveDecimalString(workflow_id) ||
     workflow_ref === null ||
-    !isSha1Hex(workflow_oid) ||
+    !isWorkflowOid(workflow_oid) ||
     ref === null ||
     job_key !== SUPPORTED_JOB_KEY ||
     subject === null ||
@@ -284,7 +284,7 @@ export function parseStatementBytes(rawBytes: Uint8Array): ValidatedStatement | 
     !isPositiveDecimalString(repository_id) ||
     !isPositiveDecimalString(workflow_id) ||
     workflow_ref === null ||
-    !isSha1Hex(workflow_oid) ||
+    !isWorkflowOid(workflow_oid) ||
     job_key === null ||
     subject === null ||
     phase === null ||

@@ -47,9 +47,18 @@ function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
+// The B13.16 repository is fixed independently of the vector payload.
+const legacyRepository = Object.freeze({
+  repository_id: "101", repository_owner_id: "100", format: "git-sha1",
+});
+
+function withLegacyRepository(vector) {
+  return { ...vector, policy: { ...vector.policy, repository: legacyRepository } };
+}
+
 function makeLocalFixture(overrides = {}) {
   const T = overrides.now ?? 1800000000;
-  const oid = "a".repeat(40);
+  const oid = overrides.oid ?? "a".repeat(40);
   const ref = "refs/heads/main";
   const wf = "example/control/.github/workflows/probe.yml@" + ref;
   const iss = LOCAL_TEST_ISSUER;
@@ -105,6 +114,7 @@ function makeLocalFixture(overrides = {}) {
     sub,
     keys: [pub],
     version: "local-01",
+    repository: legacyRepository,
     ...(overrides.policyExtra ?? {}),
   };
   const stmtObj = {
@@ -114,7 +124,7 @@ function makeLocalFixture(overrides = {}) {
     repository_id: planObj.repository_id,
     workflow_id: overrides.stmt_workflow_id ?? planObj.workflow_id,
     workflow_ref: planObj.workflow_ref,
-    workflow_oid: planObj.workflow_oid,
+    workflow_oid: overrides.stmtOid ?? planObj.workflow_oid,
     job_key: planObj.job_key,
     subject: overrides.subject ?? { ...planObj.subject },
     phase: planObj.phase,
@@ -144,9 +154,9 @@ function makeLocalFixture(overrides = {}) {
     repository_owner_id: "100",
     event_name: "workflow_dispatch",
     ref,
-    sha: oid,
+    sha: overrides.sha ?? oid,
     workflow_ref: wf,
-    workflow_sha: oid,
+    workflow_sha: overrides.workflowSha ?? oid,
     run_id,
     run_attempt: attempt,
     runner_environment: "github-hosted",
@@ -682,7 +692,7 @@ if (KIT) {
         const dir = makeTempDir(`sqf-b1316-${orderName}-${caseId}-`);
         try {
           const dbPath = join(dir, "receiver.sqlite");
-          const v = make(caseId, 0);
+          const v = withLegacyRepository(make(caseId, 0));
           allForbiddenSecrets.add(v.jwt);
 
           const rx = createPublisherReceiver({
@@ -781,7 +791,7 @@ if (KIT) {
 
     try {
       const makeVec = (id, variant = 0, options = {}) => {
-        const v = make(id, variant, options);
+        const v = withLegacyRepository(make(id, variant, options));
         allForbiddenSecrets.add(v.jwt);
         return v;
       };
@@ -1339,5 +1349,101 @@ if (KIT) {
         `R13 leak detected (${totalLeaks} hits in sources: ${leakSources.join(", ")})`,
       );
     }
+  });
+}
+
+const oid64 = "a".repeat(40) + "b".repeat(24);
+const repository256 = Object.freeze({ ...legacyRepository, format: "git-sha256" });
+
+test("B13.29: repository configuration is explicit and validated before opening storage", () => {
+  const fx = makeLocalFixture();
+  for (const repository of [
+    undefined, null, {}, { ...legacyRepository, format: "unknown" },
+    { ...legacyRepository, repository_id: 101 }, { ...legacyRepository, repository_owner_id: "0100" },
+  ]) {
+    assert.throws(() => createPublisherReceiver({
+      policy: { ...fx.policy, repository }, dbPath: ":memory:", clock: () => fx.now,
+    }), ReceiverConfigError);
+  }
+});
+
+test("B13.29: registration binds owner, repository and format independently of plan", () => {
+  const fx = makeLocalFixture({ oid: oid64 });
+  for (const repository of [
+    legacyRepository, { ...repository256, repository_id: "102" },
+    { ...repository256, repository_owner_id: "999" },
+  ]) {
+    const rx = createPublisherReceiver({
+      policy: { ...fx.policy, repository }, dbPath: ":memory:", clock: () => fx.now,
+    });
+    try {
+      assert.deepEqual(rx.register(fx.registration), { ok: false, reason: "registration_invalid" });
+    } finally { rx.close(); }
+  }
+  const binding = { ...repository256 };
+  const rx = createPublisherReceiver({
+    policy: { ...fx.policy, repository: binding }, dbPath: ":memory:", clock: () => fx.now,
+  });
+  binding.format = "git-sha1";
+  try {
+    for (const oid of ["a".repeat(40), "a".repeat(41), "a".repeat(63), "a".repeat(65),
+      "A".repeat(64), "g".repeat(64), " " + oid64, oid64 + "\n", null, 123]) {
+      const plan = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(fx.registration.plan)), workflow_oid: oid }));
+      assert.deepEqual(rx.register({ ...fx.registration, plan }), { ok: false, reason: "registration_invalid" });
+    }
+    assert.equal(rx.register(fx.registration).ok, true);
+  } finally { rx.close(); }
+});
+
+test("B13.29: SHA-256 survives restart, policy change cannot activate or accept, replay rejected", async () => {
+  const dir = makeTempDir("sqf-oid-");
+  const fx = makeLocalFixture({ oid: oid64 });
+  const open = (repository) => createPublisherReceiver({
+    policy: { ...fx.policy, repository }, dbPath: join(dir, "r.sqlite"), clock: () => fx.now,
+  });
+  const input = { body: fx.body, jwt: fx.jwt };
+  let rx = open(repository256);
+  try {
+    assert.equal(rx.register(fx.registration).ok, true);
+    rx.close();
+    rx = open(legacyRepository);
+    assert.equal(rx.setActive(fx.receiptKey, false).ok, false);
+    assert.deepEqual(await rx.submit(input), { outcome: "rejected", reason: "binding" });
+    assert.equal(rx.countReceipts(), 0);
+    rx.close();
+    rx = open(repository256);
+    const result = await rx.submit(input);
+    assert.equal(result.outcome, "accepted");
+    assert.equal(result.receipt.workflow_oid, oid64);
+    rx.close();
+    rx = open(repository256);
+    assert.deepEqual(rx.readReceipt(fx.receiptKey), result.receipt);
+    assert.deepEqual(await rx.submit(input), { outcome: "rejected", reason: "replay" });
+    assert.equal(rx.countReceipts(), 1);
+  } finally {
+    rx.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const [field, value, reason, oid = oid64, repository = repository256] of [
+  ["stmtOid", oid64, "binding", oid64.slice(0, 40), legacyRepository],
+  ["sha", oid64, "claims", oid64.slice(0, 40), legacyRepository],
+  ["workflowSha", oid64, "claims", oid64.slice(0, 40), legacyRepository],
+  ["stmtOid", oid64.slice(0, 40), "binding"],
+  ["stmtOid", oid64.slice(0, 63), "body_format"],
+  ["stmtOid", "c".repeat(64), "binding"],
+  ["sha", oid64.slice(0, 40), "claims"],
+  ["workflowSha", oid64.slice(0, 40), "claims"],
+  ["workflowSha", "d".repeat(64), "claims"],
+]) {
+  test(`B13.29: ${repository.format} reject ${field} mismatch (${value.length} chars, ${reason}) without receipt`, async () => {
+    const fx = makeLocalFixture({ oid, [field]: value, policyExtra: { repository } });
+    const rx = createPublisherReceiver({ policy: fx.policy, dbPath: ":memory:", clock: () => fx.now });
+    try {
+      assert.equal(rx.register(fx.registration).ok, true);
+      assert.deepEqual(await rx.submit({ body: fx.body, jwt: fx.jwt }), { outcome: "rejected", reason });
+      assert.equal(rx.countReceipts(), 0);
+    } finally { rx.close(); }
   });
 }

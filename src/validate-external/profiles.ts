@@ -158,6 +158,23 @@ function getBoolean(obj: ExtJsonObject, key: string): boolean | null {
   return typeof v === "boolean" ? v : null;
 }
 
+export interface GoShortTimingConstraints {
+  readonly phase: "warmup" | "main";
+  readonly spacingNs: bigint;
+  readonly maxDurationNs: bigint;
+}
+
+function describeJsonValue(value: ExtJsonValue | undefined): string {
+  if (value === undefined) return "відсутнє";
+  if (value === null) return "null";
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "boolean") return String(value);
+  if (isJsonFloat(value)) return `float(${value.raw})`;
+  if (Array.isArray(value)) return "array";
+  return "object";
+}
+
 export interface SeriesCheckResult {
   readonly ok: boolean;
   readonly usability: "usable" | "unusable";
@@ -177,7 +194,7 @@ export interface SeriesCheckResult {
 /**
  * Re-computes series usability and P95 directly from raw request rows.
  * Never trusts precomputed `usable`, `location_mismatches`, `all_buckets_ok`,
- * or `duration_ns` fields as source of truth.
+ * `interval_ms`, `timeout_seconds`, or `duration_ns` fields as source of truth.
  */
 export function evaluateGoShortSeries(
   seriesVal: ExtJsonValue,
@@ -186,9 +203,11 @@ export function evaluateGoShortSeries(
   expectedRpsPerBucket: number,
   expectedPath: string | null,
   expectedLocation: string,
+  timingConstraints?: GoShortTimingConstraints,
 ): SeriesCheckResult {
   const usabilityReasons = new Set<string>();
   const errors: { field: string; code: string; message: string }[] = [];
+  const phaseLabel = timingConstraints ? timingConstraints.phase : "series";
 
   if (!isJsonObject(seriesVal)) {
     return {
@@ -273,7 +292,11 @@ export function evaluateGoShortSeries(
       continue;
     }
     const slot = getBigInt(row, "slot");
-    if (slot === null || slot < 0n || slot >= BigInt(expectedCount)) {
+    const hasValidSlot = slot !== null && slot >= 0n && slot < BigInt(expectedCount);
+    const slotLabel = hasValidSlot
+      ? String(slot)
+      : `invalid(${describeJsonValue(row.get("slot"))}, idx=${i})`;
+    if (!hasValidSlot) {
       slotErrors += 1;
       usabilityReasons.add("slot_out_of_range");
     } else {
@@ -283,6 +306,83 @@ export function evaluateGoShortSeries(
         usabilityReasons.add("duplicate_slot");
       }
       seenSlots.add(slotNum);
+    }
+
+    if (timingConstraints !== undefined) {
+      const hasPlannedStart =
+        row.has("planned_start_ns") && row.get("planned_start_ns") !== undefined;
+      const rawPlannedStart = row.get("planned_start_ns");
+      const plannedStartNs = typeof rawPlannedStart === "bigint" ? rawPlannedStart : null;
+      if (!hasPlannedStart) {
+        usabilityReasons.add("planned_start_missing");
+        errors.push({
+          field: `${phaseLabel}.rows[${i}].planned_start_ns`,
+          code: "planned_start_missing",
+          message: `Фаза ${phaseLabel}, slot=${slotLabel}, поле planned_start_ns: очікується ціле число t0 + slot * ${timingConstraints.spacingNs} нс, отримано відсутнє`,
+        });
+      } else if (plannedStartNs === null) {
+        usabilityReasons.add("planned_start_invalid_type");
+        errors.push({
+          field: `${phaseLabel}.rows[${i}].planned_start_ns`,
+          code: "planned_start_invalid_type",
+          message: `Фаза ${phaseLabel}, slot=${slotLabel}, поле planned_start_ns: очікується ціле число (bigint), отримано ${describeJsonValue(rawPlannedStart)}`,
+        });
+      } else if (t0Ns !== null && hasValidSlot) {
+        const expectedPlannedStart = t0Ns + slot * timingConstraints.spacingNs;
+        if (plannedStartNs !== expectedPlannedStart) {
+          usabilityReasons.add("planned_start_mismatch");
+          errors.push({
+            field: `${phaseLabel}.rows[${i}].planned_start_ns`,
+            code: "planned_start_mismatch",
+            message: `Фаза ${phaseLabel}, slot=${slotLabel}, поле planned_start_ns: очікується ${expectedPlannedStart} (t0 + slot * ${timingConstraints.spacingNs} нс), отримано ${plannedStartNs}`,
+          });
+        }
+      }
+
+      if (row.has("planned_offset_ns") && row.get("planned_offset_ns") !== undefined) {
+        const rawPlannedOffset = row.get("planned_offset_ns");
+        if (typeof rawPlannedOffset !== "bigint") {
+          usabilityReasons.add("planned_offset_invalid_type");
+          errors.push({
+            field: `${phaseLabel}.rows[${i}].planned_offset_ns`,
+            code: "planned_offset_invalid_type",
+            message: `Фаза ${phaseLabel}, slot=${slotLabel}, поле planned_offset_ns: очікується ціле число (bigint), отримано ${describeJsonValue(rawPlannedOffset)}`,
+          });
+        } else if (t0Ns !== null && plannedStartNs !== null) {
+          const expectedPlannedOffset = plannedStartNs - t0Ns;
+          if (rawPlannedOffset !== expectedPlannedOffset) {
+            usabilityReasons.add("planned_offset_mismatch");
+            errors.push({
+              field: `${phaseLabel}.rows[${i}].planned_offset_ns`,
+              code: "planned_offset_mismatch",
+              message: `Фаза ${phaseLabel}, slot=${slotLabel}, поле planned_offset_ns: очікується ${expectedPlannedOffset} (planned_start_ns - t0), отримано ${rawPlannedOffset}`,
+            });
+          }
+        }
+      }
+
+      if (row.has("actual_offset_ns") && row.get("actual_offset_ns") !== undefined) {
+        const rawActualOffset = row.get("actual_offset_ns");
+        const actualStartForOffset = getBigInt(row, "actual_start_ns");
+        if (typeof rawActualOffset !== "bigint") {
+          usabilityReasons.add("actual_offset_invalid_type");
+          errors.push({
+            field: `${phaseLabel}.rows[${i}].actual_offset_ns`,
+            code: "actual_offset_invalid_type",
+            message: `Фаза ${phaseLabel}, slot=${slotLabel}, поле actual_offset_ns: очікується ціле число (bigint), отримано ${describeJsonValue(rawActualOffset)}`,
+          });
+        } else if (t0Ns !== null && actualStartForOffset !== null) {
+          const expectedActualOffset = actualStartForOffset - t0Ns;
+          if (rawActualOffset !== expectedActualOffset) {
+            usabilityReasons.add("actual_offset_mismatch");
+            errors.push({
+              field: `${phaseLabel}.rows[${i}].actual_offset_ns`,
+              code: "actual_offset_mismatch",
+              message: `Фаза ${phaseLabel}, slot=${slotLabel}, поле actual_offset_ns: очікується ${expectedActualOffset} (actual_start_ns - t0), отримано ${rawActualOffset}`,
+            });
+          }
+        }
+      }
     }
 
     const rowPath = getString(row, "path");
@@ -314,11 +414,26 @@ export function evaluateGoShortSeries(
     if (actualStartNs === null || endNs === null) {
       nonMonotonic += 1;
       usabilityReasons.add("missing_timestamps");
+      if (timingConstraints !== undefined) {
+        errors.push({
+          field: `${phaseLabel}.rows[${i}].${actualStartNs === null ? "actual_start_ns" : "end_ns"}`,
+          code: "missing_timestamps",
+          message: `Фаза ${phaseLabel}, slot=${slotLabel}, поле ${actualStartNs === null ? "actual_start_ns" : "end_ns"}: очікується ціле число (bigint), отримано ${describeJsonValue(row.get(actualStartNs === null ? "actual_start_ns" : "end_ns"))}`,
+        });
+      }
       continue;
     }
     if (endNs < actualStartNs) {
       nonMonotonic += 1;
       usabilityReasons.add("negative_duration");
+      if (timingConstraints !== undefined) {
+        const negDuration = endNs - actualStartNs;
+        errors.push({
+          field: `${phaseLabel}.rows[${i}].end_ns`,
+          code: "negative_duration",
+          message: `Фаза ${phaseLabel}, slot=${slotLabel}, поле end_ns - actual_start_ns: очікується >= 0 нс, отримано ${negDuration} нс`,
+        });
+      }
       continue;
     }
     if (prevStartNs !== null && actualStartNs < prevStartNs) {
@@ -328,10 +443,42 @@ export function evaluateGoShortSeries(
     prevStartNs = actualStartNs;
 
     const computedDuration = endNs - actualStartNs;
-    const reportedDuration = getBigInt(row, "duration_ns");
-    if (reportedDuration !== null && reportedDuration !== computedDuration) {
-      nonMonotonic += 1;
-      usabilityReasons.add("duration_mismatch");
+    if (timingConstraints !== undefined && computedDuration > timingConstraints.maxDurationNs) {
+      usabilityReasons.add("request_timeout");
+      errors.push({
+        field: `${phaseLabel}.rows[${i}].end_ns`,
+        code: "request_timeout",
+        message: `Фаза ${phaseLabel}, slot=${slotLabel}, поле end_ns - actual_start_ns: очікується в діапазоні [0, ${timingConstraints.maxDurationNs}] нс, отримано ${computedDuration} нс`,
+      });
+    }
+
+    if (timingConstraints !== undefined) {
+      if (row.has("duration_ns") && row.get("duration_ns") !== undefined) {
+        const rawDuration = row.get("duration_ns");
+        if (typeof rawDuration !== "bigint") {
+          nonMonotonic += 1;
+          usabilityReasons.add("duration_mismatch");
+          errors.push({
+            field: `${phaseLabel}.rows[${i}].duration_ns`,
+            code: "duration_mismatch",
+            message: `Фаза ${phaseLabel}, slot=${slotLabel}, поле duration_ns: очікується ціле число ${computedDuration}, отримано ${describeJsonValue(rawDuration)}`,
+          });
+        } else if (rawDuration !== computedDuration) {
+          nonMonotonic += 1;
+          usabilityReasons.add("duration_mismatch");
+          errors.push({
+            field: `${phaseLabel}.rows[${i}].duration_ns`,
+            code: "duration_mismatch",
+            message: `Фаза ${phaseLabel}, slot=${slotLabel}, поле duration_ns: очікується ${computedDuration} (end_ns - actual_start_ns), отримано ${rawDuration}`,
+          });
+        }
+      }
+    } else {
+      const reportedDuration = getBigInt(row, "duration_ns");
+      if (reportedDuration !== null && reportedDuration !== computedDuration) {
+        nonMonotonic += 1;
+        usabilityReasons.add("duration_mismatch");
+      }
     }
     durations.push(computedDuration);
 

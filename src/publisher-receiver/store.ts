@@ -1,3 +1,4 @@
+import { lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import {
   ReceiverConfigError,
@@ -47,6 +48,85 @@ function isBusyOrLockedError(err: unknown): boolean {
 export type AtomicCommitResult =
   | { readonly ok: true; readonly receipt: SafeReceipt }
   | { readonly ok: false; readonly reason: RejectReason };
+
+/** Internal consistent snapshot of registration and receipt for a single trial key. */
+export interface TrialStateSnapshot {
+  readonly registrationCount: number;
+  readonly receiptCount: number;
+  readonly registration: StoredRegistration | null;
+  readonly receipt: SafeReceipt | null;
+}
+
+function readTrialStateFromDb(db: DatabaseSync, key: ReceiptKey): TrialStateSnapshot {
+  db.exec("BEGIN;");
+  try {
+    const regCntRow = db.prepare(`SELECT COUNT(*) AS cnt FROM registrations`).get() as
+      | { cnt: number }
+      | undefined;
+    const rcptCntRow = db.prepare(`SELECT COUNT(*) AS cnt FROM receipts`).get() as
+      | { cnt: number }
+      | undefined;
+    const regRow = db
+      .prepare(
+        `SELECT * FROM registrations
+         WHERE repository_id = ? AND request_id = ? AND run_id = ? AND attempt = ?`,
+      )
+      .get(key.repository_id, key.request_id, key.run_id, key.attempt) as unknown as
+      | RegistrationRow
+      | undefined;
+    const rcptRow = db
+      .prepare(
+        `SELECT * FROM receipts
+         WHERE repository_id = ? AND request_id = ? AND run_id = ? AND attempt = ?`,
+      )
+      .get(key.repository_id, key.request_id, key.run_id, key.attempt) as unknown as
+      | ReceiptRow
+      | undefined;
+    db.exec("COMMIT;");
+    return {
+      registrationCount: regCntRow ? Number(regCntRow.cnt) : 0,
+      receiptCount: rcptCntRow ? Number(rcptCntRow.cnt) : 0,
+      registration: regRow ? rowToRegistration(regRow) : null,
+      receipt: rcptRow ? rowToReceipt(rcptRow) : null,
+    };
+  } catch (err: unknown) {
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
+/**
+ * Opens an existing receiver SQLite database strictly read-only without ever
+ * creating a missing file or modifying schema, and reads registration + receipt
+ * in a single transaction. Returns null if the file is absent or not a regular file.
+ */
+export function readExistingReceiverTrialState(
+  dbPath: string,
+  key: ReceiptKey,
+  busyTimeoutMs = 2000,
+): TrialStateSnapshot | null {
+  let st;
+  try {
+    st = lstatSync(dbPath);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) {
+    return null;
+  }
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const timeout = Math.max(1, Math.min(30000, Math.trunc(busyTimeoutMs)));
+    db.exec(`PRAGMA busy_timeout = ${timeout};`);
+    return readTrialStateFromDb(db, key);
+  } finally {
+    db.close();
+  }
+}
 
 interface RegistrationRow {
   registration_id: string;
@@ -576,6 +656,13 @@ export class ReceiverStore {
       | { cnt: number }
       | undefined;
     return row ? Number(row.cnt) : 0;
+  }
+
+  readTrialState(key: ReceiptKey): TrialStateSnapshot {
+    if (this.closed) {
+      throw new ReceiverConfigError("storage_error", "Receiver store is closed");
+    }
+    return readTrialStateFromDb(this.db, key);
   }
 
   close(): void {

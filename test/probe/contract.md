@@ -48,7 +48,7 @@ Every timestamp explicitly specifies its unit and clock state:
   - `dispatch.latest_ms < start_end_ms <= close_ms`
   - `start_end_ms - dispatch.earliest_ms <= 900_000` (15 min)
   - `close_ms - dispatch.earliest_ms <= 1_800_000` (30 min)
-  - Dispatch send time (`earliest_ms`..`latest_ms`) is distinguished from response receive time (`receive_ms`). Upper bound of dispatch send must satisfy `dispatch.latest_ms <= run_started_at_ms`.
+  - Dispatch send time (`earliest_ms`..`latest_ms`) is distinguished from response receive time (`receive_ms`). Upper bound of dispatch send must satisfy `dispatch.latest_ms <= run_started_at_ms`. When `dispatch.receive_ms` is provided, it must satisfy `dispatch.earliest_ms <= dispatch.receive_ms < close_ms` and `dispatch.receive_ms <= bind_start_ms + polls[0].send_ms` (it does **not** need to precede `run_started_at_ms`).
 - **Reader polls** (milliseconds relative to `bind_start_ms`, `clock_known: true`):
   - `0 <= send_ms <= receive_ms`
   - Inter-poll gap: `send_ms - prev_receive_ms >= 5_000` (`4_999` is rejected; `5_000` is accepted).
@@ -88,7 +88,7 @@ Every timestamp explicitly specifies its unit and clock state:
 3. **`start` mode**:
    - Permit must be explicitly `"unused"`. Missing, consumed, or unknown permit → `DENIED` (`PERMIT_<STATE>`). No effects, `binding: null`.
    - `provenance` must be a plain object with `provenance_verified === true` and matching `key_pin`, `plan_sha256`, and `packet_sha256`; otherwise `STOP`.
-   - When `reader` is provided, `runner` must be a plain object with valid `CHECK_ID`, no `job_id`, matching bindings (including optional `ref`, `event_name`, `sha`, `workflow_ref` pins), and `reader` must yield `BOUND` with valid precision, URLs, completeness, API version, actor, `completed_at === null` (if present), attempt, and time bounds. Empty valid poll with retry slot remaining yields `WAIT`.
+   - When `reader` is provided, `runner` must be a plain object with valid `CHECK_ID`, no `job_id`, matching bindings (including optional `ref`, `event_name`, `sha`, `workflow_ref` pins), and `reader` must yield `BOUND` with valid precision, URLs, completeness, API version, mandatory `actor` and `triggering_actor` matching `actor_id`, `head_branch` matching `refs/heads/<branch>` when `ref` is pinned, `completed_at === null` (if present), attempt, and time bounds. Empty valid poll with retry slot remaining yields `WAIT`.
    - Bridge must have `history_valid === true`, `rows.length === 1`, `updated_rows === 1`, and a single consistent binding to `request`, `plan`, `repository`, `run`, `attempt`, `job`, and `check`; otherwise `STOP` before any receiver call.
    - Only when every check passes is `ALLOW_REGISTER` returned with `effects.register = true`, `effects.submit = false`, and the complete `binding`.
 4. **`recover` mode**:

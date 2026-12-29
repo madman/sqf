@@ -366,9 +366,10 @@ function evaluateReader(reader, exp, runner) {
     return { status: "STOP", reason: "STOP_TIME" };
   }
   // Dispatch send time vs response receive time must remain distinguishable when provided.
+  let dispatchReceive = null;
   if (dispatch.receive_ms !== undefined) {
-    const dispatchReceive = asSafeIntFromRaw(dispatch.receive_ms, dispatchFromRaw);
-    if (dispatchReceive === null || dispatchReceive < dispatchEarliest) {
+    dispatchReceive = asSafeIntFromRaw(dispatch.receive_ms, dispatchFromRaw);
+    if (dispatchReceive === null || dispatchReceive < dispatchEarliest || dispatchReceive >= exp.close_ms) {
       return { status: "STOP", reason: "STOP_TIME" };
     }
   }
@@ -460,6 +461,9 @@ function evaluateReader(reader, exp, runner) {
     if (end >= 90000 || g + end >= f) {
       return { status: "STOP", reason: "STOP_DEADLINE" };
     }
+    if (i === 0 && dispatchReceive !== null && dispatchReceive > g + start) {
+      return { status: "STOP", reason: "STOP_TIME" };
+    }
     prevEnd = end;
 
     const runResp = poll.run;
@@ -483,6 +487,12 @@ function evaluateReader(reader, exp, runner) {
     if (exp.workflow_path !== undefined && r.path !== exp.workflow_path) {
       return { status: "STOP", reason: "STOP_READER_BINDING" };
     }
+    if (exp.ref !== undefined && exp.ref.startsWith("refs/heads/")) {
+      const expectedBranch = exp.ref.slice("refs/heads/".length);
+      if (typeof r.head_branch !== "string" || r.head_branch !== expectedBranch) {
+        return { status: "STOP", reason: "STOP_READER_BINDING" };
+      }
+    }
     if (exp.event_name !== undefined && r.event !== exp.event_name) {
       return { status: "STOP", reason: "STOP_READER_BINDING" };
     }
@@ -505,12 +515,10 @@ function evaluateReader(reader, exp, runner) {
       return { status: "STOP", reason: "STOP_READER_BINDING" };
     }
     for (const actorKey of ["actor", "triggering_actor"]) {
-      if (r[actorKey] !== undefined) {
-        if (!isPlainObject(r[actorKey])) return { status: "STOP", reason: "STOP_READER_BINDING" };
-        const actorRes = normalizeCanonicalId(r[actorKey].id);
-        if (!actorRes.ok || actorRes.value !== exp.actor_id) {
-          return { status: "STOP", reason: "STOP_ACTOR" };
-        }
+      if (!isPlainObject(r[actorKey])) return { status: "STOP", reason: "STOP_ACTOR" };
+      const actorRes = normalizeCanonicalId(r[actorKey].id);
+      if (!actorRes.ok || actorRes.value !== exp.actor_id) {
+        return { status: "STOP", reason: "STOP_ACTOR" };
       }
     }
     const runStartedAt = asSafeIntFromRaw(r.run_started_at_ms, pollFromRaw);

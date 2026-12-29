@@ -73,6 +73,8 @@
             "conclusion": null,
             "display_title": "sqf-probe req-local-01 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "repository": { "id": "101", "full_name": "example/probe", "owner": { "id": "100" } },
+            "actor": { "id": "57" },
+            "triggering_actor": { "id": "57" },
             "run_started_at_ms": 1893456005000
           }
         },

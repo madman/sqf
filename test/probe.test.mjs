@@ -311,12 +311,49 @@ test("B13.44 regressions: fail-closed bridge, provenance, recovery, reader, and 
   s.runner.job_id = s.bridge.rows[0].binding.job_id;
   assertStopped("runner-self-job-id", s, "STOP_SELF_ID");
 
-  // Dispatch send upper bound vs later response receive time is allowed.
+  // Dispatch send upper bound vs later response receive time (still before first poll) is allowed.
   s = makeBaseSnapshot("start");
   s.reader.dispatch.latest_ms = 1893456005000;
   s.reader.dispatch.receive_ms = 1893456006000;
   const dispatchRes = evaluateProbeDecision(deepFreeze(s));
   assert.equal(dispatchRes.decision, "ALLOW_REGISTER");
+
+  // B13.45 regressions: head_branch vs pinned ref (including nested branches), mandatory actors, dispatch receive_ms bounds.
+  s = makeBaseSnapshot("start");
+  s.expectations.ref = "refs/heads/main";
+  s.runner.GITHUB_REF = "refs/heads/main";
+  s.reader.polls[0].run.body.head_branch = "other";
+  assertStopped("B13.45-run-conflict", s, "STOP_READER_BINDING");
+
+  s = makeBaseSnapshot("start");
+  s.expectations.ref = "refs/heads/release/v1.0";
+  s.runner.GITHUB_REF = "refs/heads/release/v1.0";
+  s.reader.polls[0].run.body.head_branch = "release/v1.0";
+  assert.equal(evaluateProbeDecision(deepFreeze(s)).decision, "ALLOW_REGISTER");
+
+  s = makeBaseSnapshot("start");
+  delete s.reader.polls[0].run.body.actor;
+  assertStopped("B13.45-actor-missing", s, "STOP_ACTOR");
+
+  s = makeBaseSnapshot("start");
+  s.reader.polls[0].run.body.actor = null;
+  assertStopped("B13.45-actor-null", s, "STOP_ACTOR");
+
+  s = makeBaseSnapshot("start");
+  delete s.reader.polls[0].run.body.triggering_actor;
+  assertStopped("B13.45-trigger-missing", s, "STOP_ACTOR");
+
+  s = makeBaseSnapshot("start");
+  s.reader.polls[0].run.body.triggering_actor = null;
+  assertStopped("B13.45-trigger-null", s, "STOP_ACTOR");
+
+  s = makeBaseSnapshot("start");
+  s.reader.dispatch.receive_ms = s.expectations.close_ms + 1;
+  assertStopped("B13.45-late-dispatch-response-close", s, "STOP_TIME");
+
+  s = makeBaseSnapshot("start");
+  s.reader.dispatch.receive_ms = s.reader.bind_start_ms + s.reader.polls[0].send_ms + 1;
+  assertStopped("B13.45-late-dispatch-response-after-poll", s, "STOP_TIME");
 });
 
 test("evaluate.mjs is pure with zero imports or runtime side effects", () => {

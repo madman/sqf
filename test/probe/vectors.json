@@ -1,0 +1,458 @@
+{
+  "version": "sqf.probe.decision.v1-draft",
+  "base_expectations": {
+    "repository": "example/probe",
+    "repository_id": "101",
+    "owner_id": "100",
+    "workflow_id": "201",
+    "actor_id": "57",
+    "request_id": "req-local-01",
+    "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "plan_sha256_kind": "plan_wire_sha256",
+    "packet_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "key_pin": "pin-local-v1",
+    "job_name": "measure",
+    "display_title": "sqf-probe req-local-01 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "receipt_latest_ms": 1893456000000,
+    "start_end_ms": 1893456901000,
+    "close_ms": 1893457801000
+  },
+  "base_runner": {
+    "REQUEST_ID": "req-local-01",
+    "PLAN_SHA256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "GITHUB_RUN_ID": "9007199254740993",
+    "GITHUB_RUN_ATTEMPT": "1",
+    "GITHUB_JOB": "measure",
+    "GITHUB_REPOSITORY": "example/probe",
+    "GITHUB_REPOSITORY_ID": "101",
+    "GITHUB_REPOSITORY_OWNER_ID": "100",
+    "CHECK_ID": "9007199254740995"
+  },
+  "base_binding": {
+    "request_id": "req-local-01",
+    "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "repository_id": "101",
+    "run_id": "9007199254740993",
+    "attempt": "1",
+    "job_id": "9007199254740997",
+    "check_run_id": "9007199254740995",
+    "packet_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "key_pin": "pin-local-v1"
+  },
+  "base_reader": {
+    "clock_known": true,
+    "bind_start_ms": 1893456015000,
+    "dispatch": {
+      "url": "https://api.github.com/repos/example/probe/actions/workflows/201/dispatches",
+      "status": 200,
+      "complete": true,
+      "limited": false,
+      "earliest_ms": 1893456001000,
+      "latest_ms": 1893456003000,
+      "receive_ms": 1893456004000,
+      "body": {
+        "workflow_run_id": "9007199254740993",
+        "run_url": "https://api.github.com/repos/example/probe/actions/runs/9007199254740993"
+      }
+    },
+    "polls": [
+      {
+        "send_ms": 0,
+        "receive_ms": 100,
+        "clock_known": true,
+        "run": {
+          "url": "https://api.github.com/repos/example/probe/actions/runs/9007199254740993",
+          "status": 200,
+          "complete": true,
+          "limited": false,
+          "body": {
+            "id": "9007199254740993",
+            "run_attempt": 1,
+            "workflow_id": "201",
+            "status": "in_progress",
+            "conclusion": null,
+            "display_title": "sqf-probe req-local-01 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "repository": { "id": "101", "full_name": "example/probe", "owner": { "id": "100" } },
+            "run_started_at_ms": 1893456005000
+          }
+        },
+        "jobs": {
+          "url": "https://api.github.com/repos/example/probe/actions/runs/9007199254740993/attempts/1/jobs?per_page=100&page=1",
+          "status": 200,
+          "complete": true,
+          "limited": false,
+          "next": false,
+          "body": {
+            "total_count": 1,
+            "jobs": [
+              {
+                "id": "9007199254740997",
+                "run_id": "9007199254740993",
+                "run_url": "https://api.github.com/repos/example/probe/actions/runs/9007199254740993",
+                "name": "measure",
+                "status": "in_progress",
+                "conclusion": null,
+                "check_run_url": "https://api.github.com/repos/example/probe/check-runs/9007199254740995",
+                "started_at_ms": 1893456010000,
+                "run_attempt": 1
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "base_journal_4": {
+    "present": true,
+    "events": [
+      { "seq": 1, "kind": "INTENT", "reg_id": "", "receipt_id": "", "stamp": 1893456030 },
+      { "seq": 2, "kind": "REGISTERED", "reg_id": "reg-0001", "receipt_id": "", "stamp": 1893456030 },
+      { "seq": 3, "kind": "SUBMIT_INTENT", "reg_id": "reg-0001", "receipt_id": "", "stamp": 1893456030 },
+      { "seq": 4, "kind": "CONFIRMED", "reg_id": "reg-0001", "receipt_id": "rcpt-0001", "stamp": 1893456031 }
+    ]
+  },
+  "vectors": [
+    {
+      "id": "prec-01-distinct-bigint-strings",
+      "group": "precision",
+      "mode": "start",
+      "description": "9007199254740993, 9007199254740995, and 9007199254740997 remain distinct canonical decimal strings",
+      "expected": { "decision": "ALLOW_REGISTER", "reasons": ["BOUND_PERMITTED"], "register": true, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "prec-02-raw-json-dispatch-and-poll",
+      "group": "precision",
+      "mode": "start",
+      "patch": { "use_raw_json_reader": true },
+      "description": "Raw REST JSON with unsafe integer lexemes is parsed preserving exact decimal strings",
+      "expected": { "decision": "ALLOW_REGISTER", "reasons": ["BOUND_PERMITTED"], "register": true, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "prec-03-unsafe-js-number-rejected",
+      "group": "precision",
+      "mode": "start",
+      "patch": { "binding": { "job_id": 9007199254740994 } },
+      "description": "Unsafe JS number in binding is rejected before register",
+      "expected": { "decision": "STOP", "reasons": ["STOP_PRECISION"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "prec-04-duplicate-key-in-raw-json",
+      "group": "precision",
+      "mode": "start",
+      "patch": { "raw_dispatch_override": "{\"url\":\"https://api.github.com/repos/example/probe/actions/workflows/201/dispatches\",\"status\":200,\"complete\":true,\"limited\":false,\"earliest_ms\":1893456001000,\"latest_ms\":1893456003000,\"body\":{\"workflow_run_id\":9007199254740993,\"workflow_run_id\":9007199254740997,\"run_url\":\"https://api.github.com/repos/example/probe/actions/runs/9007199254740993\"}}" },
+      "description": "Duplicate JSON key in raw REST dispatch response is rejected",
+      "expected": { "decision": "STOP", "reasons": ["STOP_DUPLICATE_KEY"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "reader-01-single-match-synthetic-placeholder",
+      "group": "reader",
+      "mode": "start",
+      "patch": { "expectations": { "plan_sha256_kind": "synthetic_placeholder" } },
+      "description": "Single matching job accepted with explicit synthetic_placeholder hash kind",
+      "expected": { "decision": "ALLOW_REGISTER", "reasons": ["BOUND_PERMITTED"], "register": true, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "reader-02-empty-page-waits",
+      "group": "reader",
+      "mode": "start",
+      "patch": { "empty_jobs_page": true },
+      "description": "Empty jobs page with retry slot remaining yields WAIT and zero register",
+      "expected": { "decision": "WAIT", "reasons": ["EMPTY"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "reader-03-extra-job-rejected",
+      "group": "reader",
+      "mode": "start",
+      "patch": { "extra_job": true },
+      "description": "More than one job in page stops with STOP_CARDINALITY",
+      "expected": { "decision": "STOP", "reasons": ["STOP_CARDINALITY"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "reader-04-incomplete-response",
+      "group": "reader",
+      "mode": "start",
+      "patch": { "jobs_complete": false },
+      "description": "Incomplete jobs response stops with STOP_READER_INCOMPLETE",
+      "expected": { "decision": "STOP", "reasons": ["STOP_READER_INCOMPLETE"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "reader-05-wrong-attempt",
+      "group": "reader",
+      "mode": "start",
+      "patch": { "run_attempt": 2 },
+      "description": "Different run_attempt stops with STOP_ATTEMPT",
+      "expected": { "decision": "STOP", "reasons": ["STOP_ATTEMPT"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "reader-06-foreign-marker",
+      "group": "reader",
+      "mode": "start",
+      "patch": { "display_title": "sqf-probe other-req bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+      "description": "Mismatched display_title marker stops with STOP_MARKER",
+      "expected": { "decision": "STOP", "reasons": ["STOP_MARKER"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "reader-07-foreign-url",
+      "group": "reader",
+      "mode": "start",
+      "patch": { "check_run_url": "https://api.github.com/repos/other/repo/check-runs/9007199254740995" },
+      "description": "Foreign check_run_url stops with STOP_CHECK_URL",
+      "expected": { "decision": "STOP", "reasons": ["STOP_CHECK_URL"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "reader-08-interval-4999-rejected",
+      "group": "reader",
+      "mode": "start",
+      "patch": { "two_polls_gap_ms": 4999 },
+      "description": "4999 ms gap between polls stops with STOP_INTERVAL",
+      "expected": { "decision": "STOP", "reasons": ["STOP_INTERVAL"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "reader-09-interval-5000-accepted",
+      "group": "reader",
+      "mode": "start",
+      "patch": { "two_polls_gap_ms": 5000 },
+      "description": "5000 ms gap between polls is accepted",
+      "expected": { "decision": "ALLOW_REGISTER", "reasons": ["BOUND_PERMITTED"], "register": true, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "reader-10-deadline-89999-accepted",
+      "group": "reader",
+      "mode": "start",
+      "patch": { "poll_receive_ms": 89999 },
+      "description": "receive_ms = 89999 ms is accepted",
+      "expected": { "decision": "ALLOW_REGISTER", "reasons": ["BOUND_PERMITTED"], "register": true, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "reader-11-deadline-90000-rejected",
+      "group": "reader",
+      "mode": "start",
+      "patch": { "poll_receive_ms": 90000 },
+      "description": "receive_ms = 90000 ms stops with STOP_DEADLINE",
+      "expected": { "decision": "STOP", "reasons": ["STOP_DEADLINE"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "permit-01-missing",
+      "group": "permit",
+      "mode": "start",
+      "patch": { "permit": { "state": "missing" } },
+      "description": "Missing permit denies start with zero register/submit",
+      "expected": { "decision": "DENIED", "reasons": ["PERMIT_MISSING"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "permit-02-consumed",
+      "group": "permit",
+      "mode": "start",
+      "patch": { "permit": { "state": "consumed" } },
+      "description": "Consumed permit denies repeat start with zero register/submit",
+      "expected": { "decision": "DENIED", "reasons": ["PERMIT_CONSUMED"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "permit-03-unknown",
+      "group": "permit",
+      "mode": "start",
+      "patch": { "permit": { "state": "weird" } },
+      "description": "Unknown permit state denies start",
+      "expected": { "decision": "DENIED", "reasons": ["PERMIT_UNKNOWN"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "permit-04-stop-latch",
+      "group": "permit",
+      "mode": "start",
+      "patch": { "latches": { "stop": true } },
+      "description": "STOP latch blocks even with unused permit",
+      "expected": { "decision": "LATCHED", "reasons": ["LATCHED"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "permit-05-checking-latch",
+      "group": "permit",
+      "mode": "recover",
+      "patch": { "latches": { "checking": true } },
+      "description": "CHECKING latch blocks interrupted recovery",
+      "expected": { "decision": "LATCHED", "reasons": ["LATCHED"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "bridge-01-empty",
+      "group": "bridge",
+      "mode": "start",
+      "patch": { "bridge_rows": 0 },
+      "description": "0 bridge rows stops before receiver call",
+      "expected": { "decision": "STOP", "reasons": ["STOP_BINDING"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "bridge-02-two-identical",
+      "group": "bridge",
+      "mode": "start",
+      "patch": { "bridge_rows": 2, "bridge_different": false },
+      "description": "2 identical bridge rows stop before receiver call",
+      "expected": { "decision": "STOP", "reasons": ["STOP_BINDING"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "bridge-03-two-different",
+      "group": "bridge",
+      "mode": "start",
+      "patch": { "bridge_rows": 2, "bridge_different": true },
+      "description": "2 different bridge rows stop before receiver call",
+      "expected": { "decision": "STOP", "reasons": ["STOP_BINDING"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "bridge-04-invalid-history",
+      "group": "bridge",
+      "mode": "start",
+      "patch": { "bridge_history_valid": false },
+      "description": "Corrupted bridge history stops with STOP_INVALID",
+      "expected": { "decision": "STOP", "reasons": ["STOP_INVALID"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "bridge-05-zero-updated-rows",
+      "group": "bridge",
+      "mode": "start",
+      "patch": { "bridge_updated_rows": 0 },
+      "description": "0 updated rows stops with STOP_INVALID",
+      "expected": { "decision": "STOP", "reasons": ["STOP_INVALID"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "time-01-dispatch-equal-run-start",
+      "group": "time",
+      "mode": "start",
+      "patch": { "dispatch_latest_ms": 1893456005000 },
+      "description": "dispatch.latest equal to run_started_at is accepted",
+      "expected": { "decision": "ALLOW_REGISTER", "reasons": ["BOUND_PERMITTED"], "register": true, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "time-02-dispatch-after-run-start",
+      "group": "time",
+      "mode": "start",
+      "patch": { "dispatch_latest_ms": 1893456009000 },
+      "description": "dispatch.latest after run_started_at stops with STOP_TIME",
+      "expected": { "decision": "STOP", "reasons": ["STOP_TIME"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "time-03-receipt-equal-confirmation",
+      "group": "time",
+      "mode": "recover",
+      "patch": { "receiver": { "accepted_at_s": 1893456031 } },
+      "description": "accepted_at equal to CONFIRMED is verified",
+      "expected": { "decision": "VERIFIED", "reasons": ["MATCH"], "register": false, "submit": false, "record_confirmed": false, "verify": true }
+    },
+    {
+      "id": "time-04-receipt-before-submit-intent",
+      "group": "time",
+      "mode": "recover",
+      "patch": { "receiver": { "accepted_at_s": 1893456029 } },
+      "description": "accepted_at before SUBMIT_INTENT stops with STOP_TIME",
+      "expected": { "decision": "STOP", "reasons": ["STOP_TIME"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "time-05-receipt-after-confirmation",
+      "group": "time",
+      "mode": "recover",
+      "patch": { "receiver": { "accepted_at_s": 1893456032 } },
+      "description": "accepted_at after CONFIRMED stops with STOP_TIME",
+      "expected": { "decision": "STOP", "reasons": ["STOP_TIME"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "time-06-unconfirmed-early-receipt",
+      "group": "time",
+      "mode": "recover",
+      "patch": { "journal_len": 3, "receiver": { "accepted_at_s": 1893456029 } },
+      "description": "Without CONFIRMED, accepted_at before SUBMIT_INTENT stops without recording",
+      "expected": { "decision": "STOP", "reasons": ["STOP_TIME"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "time-07-unknown-precision",
+      "group": "time",
+      "mode": "recover",
+      "patch": { "time": { "precision": "unknown" } },
+      "description": "Unknown time precision stops with STOP_TIME",
+      "expected": { "decision": "STOP", "reasons": ["STOP_TIME"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "recover-01-lost-confirmation-records",
+      "group": "recovery",
+      "mode": "recover",
+      "patch": { "journal_len": 3, "receiver": { "accepted_at_s": 1893456030 } },
+      "description": "Lost CONFIRMED event with valid receipt emits RECORDED with record_confirmed only",
+      "expected": { "decision": "RECORDED", "reasons": ["RECORD_CONFIRMED"], "register": false, "submit": false, "record_confirmed": true, "verify": false }
+    },
+    {
+      "id": "recover-02-reverify-complete",
+      "group": "recovery",
+      "mode": "recover",
+      "description": "Repeat verification of complete 4-event journal and matching receipt returns VERIFIED",
+      "expected": { "decision": "VERIFIED", "reasons": ["MATCH"], "register": false, "submit": false, "record_confirmed": false, "verify": true }
+    },
+    {
+      "id": "recover-03-missing-receipt-before-confirm",
+      "group": "recovery",
+      "mode": "recover",
+      "patch": { "journal_len": 3, "receiver": { "receipt_id": null } },
+      "description": "Missing receipt after SUBMIT_INTENT stops with STOP_UNCERTAIN",
+      "expected": { "decision": "STOP", "reasons": ["STOP_UNCERTAIN"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "recover-04-missing-receipt-after-confirm",
+      "group": "recovery",
+      "mode": "recover",
+      "patch": { "receiver": { "receipt_id": null } },
+      "description": "Missing receipt after CONFIRMED stops with STOP_LOST_RECEIPT",
+      "expected": { "decision": "STOP", "reasons": ["STOP_LOST_RECEIPT"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "recover-05-lost-receipt-and-changed-reg-id",
+      "group": "recovery",
+      "mode": "recover",
+      "patch": { "receiver": { "registration_id": "reg-9999", "receipt_id": null } },
+      "description": "Simultaneous lost receipt and changed registration_id stops with STOP_LOST_RECEIPT+REG_ID",
+      "expected": { "decision": "STOP", "reasons": ["STOP_LOST_RECEIPT+REG_ID"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "recover-06-missing-journal",
+      "group": "recovery",
+      "mode": "recover",
+      "patch": { "journal_present": false },
+      "description": "Missing journal stops with STOP_INVALID",
+      "expected": { "decision": "STOP", "reasons": ["STOP_INVALID"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "bound-01-substituted-key-pin",
+      "group": "boundaries",
+      "mode": "start",
+      "patch": { "provenance": { "key_pin": "pin-attacker" } },
+      "description": "Substituted key pin stops with STOP_KEY",
+      "expected": { "decision": "STOP", "reasons": ["STOP_KEY"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "bound-02-substituted-packet-hash",
+      "group": "boundaries",
+      "mode": "start",
+      "patch": { "provenance": { "packet_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" } },
+      "description": "Substituted packet hash stops with STOP_PACKET_HASH",
+      "expected": { "decision": "STOP", "reasons": ["STOP_PACKET_HASH"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "bound-03-substituted-plan-hash",
+      "group": "boundaries",
+      "mode": "start",
+      "patch": { "provenance": { "plan_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" } },
+      "description": "Substituted plan hash stops with STOP_PLAN_HASH",
+      "expected": { "decision": "STOP", "reasons": ["STOP_PLAN_HASH"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "bound-04-unverified-provenance",
+      "group": "boundaries",
+      "mode": "recover",
+      "patch": { "receiver": { "provenance_verified": false } },
+      "description": "Unverified provenance stops with STOP_PROVENANCE",
+      "expected": { "decision": "STOP", "reasons": ["STOP_PROVENANCE"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    },
+    {
+      "id": "bound-05-unknown-contract-version",
+      "group": "boundaries",
+      "mode": "start",
+      "patch": { "version": "sqf.probe.decision.v99-unknown" },
+      "description": "Unknown contract version stops with STOP_VERSION",
+      "expected": { "decision": "STOP", "reasons": ["STOP_VERSION"], "register": false, "submit": false, "record_confirmed": false, "verify": false }
+    }
+  ]
+}

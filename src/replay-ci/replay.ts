@@ -150,22 +150,39 @@ function checkJobs(
   captureSha: string,
 ): ReplayCheck {
   const src: CheckSource[] = [{ file: "capture.json", pointer: "/jobs", sha256: captureSha }];
-  if (!capture.complete || BigInt(capture.jobs.length) < capture.jobs_total) {
+  const incomplete = !capture.complete || BigInt(capture.jobs.length) < capture.jobs_total;
+
+  // Check present jobs for direct contradictions before reporting incomplete.
+  for (const job of capture.jobs) {
+    if (job.run_id !== runId) {
+      return { id: "capture_jobs", status: "mismatch", reason: "job_run_id_mismatch", sources: src };
+    }
+    if (job.run_attempt !== 1n) {
+      return { id: "capture_jobs", status: "mismatch", reason: "job_attempt_mismatch", sources: src };
+    }
+    if (job.status === "completed" && job.conclusion !== "success") {
+      return { id: "capture_jobs", status: "mismatch", reason: "job_not_succeeded", sources: src };
+    }
+    if (job.conclusion !== null && job.conclusion !== "success") {
+      return { id: "capture_jobs", status: "mismatch", reason: "job_not_succeeded", sources: src };
+    }
+  }
+  if (capture.jobs.length > 1 || capture.jobs_total > 1n) {
+    return { id: "capture_jobs", status: "mismatch", reason: "unexpected_job_count", sources: src };
+  }
+  for (const job of capture.jobs) {
+    if (job.name !== "measure") {
+      return { id: "capture_jobs", status: "mismatch", reason: "job_name_mismatch", sources: src };
+    }
+  }
+
+  if (incomplete) {
     return { id: "capture_jobs", status: "incomplete", reason: "jobs_incomplete", sources: src };
   }
   if (capture.jobs_total !== 1n || capture.jobs.length !== 1) {
     return { id: "capture_jobs", status: "mismatch", reason: "unexpected_job_count", sources: src };
   }
   const job = capture.jobs[0]!;
-  if (job.run_id !== runId) {
-    return { id: "capture_jobs", status: "mismatch", reason: "job_run_id_mismatch", sources: src };
-  }
-  if (job.run_attempt !== 1n) {
-    return { id: "capture_jobs", status: "mismatch", reason: "job_attempt_mismatch", sources: src };
-  }
-  if (job.name !== "measure") {
-    return { id: "capture_jobs", status: "mismatch", reason: "job_name_mismatch", sources: src };
-  }
   if (job.status !== "completed" || job.conclusion !== "success") {
     return { id: "capture_jobs", status: "mismatch", reason: "job_not_succeeded", sources: src };
   }
@@ -192,22 +209,11 @@ function checkArtifacts(
     [expectedNames.raw, "raw"],
   ]);
 
-  if (!capture.complete || BigInt(capture.artifacts.length) < capture.artifacts_total) {
-    return {
-      check: { id: "capture_artifacts", status: "incomplete", reason: "artifacts_incomplete", sources: src },
-      matched: null,
-    };
-  }
-  if (capture.artifacts_total !== 2n || capture.artifacts.length !== 2) {
-    return {
-      check: { id: "capture_artifacts", status: "mismatch", reason: "unexpected_artifact_count", sources: src },
-      matched: null,
-    };
-  }
-
+  const incomplete = !capture.complete || BigInt(capture.artifacts.length) < capture.artifacts_total;
   const seenIds = new Set<bigint>();
   const foundByRole: Partial<Record<ArtifactRole, ReplayArtifact>> = {};
 
+  // Check present artifacts for direct contradictions before reporting incomplete.
   for (const art of capture.artifacts) {
     if (art.run_id !== runId) {
       return {
@@ -222,7 +228,16 @@ function checkArtifacts(
       };
     }
     seenIds.add(art.id);
+  }
 
+  if (capture.artifacts.length > 2 || capture.artifacts_total > 2n) {
+    return {
+      check: { id: "capture_artifacts", status: "mismatch", reason: "unexpected_artifact_count", sources: src },
+      matched: null,
+    };
+  }
+
+  for (const art of capture.artifacts) {
     const role = roleByName.get(art.name);
     if (role === undefined) {
       return {
@@ -237,6 +252,19 @@ function checkArtifacts(
       };
     }
     foundByRole[role] = art;
+  }
+
+  if (incomplete) {
+    return {
+      check: { id: "capture_artifacts", status: "incomplete", reason: "artifacts_incomplete", sources: src },
+      matched: null,
+    };
+  }
+  if (capture.artifacts_total !== 2n || capture.artifacts.length !== 2) {
+    return {
+      check: { id: "capture_artifacts", status: "mismatch", reason: "unexpected_artifact_count", sources: src },
+      matched: null,
+    };
   }
 
   const buildArt = foundByRole.build;
@@ -591,46 +619,44 @@ export function replayCiPackage(dirPath: string): ReplayCiReport {
     }
   }
 
-  // First check REST digests are present (not null)
+  // Check BOTH artifacts' digests before inspecting any ZIP contents.
+  // Never short-circuit on a missing digest so a digest mismatch on the peer is still reported.
+  let digestProblem: ReplayCheck | null = null;
+  const recordDigestProblem = (check: ReplayCheck): void => {
+    if (
+      digestProblem === null ||
+      statusPriority(check.status as ReplayStatus) > statusPriority(digestProblem.status as ReplayStatus)
+    ) {
+      digestProblem = check;
+    }
+  };
+
   for (const role of rolesOrdered) {
     const art = matchedArtifacts.byRole[role];
     if (art.digest === null) {
-      checks.push({
+      recordDigestProblem({
         id: "archive_digests",
         status: "incomplete",
         reason: "artifact_digest_missing",
         sources: [{ file: "capture.json", pointer: "/artifacts", sha256: captureSha }],
       });
-      checks.push(skipped("archive_contents", "archive_digests_incomplete"));
-      return makeReport(runIdStr, checks);
+      continue;
     }
-  }
-
-  // Then read and hash BOTH ZIP files before checking contents
-  let digestProblem: ReplayCheck | null = null;
-  for (const role of rolesOrdered) {
-    const art = matchedArtifacts.byRole[role];
     const relPath = `archives/${art.id.toString(10)}.zip`;
     const readRes = readSafeRegularFile(join(archivesDir, `${art.id.toString(10)}.zip`), MAX_ZIP_BYTES, "archive");
     if (!readRes.ok) {
-      const check: ReplayCheck = {
+      recordDigestProblem({
         id: "archive_digests",
         status: readRes.kind === "missing" ? "incomplete" : "invalid",
         reason: readRes.reason,
         sources: [{ file: relPath }],
-      };
-      if (
-        digestProblem === null ||
-        statusPriority(check.status as ReplayStatus) > statusPriority(digestProblem.status as ReplayStatus)
-      ) {
-        digestProblem = check;
-      }
+      });
       continue;
     }
     const actualSha = sha256Hex(readRes.bytes);
     zipBuffers.set(role, { bytes: readRes.bytes, relPath, sha256: actualSha });
     if (`sha256:${actualSha}` !== art.digest) {
-      const check: ReplayCheck = {
+      recordDigestProblem({
         id: "archive_digests",
         status: "mismatch",
         reason: "archive_digest_mismatch",
@@ -638,13 +664,7 @@ export function replayCiPackage(dirPath: string): ReplayCiReport {
           { file: "capture.json", pointer: "/artifacts", sha256: captureSha },
           { file: relPath, sha256: actualSha },
         ],
-      };
-      if (
-        digestProblem === null ||
-        statusPriority(check.status as ReplayStatus) > statusPriority(digestProblem.status as ReplayStatus)
-      ) {
-        digestProblem = check;
-      }
+      });
     }
   }
 
@@ -665,13 +685,22 @@ export function replayCiPackage(dirPath: string): ReplayCiReport {
     ],
   });
 
-  // 10. archive_contents (in-memory only, strict limits)
+  // 10. archive_contents (in-memory only, strict limits; evaluate BOTH archives independently)
   const expectedByRole = new Map<ArtifactRole, ExpectedArtifact>();
   for (const exp of plan.expected) {
     expectedByRole.set(exp.role, exp);
   }
 
   const contentSources: CheckSource[] = [];
+  let contentProblem: ReplayCheck | null = null;
+  const recordContentProblem = (check: ReplayCheck): void => {
+    if (
+      contentProblem === null ||
+      statusPriority(check.status as ReplayStatus) > statusPriority(contentProblem.status as ReplayStatus)
+    ) {
+      contentProblem = check;
+    }
+  };
   const limits = {
     maxEntries: 1,
     maxEntryBytes: MAX_ENTRY_BYTES,
@@ -686,29 +715,29 @@ export function replayCiPackage(dirPath: string): ReplayCiReport {
       extracted = extractZipBuffer(zipInfo.bytes, limits);
     } catch (err: unknown) {
       const code = err instanceof ZipExtractError ? err.code : "zip_extract_failed";
-      checks.push({
+      recordContentProblem({
         id: "archive_contents",
         status: "invalid",
         reason: code,
         sources: [{ file: zipInfo.relPath, sha256: zipInfo.sha256 }],
       });
-      return makeReport(runIdStr, checks);
+      continue;
     }
 
     if (extracted.entries.length !== 1) {
-      checks.push({
+      recordContentProblem({
         id: "archive_contents",
         status: "invalid",
         reason: "archive_entry_count_invalid",
         sources: [{ file: zipInfo.relPath, sha256: zipInfo.sha256 }],
       });
-      return makeReport(runIdStr, checks);
+      continue;
     }
 
     const entry = extracted.entries[0]!;
     const entrySha = sha256Hex(entry.bytes);
     if (entry.path !== expected.path) {
-      checks.push({
+      recordContentProblem({
         id: "archive_contents",
         status: "mismatch",
         reason: "archive_entry_path_mismatch",
@@ -717,10 +746,10 @@ export function replayCiPackage(dirPath: string): ReplayCiReport {
           { file: zipInfo.relPath, entry: entry.path, sha256: entrySha },
         ],
       });
-      return makeReport(runIdStr, checks);
+      continue;
     }
     if (BigInt(entry.bytes.byteLength) !== expected.size) {
-      checks.push({
+      recordContentProblem({
         id: "archive_contents",
         status: "mismatch",
         reason: "archive_entry_size_mismatch",
@@ -729,10 +758,10 @@ export function replayCiPackage(dirPath: string): ReplayCiReport {
           { file: zipInfo.relPath, entry: entry.path, sha256: entrySha },
         ],
       });
-      return makeReport(runIdStr, checks);
+      continue;
     }
     if (entrySha !== expected.sha256) {
-      checks.push({
+      recordContentProblem({
         id: "archive_contents",
         status: "mismatch",
         reason: "archive_entry_digest_mismatch",
@@ -741,17 +770,19 @@ export function replayCiPackage(dirPath: string): ReplayCiReport {
           { file: zipInfo.relPath, entry: entry.path, sha256: entrySha },
         ],
       });
-      return makeReport(runIdStr, checks);
+      continue;
     }
     contentSources.push({ file: zipInfo.relPath, entry: entry.path, sha256: entrySha });
   }
 
-  checks.push({
-    id: "archive_contents",
-    status: "consistent",
-    reason: "ok",
-    sources: contentSources,
-  });
+  checks.push(
+    contentProblem ?? {
+      id: "archive_contents",
+      status: "consistent",
+      reason: "ok",
+      sources: contentSources,
+    },
+  );
 
   return makeReport(runIdStr, checks);
 }

@@ -9,10 +9,78 @@ export type SafeDirCheck =
   | { readonly ok: true }
   | { readonly ok: false; readonly kind: "missing" | "invalid"; readonly reason: string };
 
+function checkNoSymlinkComponents(dirPath: string, label: string): SafeDirCheck {
+  const isAbs = dirPath.startsWith("/");
+  const rawParts = dirPath.split("/");
+  const parts: string[] = [];
+  for (const part of rawParts) {
+    if (part === "" || part === ".") {
+      continue;
+    }
+    parts.push(part);
+  }
+  if (parts.length === 0) {
+    return { ok: true };
+  }
+
+  let current = isAbs ? "/" : "";
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    current = isAbs ? (current === "/" ? `/${part}` : `${current}/${part}`) : current === "" ? part : `${current}/${part}`;
+    if (part === "..") {
+      continue;
+    }
+    let st;
+    try {
+      st = lstatSync(current);
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") {
+        return { ok: false, kind: "missing", reason: `${label}_missing` };
+      }
+      return { ok: false, kind: "invalid", reason: `${label}_unreadable` };
+    }
+    if (st.isSymbolicLink()) {
+      // On macOS, /tmp, /var, and /etc are OS-level symlinks into /private/*.
+      const isDarwinSystemAlias =
+        process.platform === "darwin" &&
+        isAbs &&
+        i === 0 &&
+        (part === "tmp" || part === "var" || part === "etc");
+      if (!isDarwinSystemAlias) {
+        return { ok: false, kind: "invalid", reason: `${label}_symlink` };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+function stripTrailingSlashAndDot(dirPath: string): string {
+  const isAbs = dirPath.startsWith("/");
+  const rawParts = dirPath.split("/");
+  const parts: string[] = [];
+  for (const part of rawParts) {
+    if (part === "" || part === ".") {
+      continue;
+    }
+    parts.push(part);
+  }
+  if (parts.length === 0) {
+    return isAbs ? "/" : ".";
+  }
+  return isAbs ? `/${parts.join("/")}` : parts.join("/");
+}
+
 export function checkSafeDirectory(dirPath: string, label: string): SafeDirCheck {
+  const componentCheck = checkNoSymlinkComponents(dirPath, label);
+  if (!componentCheck.ok) {
+    return componentCheck;
+  }
+
+  const target = stripTrailingSlashAndDot(dirPath);
   let st;
   try {
-    st = lstatSync(dirPath);
+    st = lstatSync(target);
   } catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     if (code === "ENOENT") {

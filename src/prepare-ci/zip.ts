@@ -269,7 +269,19 @@ export function extractZipBuffer(
     }
     const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
     const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
-    const dataOffset = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const localNameStart = localHeaderOffset + 30;
+    const localNameEnd = localNameStart + localNameLen;
+    if (localNameEnd > buf.length) {
+      throw new ZipExtractError("zip_corrupt", `Local header filename out of bounds for '${normPath}'`);
+    }
+    const localNameBytes = buf.subarray(localNameStart, localNameEnd);
+    if (!localNameBytes.equals(rawNameBytes)) {
+      throw new ZipExtractError(
+        "zip_corrupt",
+        `Local header filename does not match central directory entry '${normPath}'`,
+      );
+    }
+    const dataOffset = localNameEnd + localExtraLen;
     if (dataOffset + compressedSize > buf.length) {
       throw new ZipExtractError("zip_corrupt", `Compressed data out of bounds for '${normPath}'`);
     }

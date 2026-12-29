@@ -724,3 +724,97 @@ test("case 30: missing final-run.json -> incomplete", () => {
     assert.equal(findCheck(report, "final_run").status, "skipped");
   });
 });
+
+test("B13.67-1: symlink package root rejected for link, link/, and link/., ordinary dir with trailing slash allowed", () => {
+  withTempDir((base) => {
+    const real = join(base, "input");
+    mkdirSync(real);
+    createSamplePackage(real);
+    const link = join(base, "link");
+    symlinkSync(real, link, "dir");
+
+    for (const suffix of ["", "/", "/."]) {
+      const report = assertReportShape(runReplayCi([`${link}${suffix}`]), "invalid", 3, real);
+      assert.equal(findCheck(report, "package_root").status, "invalid", `suffix='${suffix}'`);
+      assert.equal(findCheck(report, "package_root").reason, "package_root_symlink", `suffix='${suffix}'`);
+    }
+
+    const okSlash = assertReportShape(runReplayCi([`${real}/`]), "consistent", 0, real);
+    assert.equal(findCheck(okSlash, "package_root").status, "consistent");
+  });
+});
+
+test("B13.67-2: mismatched local vs central header filename in ZIP -> invalid", () => {
+  withTempDir((dir) => {
+    const orig = buildZip([{ name: "rows.txt", data: RAW_BYTES }]);
+    const idx = orig.indexOf(Buffer.from("rows.txt"));
+    assert.ok(idx > 0);
+    const tampered = Buffer.from(orig);
+    Buffer.from("file.txt").copy(tampered, idx);
+    createSamplePackage(dir, { zip102: tampered });
+
+    const report = assertReportShape(runReplayCi([dir]), "invalid", 3, dir);
+    assert.equal(findCheck(report, "archive_digests").status, "consistent");
+    assert.equal(findCheck(report, "archive_contents").status, "invalid");
+    assert.equal(findCheck(report, "archive_contents").reason, "zip_corrupt");
+  });
+});
+
+test("B13.67-3a: missing digest on raw + mismatched digest on build -> mismatch", () => {
+  withTempDir((dir) => {
+    const sample = createSamplePackage(dir, {
+      mutateCapture(c) {
+        c.artifacts[1].digest = null;
+      },
+    });
+    writeRaw(dir, "archives/101.zip", Buffer.concat([sample.zip101, Buffer.from("!")]));
+
+    const report = assertReportShape(runReplayCi([dir]), "mismatch", 1, dir);
+    assert.equal(findCheck(report, "archive_digests").status, "mismatch");
+    assert.equal(findCheck(report, "archive_digests").reason, "archive_digest_mismatch");
+    assert.equal(findCheck(report, "archive_contents").status, "skipped");
+  });
+});
+
+test("B13.67-3b: incomplete capture with failed completed measure job -> mismatch", () => {
+  withTempDir((dir) => {
+    createSamplePackage(dir, {
+      mutateCapture(c) {
+        c.complete = false;
+        c.jobs[0].conclusion = "failure";
+      },
+    });
+
+    const report = assertReportShape(runReplayCi([dir]), "mismatch", 1, dir);
+    assert.equal(findCheck(report, "capture_jobs").status, "mismatch");
+    assert.equal(findCheck(report, "capture_jobs").reason, "job_not_succeeded");
+  });
+});
+
+test("B13.67-3c: incomplete artifact list with foreign run_id on present artifact -> mismatch", () => {
+  withTempDir((dir) => {
+    createSamplePackage(dir, {
+      mutateCapture(c) {
+        c.artifacts_total = 3;
+        c.artifacts[1].run_id = 100;
+      },
+    });
+
+    const report = assertReportShape(runReplayCi([dir]), "mismatch", 1, dir);
+    assert.equal(findCheck(report, "capture_artifacts").status, "mismatch");
+    assert.equal(findCheck(report, "capture_artifacts").reason, "artifact_run_id_mismatch");
+  });
+});
+
+test("B13.67-3d: build wrong size (mismatch) + raw corrupt ZIP (invalid) -> invalid", () => {
+  withTempDir((dir) => {
+    const badBuildZip = buildZip([{ name: "build.json", data: Buffer.from("wrong") }]);
+    const corruptRawZip = Buffer.from("not zip");
+    createSamplePackage(dir, { zip101: badBuildZip, zip102: corruptRawZip });
+
+    const report = assertReportShape(runReplayCi([dir]), "invalid", 3, dir);
+    assert.equal(findCheck(report, "archive_digests").status, "consistent");
+    assert.equal(findCheck(report, "archive_contents").status, "invalid");
+    assert.equal(findCheck(report, "archive_contents").reason, "zip_corrupt");
+  });
+});

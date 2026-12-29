@@ -818,3 +818,49 @@ test("B13.67-3d: build wrong size (mismatch) + raw corrupt ZIP (invalid) -> inva
     assert.equal(findCheck(report, "archive_contents").reason, "zip_corrupt");
   });
 });
+
+test("B13.68: paired unchanged/changed build ZIP with partial capture, expired raw, and null raw digest", () => {
+  const variants = [
+    {
+      name: "partial",
+      mutate(c) {
+        c.complete = false;
+      },
+      origReason: "ok",
+    },
+    {
+      name: "expired_raw",
+      mutate(c) {
+        c.artifacts[1].expired = true;
+      },
+      origReason: "ok",
+    },
+    {
+      name: "null_raw",
+      mutate(c) {
+        c.artifacts[1].digest = null;
+      },
+      origReason: "artifact_digest_missing",
+    },
+  ];
+
+  for (const v of variants) {
+    withTempDir((dir) => {
+      createSamplePackage(dir, { mutateCapture: v.mutate });
+      const r = assertReportShape(runReplayCi([dir]), "incomplete", 2, dir);
+      assert.equal(findCheck(r, "archive_digests").reason, v.origReason, `${v.name}:original`);
+      assert.equal(findCheck(r, "archive_contents").status, "skipped", `${v.name}:original`);
+    });
+
+    withTempDir((dir) => {
+      const sample = createSamplePackage(dir, { mutateCapture: v.mutate });
+      writeRaw(dir, "archives/101.zip", Buffer.concat([sample.zip101, Buffer.from("!")]));
+      const r = assertReportShape(runReplayCi([dir]), "mismatch", 1, dir);
+      const digestCheck = findCheck(r, "archive_digests");
+      assert.equal(digestCheck.status, "mismatch", `${v.name}:changed`);
+      assert.equal(digestCheck.reason, "archive_digest_mismatch", `${v.name}:changed`);
+      assert.ok(digestCheck.sources.some((s) => s.file === "archives/101.zip"), `${v.name}:changed source`);
+      assert.equal(findCheck(r, "archive_contents").status, "skipped", `${v.name}:changed`);
+    });
+  }
+});

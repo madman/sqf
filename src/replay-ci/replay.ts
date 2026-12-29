@@ -255,9 +255,15 @@ function checkArtifacts(
   }
 
   if (incomplete) {
+    const buildArt = foundByRole.build;
+    const rawArt = foundByRole.raw;
+    const matched: MatchedArtifacts | null =
+      buildArt !== undefined && rawArt !== undefined
+        ? { byRole: { build: buildArt, raw: rawArt } }
+        : null;
     return {
       check: { id: "capture_artifacts", status: "incomplete", reason: "artifacts_incomplete", sources: src },
-      matched: null,
+      matched,
     };
   }
   if (capture.artifacts_total !== 2n || capture.artifacts.length !== 2) {
@@ -279,7 +285,7 @@ function checkArtifacts(
   if (buildArt.expired || rawArt.expired) {
     return {
       check: { id: "capture_artifacts", status: "incomplete", reason: "artifact_expired", sources: src },
-      matched: null,
+      matched: { byRole: { build: buildArt, raw: rawArt } },
     };
   }
 
@@ -684,6 +690,13 @@ export function replayCiPackage(dirPath: string): ReplayCiReport {
       { file: zipBuffers.get("raw")!.relPath, sha256: zipBuffers.get("raw")!.sha256 },
     ],
   });
+
+  // Never open ZIP contents unless capture_artifacts is also consistent (complete and non-expired).
+  const artifactsCheck = checks.find((c) => c.id === "capture_artifacts");
+  if (artifactsCheck === undefined || artifactsCheck.status !== "consistent") {
+    checks.push(skipped("archive_contents", "artifacts_not_consistent"));
+    return makeReport(runIdStr, checks);
+  }
 
   // 10. archive_contents (in-memory only, strict limits; evaluate BOTH archives independently)
   const expectedByRole = new Map<ArtifactRole, ExpectedArtifact>();

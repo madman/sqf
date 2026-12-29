@@ -190,7 +190,7 @@ function checkJobs(
 }
 
 interface MatchedArtifacts {
-  readonly byRole: Readonly<Record<ArtifactRole, ReplayArtifact>>;
+  readonly byRole: Readonly<Partial<Record<ArtifactRole, ReplayArtifact>>>;
 }
 
 function checkArtifacts(
@@ -255,12 +255,7 @@ function checkArtifacts(
   }
 
   if (incomplete) {
-    const buildArt = foundByRole.build;
-    const rawArt = foundByRole.raw;
-    const matched: MatchedArtifacts | null =
-      buildArt !== undefined && rawArt !== undefined
-        ? { byRole: { build: buildArt, raw: rawArt } }
-        : null;
+    const matched = capture.artifacts.length ? { byRole: foundByRole } : null;
     return {
       check: { id: "capture_artifacts", status: "incomplete", reason: "artifacts_incomplete", sources: src },
       matched,
@@ -588,10 +583,9 @@ export function replayCiPackage(dirPath: string): ReplayCiReport {
     return makeReport(runIdStr, checks);
   }
 
-  const expectedZipNames = new Set<string>([
-    `${matchedArtifacts.byRole.build.id.toString(10)}.zip`,
-    `${matchedArtifacts.byRole.raw.id.toString(10)}.zip`,
-  ]);
+  const expectedZipNames = new Set(
+    Object.values(matchedArtifacts.byRole).map(art => String(art.id) + ".zip"),
+  );
   for (const entry of listing.entries) {
     if (entry.isSymbolicLink) {
       checks.push({
@@ -613,7 +607,7 @@ export function replayCiPackage(dirPath: string): ReplayCiReport {
       checks.push(skipped("archive_contents", "archive_digests_failed"));
       return makeReport(runIdStr, checks);
     }
-    if (!expectedZipNames.has(entry.name)) {
+    if (expectedZipNames.size === 2 && !expectedZipNames.has(entry.name)) {
       checks.push({
         id: "archive_digests",
         status: "mismatch",
@@ -639,6 +633,16 @@ export function replayCiPackage(dirPath: string): ReplayCiReport {
 
   for (const role of rolesOrdered) {
     const art = matchedArtifacts.byRole[role];
+    if (art === undefined) {
+      // The other role can still have an independently checkable digest.
+      recordDigestProblem({
+        id: "archive_digests",
+        status: "incomplete",
+        reason: "artifact_record_missing",
+        sources: [{ file: "capture.json", pointer: "/artifacts", sha256: captureSha }],
+      });
+      continue;
+    }
     if (art.digest === null) {
       recordDigestProblem({
         id: "archive_digests",

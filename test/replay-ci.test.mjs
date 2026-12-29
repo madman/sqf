@@ -462,7 +462,7 @@ test("case 11: complete=false with one artifact missing -> incomplete", () => {
     });
     const report = assertReportShape(runReplayCi([dir]), "incomplete", 2, dir);
     assert.equal(findCheck(report, "capture_artifacts").status, "incomplete");
-    assert.equal(findCheck(report, "archive_digests").status, "skipped");
+    assert.equal(findCheck(report, "archive_digests").status, "incomplete");
   });
 });
 
@@ -862,5 +862,31 @@ test("B13.68: paired unchanged/changed build ZIP with partial capture, expired r
       assert.ok(digestCheck.sources.some((s) => s.file === "archives/101.zip"), `${v.name}:changed source`);
       assert.equal(findCheck(r, "archive_contents").status, "skipped", `${v.name}:changed`);
     });
+  }
+});
+
+test("B13.69: check the available ZIP even when its peer record is missing", () => {
+  for (const id of [101, 102]) {
+    for (const changed of [false, true]) {
+      withTempDir((dir) => {
+        const sample = createSamplePackage(dir, {
+          omitZip101: id !== 101,
+          omitZip102: id !== 102,
+          mutateCapture(c) {
+            c.complete = false;
+            c.artifacts = [c.artifacts[id - 101]];
+          },
+        });
+        const path = 'archives/' + id + '.zip';
+        const zip = id === 101 ? sample.zip101 : sample.zip102;
+        if (changed) writeRaw(dir, path, Buffer.concat([zip, Buffer.from("!")]));
+        const report = assertReportShape(runReplayCi([dir]), changed ? "mismatch" : "incomplete", changed ? 1 : 2, dir);
+        assert.equal(findCheck(report, "capture_artifacts").status, "incomplete");
+        const check = findCheck(report, "archive_digests");
+        assert.equal(check.reason, changed ? "archive_digest_mismatch" : "artifact_record_missing");
+        if (changed) assert.ok(check.sources.some(s => s.file === path));
+        assert.equal(findCheck(report, "archive_contents").status, "skipped");
+      });
+    }
   }
 });

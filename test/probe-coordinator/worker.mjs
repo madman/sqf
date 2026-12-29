@@ -6,9 +6,7 @@ import {
   createPublisherReceiver,
 } from "../../dist/publisher-receiver/index.js";
 import {
-  computeTrialBindingKey,
   harnessSubmitTrial,
-  issueInProcessPermit,
   recoverTrial,
   startTrial,
 } from "../../dist/publisher-receiver/probe/coordinator.js";
@@ -133,12 +131,9 @@ function makeSignedSubmitInput() {
 
 let result;
 if (mode === "start") {
-  const bindingKey = computeTrialBindingKey(cfg.identity);
-  const permit = usePipeFd
-    ? { pipeFd: 3 }
-    : cfg.issuePermit
-      ? issueInProcessPermit(trialDir, bindingKey)
-      : { pipeFd: undefined };
+  // Never reconstruct or reissue a start permit from config files on disk.
+  // A child worker may only consume an external one-shot permit via pipe FD 3.
+  const permit = { pipeFd: usePipeFd ? 3 : undefined };
   result = startTrial({
     trialDir,
     expectations: cfg.expectations,

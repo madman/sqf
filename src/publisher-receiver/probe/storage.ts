@@ -142,23 +142,47 @@ export function initLockDb(lockPath: string): void {
   }
 }
 
+function isSqliteBusyError(err: unknown): boolean {
+  if (err === null || typeof err !== "object") {
+    return false;
+  }
+  const obj = err as { errcode?: number; message?: string };
+  if (obj.errcode === 5 || obj.errcode === 6) {
+    return true;
+  }
+  if (
+    typeof obj.message === "string" &&
+    (obj.message.includes("SQLITE_BUSY") ||
+      obj.message.includes("database is locked") ||
+      obj.message.includes("database table is locked"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export type TrialLockResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly reason: "MISSING_LOCK" | "LOCK_BUSY" | "LOCK_ERROR" };
+
 /**
  * Runs `fn` while holding an exclusive OS-level SQLite BEGIN IMMEDIATE lock
  * on an EXISTING lock DB. Automatically released by the OS on SIGKILL.
- * Returns null if the lock DB is missing or not a regular file.
+ * Distinguishes LOCK_BUSY from MISSING_LOCK / LOCK_ERROR so callers never
+ * corrupt an active sibling operation with a spurious STOP latch.
  */
 export function withExistingTrialLock<T>(
   lockPath: string,
   busyTimeoutMs: number,
   fn: () => T,
-): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: "MISSING_LOCK" | "LOCK_ERROR" } {
+): TrialLockResult<T> {
   if (!isRegularFileNoSymlink(lockPath)) {
     return { ok: false, reason: "MISSING_LOCK" };
   }
   const db = new DatabaseSync(lockPath);
   let locked = false;
   try {
-    const timeout = Math.max(1, Math.min(30000, Math.trunc(busyTimeoutMs)));
+    const timeout = Math.max(0, Math.min(30000, Math.trunc(busyTimeoutMs)));
     db.exec(`PRAGMA busy_timeout = ${timeout};`);
     db.exec("BEGIN IMMEDIATE;");
     locked = true;
@@ -166,13 +190,56 @@ export function withExistingTrialLock<T>(
     db.exec("COMMIT;");
     locked = false;
     return { ok: true, value };
-  } catch {
+  } catch (err: unknown) {
     if (locked) {
       try {
         db.exec("ROLLBACK;");
       } catch {
         // ignore rollback error
       }
+    }
+    if (isSqliteBusyError(err)) {
+      return { ok: false, reason: "LOCK_BUSY" };
+    }
+    return { ok: false, reason: "LOCK_ERROR" };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Async variant of withExistingTrialLock that holds the exclusive SQLite
+ * BEGIN IMMEDIATE lock across an async critical section (e.g. submit + confirm).
+ */
+export async function withExistingTrialLockAsync<T>(
+  lockPath: string,
+  busyTimeoutMs: number,
+  fn: () => Promise<T>,
+): Promise<TrialLockResult<T>> {
+  if (!isRegularFileNoSymlink(lockPath)) {
+    return { ok: false, reason: "MISSING_LOCK" };
+  }
+  const db = new DatabaseSync(lockPath);
+  let locked = false;
+  try {
+    const timeout = Math.max(0, Math.min(30000, Math.trunc(busyTimeoutMs)));
+    db.exec(`PRAGMA busy_timeout = ${timeout};`);
+    db.exec("BEGIN IMMEDIATE;");
+    locked = true;
+    const value = await fn();
+    db.exec("COMMIT;");
+    locked = false;
+    return { ok: true, value };
+  } catch (err: unknown) {
+    if (locked) {
+      try {
+        db.exec("ROLLBACK;");
+      } catch {
+        // ignore rollback error
+      }
+    }
+    if (isSqliteBusyError(err)) {
+      return { ok: false, reason: "LOCK_BUSY" };
     }
     return { ok: false, reason: "LOCK_ERROR" };
   } finally {
@@ -351,15 +418,46 @@ export interface BridgeTakeResult {
   }[];
 }
 
+export interface ExpectedBridgeBinding {
+  readonly request_id: string;
+  readonly plan_sha256: string;
+  readonly repository_id: string;
+  readonly run_id: string;
+  readonly attempt: string;
+  readonly job_id: string;
+  readonly check_run_id: string;
+  readonly packet_sha256: string;
+  readonly key_pin: string;
+}
+
+function bindingMatchesExpected(parsed: unknown, expected: ExpectedBridgeBinding): boolean {
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return false;
+  }
+  const b = parsed as Record<string, unknown>;
+  return (
+    b.request_id === expected.request_id &&
+    b.plan_sha256 === expected.plan_sha256 &&
+    b.repository_id === expected.repository_id &&
+    b.run_id === expected.run_id &&
+    b.attempt === expected.attempt &&
+    b.job_id === expected.job_id &&
+    b.check_run_id === expected.check_run_id &&
+    b.packet_sha256 === expected.packet_sha256 &&
+    b.key_pin === expected.key_pin
+  );
+}
+
 /**
  * Transitions the single bridge row from BOUND -> TAKEN under BEGIN IMMEDIATE.
- * Enforces cardinality === 1, history_valid === 1, monotonic tick, and exact
- * rowcount === 1 on the conditional UPDATE.
+ * Enforces cardinality === 1, history_valid === 1, monotonic tick, exact
+ * expected binding match (when supplied), and rowcount === 1 on UPDATE.
  */
 export function takeBridgeRow(
   bridgePath: string,
   nowMs: number,
   busyTimeoutMs = 5000,
+  expectedBinding?: ExpectedBridgeBinding,
 ): BridgeTakeResult {
   if (!isRegularFileNoSymlink(bridgePath)) {
     return { ok: false, reason: "STOP_BINDING", history_valid: false, updated_rows: 0, rows: [] };
@@ -420,6 +518,12 @@ export function takeBridgeRow(
       return { ok: false, reason: "STOP_INVALID", history_valid: false, updated_rows: 0, rows: [] };
     }
 
+    if (expectedBinding && !bindingMatchesExpected(parsedBinding, expectedBinding)) {
+      db.exec("ROLLBACK;");
+      inTx = false;
+      return { ok: false, reason: "STOP_BINDING", history_valid: true, updated_rows: 0, rows: [] };
+    }
+
     const res = db
       .prepare(
         `UPDATE trial SET state = 'TAKEN', tick = ?
@@ -455,5 +559,53 @@ export function takeBridgeRow(
     return { ok: false, reason: "STOP_INVALID", history_valid: false, updated_rows: 0, rows: [] };
   } finally {
     db.close();
+  }
+}
+
+/**
+ * Strictly read-only inspection of an existing bridge DB during recovery.
+ * Never creates a missing file. Verifies exactly one row, TAKEN state,
+ * history_valid === 1, and exact expected binding match.
+ */
+export function verifyExistingBridgeTaken(
+  bridgePath: string,
+  expectedBinding: ExpectedBridgeBinding,
+  busyTimeoutMs = 5000,
+): { readonly ok: true } | { readonly ok: false; readonly reason: "STOP_BINDING" | "STOP_INVALID" } {
+  if (!isRegularFileNoSymlink(bridgePath)) {
+    return { ok: false, reason: "STOP_INVALID" };
+  }
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(bridgePath, { readOnly: true });
+    const timeout = Math.max(0, Math.min(30000, Math.trunc(busyTimeoutMs)));
+    db.exec(`PRAGMA busy_timeout = ${timeout};`);
+    const records = db
+      .prepare("SELECT binding_json, state, tick, history_valid FROM trial LIMIT 2")
+      .all() as unknown as {
+      binding_json: string;
+      state: string;
+      tick: number;
+      history_valid: number;
+    }[];
+    if (records.length !== 1) {
+      return { ok: false, reason: "STOP_BINDING" };
+    }
+    const row = records[0]!;
+    if (row.history_valid !== 1 || row.state !== "TAKEN") {
+      return { ok: false, reason: "STOP_BINDING" };
+    }
+    if (typeof row.tick !== "number" || !Number.isSafeInteger(row.tick) || row.tick < 0) {
+      return { ok: false, reason: "STOP_INVALID" };
+    }
+    const parsedBinding: unknown = JSON.parse(row.binding_json);
+    if (!bindingMatchesExpected(parsedBinding, expectedBinding)) {
+      return { ok: false, reason: "STOP_BINDING" };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: "STOP_INVALID" };
+  } finally {
+    db?.close();
   }
 }

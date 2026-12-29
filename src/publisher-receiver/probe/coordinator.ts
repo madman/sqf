@@ -19,9 +19,13 @@ import {
   readAndValidateJournal,
   removeCheckingMarker,
   takeBridgeRow,
+  verifyExistingBridgeTaken,
   withExistingTrialLock,
+  withExistingTrialLockAsync,
+  type ExpectedBridgeBinding,
   type IoFaultHooks,
 } from "./storage.js";
+import { parseStrictDecimalJson } from "./strict-json.js";
 import {
   CONTRACT_VERSION,
   type CoordinatorOutcome,
@@ -34,6 +38,10 @@ import {
   type VerifiedTrialArtifact,
 } from "./types.js";
 
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const DECIMAL_ID_RE = /^[1-9][0-9]*$/;
+const BIND_DEADLINE_MS = 90000;
+
 function sha256Hex(data: Uint8Array | string): string {
   return createHash("sha256").update(data).digest("hex");
 }
@@ -42,10 +50,31 @@ function isSafeInt(v: unknown): v is number {
   return typeof v === "number" && Number.isSafeInteger(v);
 }
 
+function isHex64(v: unknown): v is string {
+  return typeof v === "string" && HEX64_RE.test(v);
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function parseExactSafeInt(v: unknown): number | null {
+  if (typeof v === "number") {
+    return Number.isSafeInteger(v) ? v : null;
+  }
+  if (typeof v === "string" && /^-?(?:0|[1-9][0-9]*)$/.test(v)) {
+    const n = Number(v);
+    if (Number.isSafeInteger(n) && String(n) === v) {
+      return n;
+    }
+  }
+  return null;
+}
+
 /**
  * Deterministic canonical binding key covering repository, request, run,
- * attempt, plan wire hash, and packet hash. Uses exact strings so IDs above
- * 2^53 never lose precision.
+ * attempt, plan wire hash, packet hash, job_id, and check_run_id.
+ * Uses exact strings so IDs above 2^53 never lose precision.
  */
 export function computeTrialBindingKey(identity: TrialIdentity): string {
   return JSON.stringify([
@@ -125,16 +154,30 @@ export function issueInProcessPermit(trialDir: string, bindingKey: string): InPr
   };
 }
 
+export interface VerifiedBoundaryProjection {
+  readonly planBytes: Uint8Array;
+  readonly manifestBytes: Uint8Array;
+  readonly challenge: string;
+  readonly start_s: number;
+  readonly end_s: number;
+  readonly binding: ExpectedBridgeBinding;
+}
+
+export type BoundaryVerificationResult =
+  | { readonly ok: true; readonly verified: VerifiedBoundaryProjection }
+  | { readonly ok: false; readonly reason: string };
+
 /**
  * Execution-boundary verification: requires plan_wire_sha256 (rejects
- * synthetic_placeholder for actual receiver writes) and independently hashes
- * plan, manifest, and packet bytes against trusted controller expectations.
+ * synthetic_placeholder for actual receiver writes), independently hashes
+ * plan/manifest/packet bytes, and decodes plan & packet JSON to verify every
+ * single field matches artifact, expectations, and canonical attempt === "1".
  */
 export function verifyExecutionBoundary(
   artifact: VerifiedTrialArtifact,
   expectations: ProbeExpectations,
   expectedManifestSha256: string,
-): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+): BoundaryVerificationResult {
   if (expectations.plan_sha256_kind !== "plan_wire_sha256") {
     return { ok: false, reason: "STOP_PLAN_HASH_KIND" };
   }
@@ -153,55 +196,243 @@ export function verifyExecutionBoundary(
   if (artifact.key_pin !== expectations.key_pin) {
     return { ok: false, reason: "STOP_KEY" };
   }
-  return { ok: true };
+  if (artifact.binding.attempt !== "1") {
+    return { ok: false, reason: "STOP_ATTEMPT" };
+  }
+  if (
+    artifact.binding.request_id !== expectations.request_id ||
+    artifact.binding.plan_sha256 !== expectations.plan_sha256 ||
+    artifact.binding.repository_id !== expectations.repository_id
+  ) {
+    return { ok: false, reason: "STOP_BINDING" };
+  }
+
+  // Strictly decode plan and packet bytes and cross-check all fields.
+  let planObj: unknown;
+  let packetObj: unknown;
+  try {
+    planObj = parseStrictDecimalJson(Buffer.from(artifact.planBytes).toString("utf8"));
+    packetObj = parseStrictDecimalJson(Buffer.from(artifact.packetBytes).toString("utf8"));
+  } catch {
+    return { ok: false, reason: "STOP_INVALID" };
+  }
+  if (!isPlainObject(planObj) || !isPlainObject(packetObj)) {
+    return { ok: false, reason: "STOP_INVALID" };
+  }
+  if (
+    planObj.request_id !== expectations.request_id ||
+    planObj.repository_id !== expectations.repository_id ||
+    planObj.repository_owner_id !== expectations.owner_id ||
+    planObj.workflow_id !== expectations.workflow_id ||
+    planObj.manifest_sha256 !== expectedManifestSha256 ||
+    planObj.challenge_sha256 !== sha256Hex(artifact.challenge)
+  ) {
+    return { ok: false, reason: "STOP_BINDING" };
+  }
+
+  const packetStart = parseExactSafeInt(packetObj.start);
+  const packetEnd = parseExactSafeInt(packetObj.end);
+  if (
+    packetStart === null ||
+    packetEnd === null ||
+    packetStart !== artifact.start_s ||
+    packetEnd !== artifact.end_s ||
+    packetStart >= packetEnd
+  ) {
+    return { ok: false, reason: "STOP_TIME" };
+  }
+  if (isSafeInt(expectations.close_ms)) {
+    const pinnedCloseS = Math.floor(expectations.close_ms / 1000);
+    if (packetEnd !== pinnedCloseS) {
+      return { ok: false, reason: "STOP_TIME" };
+    }
+  }
+  if (
+    packetObj.plan_sha256 !== expectations.plan_sha256 ||
+    packetObj.run_id !== artifact.binding.run_id ||
+    String(packetObj.attempt) !== artifact.binding.attempt ||
+    packetObj.job_id !== artifact.binding.job_id ||
+    packetObj.check_run_id !== artifact.binding.check_run_id
+  ) {
+    return { ok: false, reason: "STOP_BINDING" };
+  }
+
+  const binding: ExpectedBridgeBinding = Object.freeze({
+    request_id: expectations.request_id,
+    plan_sha256: expectations.plan_sha256,
+    repository_id: expectations.repository_id,
+    run_id: String(packetObj.run_id),
+    attempt: "1",
+    job_id: String(packetObj.job_id),
+    check_run_id: String(packetObj.check_run_id),
+    packet_sha256: expectations.packet_sha256,
+    key_pin: expectations.key_pin,
+  });
+
+  return {
+    ok: true,
+    verified: Object.freeze({
+      planBytes: new Uint8Array(artifact.planBytes),
+      manifestBytes: new Uint8Array(artifact.manifestBytes),
+      challenge: artifact.challenge,
+      start_s: packetStart,
+      end_s: packetEnd,
+      binding,
+    }),
+  };
+}
+
+function validateUploadsStrict(uploads: readonly unknown[]): boolean {
+  if (!Array.isArray(uploads) || uploads.length !== 2) {
+    return false;
+  }
+  const seenRoles = new Set<string>();
+  const seenArtifacts = new Set<string>();
+  for (const item of uploads) {
+    if (!isPlainObject(item)) return false;
+    const role = item.role;
+    const stepId = item.step_id;
+    const artifactId = item.artifact_id;
+    const sha = item.sha256;
+    if (role === "build") {
+      if (stepId !== "upload_build") return false;
+    } else if (role === "raw") {
+      if (stepId !== "upload_raw") return false;
+    } else {
+      return false;
+    }
+    if (seenRoles.has(role)) return false;
+    seenRoles.add(role);
+    if (typeof artifactId !== "string" || !DECIMAL_ID_RE.test(artifactId)) return false;
+    if (seenArtifacts.has(artifactId)) return false;
+    seenArtifacts.add(artifactId);
+    if (!isHex64(sha)) return false;
+  }
+  return seenRoles.size === 2;
 }
 
 function receiptMatchesIdentity(
   reg: {
     readonly registration_id: string;
-    readonly repository_id: string;
-    readonly request_id: string;
-    readonly run_id: string;
-    readonly attempt: string;
+    readonly challenge_sha256: string;
     readonly plan_sha256: string;
     readonly manifest_sha256: string;
+    readonly profile: string;
+    readonly publisher: string;
+    readonly request_id: string;
+    readonly repository_id: string;
+    readonly repository_owner_id: string;
+    readonly workflow_id: string;
+    readonly workflow_ref: string;
+    readonly workflow_oid: string;
+    readonly ref: string;
+    readonly job_key: string;
+    readonly subject_mode: string;
+    readonly fixture_id: string;
+    readonly phase: string;
+    readonly run_id: string;
+    readonly attempt: string;
     readonly jobs: readonly { readonly job_id: string; readonly check_run_id: string; readonly job_key: string; readonly status: string }[];
+    readonly active: boolean;
+    readonly start_ts: number;
+    readonly end_ts: number;
   },
   rcpt: {
     readonly receipt_id: string;
     readonly accepted_at: number;
-    readonly repository_id: string;
+    readonly body_sha256: string;
+    readonly challenge_sha256: string;
+    readonly jti_sha256: string;
+    readonly publisher: string;
+    readonly profile: string;
     readonly request_id: string;
+    readonly repository_id: string;
+    readonly repository_owner_id: string;
+    readonly workflow_id: string;
+    readonly workflow_ref: string;
+    readonly workflow_oid: string;
+    readonly ref: string;
     readonly run_id: string;
     readonly attempt: string;
-    readonly plan_sha256: string;
-    readonly manifest_sha256: string;
+    readonly job_key: string;
     readonly job_id: string;
     readonly check_run_id: string;
-    readonly uploads: readonly { readonly role: string; readonly step_id: string; readonly artifact_id: string; readonly sha256: string }[];
+    readonly phase: string;
+    readonly subject_mode: string;
+    readonly fixture_id: string;
+    readonly plan_sha256: string;
+    readonly manifest_sha256: string;
+    readonly uploads: readonly unknown[];
   },
   identity: TrialIdentity,
   expectedManifestSha256: string,
+  closeS: number,
+  expectedBodySha256?: string,
 ): boolean {
   const job = reg.jobs.length === 1 ? reg.jobs[0] : undefined;
-  return (
-    typeof rcpt.receipt_id === "string" &&
-    rcpt.receipt_id.length > 0 &&
-    isSafeInt(rcpt.accepted_at) &&
-    rcpt.repository_id === identity.repository_id &&
-    rcpt.request_id === identity.request_id &&
-    rcpt.run_id === identity.run_id &&
-    rcpt.attempt === identity.attempt &&
-    rcpt.plan_sha256 === identity.plan_sha256 &&
-    rcpt.manifest_sha256 === expectedManifestSha256 &&
-    reg.manifest_sha256 === expectedManifestSha256 &&
-    rcpt.job_id === identity.job_id &&
-    rcpt.check_run_id === identity.check_run_id &&
-    job !== undefined &&
-    job.job_id === identity.job_id &&
-    job.check_run_id === identity.check_run_id &&
-    rcpt.uploads.length === 2
-  );
+  if (
+    typeof rcpt.receipt_id !== "string" ||
+    rcpt.receipt_id.length === 0 ||
+    !isSafeInt(rcpt.accepted_at) ||
+    !isSafeInt(reg.start_ts) ||
+    !isSafeInt(reg.end_ts) ||
+    reg.active !== true ||
+    reg.end_ts > closeS ||
+    !(reg.start_ts <= rcpt.accepted_at && rcpt.accepted_at < reg.end_ts)
+  ) {
+    return false;
+  }
+  if (
+    !isHex64(rcpt.body_sha256) ||
+    !isHex64(rcpt.challenge_sha256) ||
+    !isHex64(rcpt.jti_sha256) ||
+    !isHex64(rcpt.plan_sha256) ||
+    !isHex64(rcpt.manifest_sha256) ||
+    !isHex64(reg.plan_sha256) ||
+    !isHex64(reg.manifest_sha256) ||
+    !isHex64(reg.challenge_sha256)
+  ) {
+    return false;
+  }
+  if (expectedBodySha256 !== undefined && rcpt.body_sha256 !== expectedBodySha256) {
+    return false;
+  }
+  if (
+    reg.plan_sha256 !== identity.plan_sha256 ||
+    rcpt.plan_sha256 !== identity.plan_sha256 ||
+    reg.manifest_sha256 !== expectedManifestSha256 ||
+    rcpt.manifest_sha256 !== expectedManifestSha256 ||
+    rcpt.challenge_sha256 !== reg.challenge_sha256 ||
+    reg.repository_id !== identity.repository_id ||
+    rcpt.repository_id !== identity.repository_id ||
+    reg.request_id !== identity.request_id ||
+    rcpt.request_id !== identity.request_id ||
+    reg.run_id !== identity.run_id ||
+    rcpt.run_id !== identity.run_id ||
+    reg.attempt !== identity.attempt ||
+    rcpt.attempt !== identity.attempt ||
+    rcpt.repository_owner_id !== reg.repository_owner_id ||
+    rcpt.workflow_id !== reg.workflow_id ||
+    rcpt.workflow_ref !== reg.workflow_ref ||
+    rcpt.workflow_oid !== reg.workflow_oid ||
+    rcpt.ref !== reg.ref ||
+    rcpt.job_key !== reg.job_key ||
+    rcpt.publisher !== reg.publisher ||
+    rcpt.profile !== reg.profile ||
+    rcpt.phase !== reg.phase ||
+    rcpt.subject_mode !== reg.subject_mode ||
+    rcpt.fixture_id !== reg.fixture_id ||
+    rcpt.job_id !== identity.job_id ||
+    rcpt.check_run_id !== identity.check_run_id ||
+    !job ||
+    job.job_id !== identity.job_id ||
+    job.check_run_id !== identity.check_run_id ||
+    job.job_key !== reg.job_key ||
+    job.status !== "in_progress"
+  ) {
+    return false;
+  }
+  return validateUploadsStrict(rcpt.uploads);
 }
 
 function makeOutcome(
@@ -245,9 +476,10 @@ export interface StartTrialOptions {
 
 /**
  * Coordinates a single trial start: consumes one-shot permit, acquires lock,
- * verifies latches/journal/receiver/execution-boundary/bridge/decision, writes
- * INTENT, calls receiver.register AT MOST ONCE, verifies durable registration,
- * and writes REGISTERED. Never calls submit().
+ * verifies latches/journal/receiver/execution-boundary/bridge/deadline/decision,
+ * writes INTENT, calls receiver.register AT MOST ONCE using the immutable
+ * verified projection, verifies durable registration, and writes REGISTERED.
+ * Never calls submit().
  */
 export function startTrial(opts: StartTrialOptions): CoordinatorOutcome {
   const dir = opts.trialDir;
@@ -255,7 +487,7 @@ export function startTrial(opts: StartTrialOptions): CoordinatorOutcome {
     repository_id: opts.expectations.repository_id,
     request_id: opts.expectations.request_id,
     run_id: opts.artifact.binding.run_id,
-    attempt: "1",
+    attempt: opts.artifact.binding.attempt,
     plan_sha256: opts.expectations.plan_sha256,
     packet_sha256: opts.expectations.packet_sha256,
     job_id: opts.artifact.binding.job_id,
@@ -323,7 +555,7 @@ export function startTrial(opts: StartTrialOptions): CoordinatorOutcome {
           return makeOutcome("STOP", [latched]);
         }
 
-        // Execution boundary: require plan_wire_sha256 and exact bytes.
+        // Execution boundary: require plan_wire_sha256, exact bytes, AND decoded field match.
         const boundary = verifyExecutionBoundary(
           opts.artifact,
           opts.expectations,
@@ -333,10 +565,17 @@ export function startTrial(opts: StartTrialOptions): CoordinatorOutcome {
           const latched = freezeTrial(dir, boundary.reason, opts.ioHooks);
           return makeOutcome("STOP", [latched]);
         }
+        const verified = boundary.verified;
 
-        // If a reader snapshot is supplied, verify it BEFORE mutating the bridge row
-        // so WAIT never consumes the bridge transition.
+        // If a reader snapshot is supplied, verify it AND enforce the 90000 ms
+        // bind deadline at issuance time BEFORE mutating the bridge row.
         if (opts.reader !== undefined) {
+          if (isPlainObject(opts.reader) && isSafeInt(opts.reader.bind_start_ms)) {
+            if (nowMs < opts.reader.bind_start_ms || nowMs - opts.reader.bind_start_ms >= BIND_DEADLINE_MS) {
+              const latched = freezeTrial(dir, "STOP_DEADLINE", opts.ioHooks);
+              return makeOutcome("STOP", [latched]);
+            }
+          }
           const preReader = evaluateGitHubReaderSnapshot(
             opts.reader,
             opts.expectations as unknown as Record<string, unknown>,
@@ -351,8 +590,13 @@ export function startTrial(opts: StartTrialOptions): CoordinatorOutcome {
           }
         }
 
-        // Single-row conditional bridge transition BOUND -> TAKEN.
-        const bridgeRes = takeBridgeRow(join(dir, BRIDGE_FILE), nowMs, opts.busyTimeoutMs ?? 5000);
+        // Single-row conditional bridge transition BOUND -> TAKEN with exact binding match.
+        const bridgeRes = takeBridgeRow(
+          join(dir, BRIDGE_FILE),
+          nowMs,
+          opts.busyTimeoutMs ?? 5000,
+          verified.binding,
+        );
         if (!bridgeRes.ok) {
           const latched = freezeTrial(dir, bridgeRes.reason, opts.ioHooks);
           return makeOutcome("STOP", [latched]);
@@ -391,6 +635,21 @@ export function startTrial(opts: StartTrialOptions): CoordinatorOutcome {
           return makeOutcome("STOP", [latched]);
         }
 
+        // Cross-check decision.binding against verified projection (immutable).
+        const dbind = decision.binding;
+        if (
+          dbind.request_id !== verified.binding.request_id ||
+          dbind.plan_sha256 !== verified.binding.plan_sha256 ||
+          dbind.repository_id !== verified.binding.repository_id ||
+          dbind.run_id !== verified.binding.run_id ||
+          dbind.attempt !== verified.binding.attempt ||
+          dbind.job_id !== verified.binding.job_id ||
+          dbind.check_run_id !== verified.binding.check_run_id
+        ) {
+          const latched = freezeTrial(dir, "STOP_BINDING", opts.ioHooks);
+          return makeOutcome("STOP", [latched]);
+        }
+
         opts.onFault?.("before_intent");
 
         // Append INTENT durably BEFORE calling register().
@@ -405,28 +664,28 @@ export function startTrial(opts: StartTrialOptions): CoordinatorOutcome {
 
         opts.onFault?.("after_intent");
 
-        // Call receiver.register AT MOST ONCE.
+        // Call receiver.register AT MOST ONCE using ONLY the immutable verified projection.
         const rx = opts.openReceiver(rxPath);
         let regResult;
         try {
           registerCalls = 1;
           const regInput: RegistrationInput = {
-            plan: opts.artifact.planBytes,
-            challenge: opts.artifact.challenge,
-            run_id: identity.run_id,
-            attempt: identity.attempt,
+            plan: verified.planBytes,
+            challenge: verified.challenge,
+            run_id: dbind.run_id,
+            attempt: dbind.attempt,
             jobs: [
               {
-                job_id: identity.job_id,
-                check_run_id: identity.check_run_id,
+                job_id: dbind.job_id,
+                check_run_id: dbind.check_run_id,
                 job_key: opts.expectations.job_name ?? "measure",
                 status: "in_progress",
               },
             ],
             active: true,
-            start: opts.artifact.start_s,
-            end: opts.artifact.end_s,
-            manifestBytes: opts.artifact.manifestBytes,
+            start: verified.start_s,
+            end: verified.end_s,
+            manifestBytes: verified.manifestBytes,
           };
           regResult = rx.register(regInput);
         } finally {
@@ -449,15 +708,17 @@ export function startTrial(opts: StartTrialOptions): CoordinatorOutcome {
           postState.receiptCount !== 0 ||
           !postState.registration ||
           postState.registration.registration_id !== regResult.registration_id ||
-          postState.registration.repository_id !== identity.repository_id ||
-          postState.registration.request_id !== identity.request_id ||
-          postState.registration.run_id !== identity.run_id ||
-          postState.registration.attempt !== identity.attempt ||
-          postState.registration.plan_sha256 !== identity.plan_sha256 ||
+          postState.registration.repository_id !== dbind.repository_id ||
+          postState.registration.request_id !== dbind.request_id ||
+          postState.registration.run_id !== dbind.run_id ||
+          postState.registration.attempt !== dbind.attempt ||
+          postState.registration.plan_sha256 !== dbind.plan_sha256 ||
           postState.registration.manifest_sha256 !== opts.expectedManifestSha256 ||
+          postState.registration.start_ts !== verified.start_s ||
+          postState.registration.end_ts !== verified.end_s ||
           !postJob ||
-          postJob.job_id !== identity.job_id ||
-          postJob.check_run_id !== identity.check_run_id
+          postJob.job_id !== dbind.job_id ||
+          postJob.check_run_id !== dbind.check_run_id
         ) {
           const latched = freezeTrial(dir, "STOP_REG", opts.ioHooks);
           return makeOutcome("STOP", [latched], { register_calls: registerCalls });
@@ -485,7 +746,7 @@ export function startTrial(opts: StartTrialOptions): CoordinatorOutcome {
         opts.onFault?.("after_registered");
 
         return makeOutcome("REGISTERED", ["REGISTERED"], {
-          binding: decision.binding,
+          binding: dbind,
           registration_id: regResult.registration_id,
           register_calls: registerCalls,
           submit_calls: 0,
@@ -500,6 +761,9 @@ export function startTrial(opts: StartTrialOptions): CoordinatorOutcome {
   );
 
   if (!lockRes.ok) {
+    if (lockRes.reason === "LOCK_BUSY") {
+      return makeOutcome("BUSY", ["LOCK_BUSY"]);
+    }
     const latched = freezeTrial(dir, "STOP_INVALID", opts.ioHooks);
     return makeOutcome("STOP", [latched]);
   }
@@ -521,172 +785,161 @@ export interface HarnessSubmitOptions {
 
 /**
  * Explicit test-harness-only boundary that submits a signed synthetic statement
- * AFTER startTrial() has durably recorded REGISTERED. Never called by startTrial
- * or recoverTrial.
+ * AFTER startTrial() has durably recorded REGISTERED. Holds the trial lock
+ * continuously across SUBMIT_INTENT, receiver.submit(), receipt verification,
+ * and CONFIRMED so a concurrent recover cannot interleave and write STOP.
  */
 export async function harnessSubmitTrial(opts: HarnessSubmitOptions): Promise<CoordinatorOutcome> {
   const dir = opts.trialDir;
   const bindingKey = computeTrialBindingKey(opts.identity);
   const closeS = Math.floor(opts.closeMs / 1000);
+  const expectedBodySha256 = sha256Hex(opts.submitInput.body);
 
-  let submitCalls = 0;
-  let regId = "";
-  let submitIntentS = 0;
+  const lockRes = await withExistingTrialLockAsync(
+    join(dir, LOCK_FILE),
+    opts.busyTimeoutMs ?? 5000,
+    async () => {
+      if (hasAnyLatch(dir)) {
+        return makeOutcome("LATCHED", ["LATCHED"]);
+      }
 
-  // Phase 1 (under lock): validate 2-event journal, check receiver has 1 reg / 0 receipts, append SUBMIT_INTENT.
-  const prep = withExistingTrialLock(join(dir, LOCK_FILE), opts.busyTimeoutMs ?? 5000, () => {
-    if (hasAnyLatch(dir)) {
-      return makeOutcome("LATCHED", ["LATCHED"]);
-    }
-    const journalDb = openExistingJournalDb(join(dir, JOURNAL_FILE), opts.busyTimeoutMs ?? 5000, false);
-    if (!journalDb) {
-      const latched = freezeTrial(dir, "STOP_INVALID", opts.ioHooks);
-      return makeOutcome("STOP", [latched]);
-    }
-    try {
-      const insp = readAndValidateJournal(journalDb, bindingKey, closeS);
-      if (!insp.ok) {
-        const latched = freezeTrial(dir, insp.reason, opts.ioHooks);
+      const journalDb = openExistingJournalDb(join(dir, JOURNAL_FILE), opts.busyTimeoutMs ?? 5000, false);
+      if (!journalDb) {
+        const latched = freezeTrial(dir, "STOP_INVALID", opts.ioHooks);
         return makeOutcome("STOP", [latched]);
       }
-      if (insp.events.length !== 2) {
-        const latched = freezeTrial(dir, "STOP_ORDER", opts.ioHooks);
-        return makeOutcome("STOP", [latched]);
-      }
-      const nowS = opts.clockS();
-      if (!isSafeInt(nowS) || nowS < insp.events[1]!.stamp || nowS * 1000 >= opts.closeMs) {
-        const latched = freezeTrial(dir, "STOP_TIME", opts.ioHooks);
-        return makeOutcome("STOP", [latched]);
-      }
-      const rxKey = {
-        repository_id: opts.identity.repository_id,
-        request_id: opts.identity.request_id,
-        run_id: opts.identity.run_id,
-        attempt: opts.identity.attempt,
-      };
-      const rxState = readExistingReceiverTrialState(join(dir, RECEIVER_FILE), rxKey, opts.busyTimeoutMs ?? 2000);
-      if (
-        !rxState ||
-        rxState.registrationCount !== 1 ||
-        rxState.receiptCount !== 0 ||
-        !rxState.registration ||
-        rxState.registration.registration_id !== insp.events[1]!.reg_id
-      ) {
-        const latched = freezeTrial(dir, "STOP_REG", opts.ioHooks);
-        return makeOutcome("STOP", [latched]);
-      }
-      regId = insp.events[1]!.reg_id;
-      submitIntentS = nowS;
-      appendJournalEvent(journalDb, {
-        seq: 3,
-        kind: "SUBMIT_INTENT",
-        binding_key: bindingKey,
-        reg_id: regId,
-        receipt_id: "",
-        stamp: nowS,
-      });
-      return null;
-    } catch {
-      const latched = freezeTrial(dir, "STOP_INVALID", opts.ioHooks);
-      return makeOutcome("STOP", [latched]);
-    } finally {
-      journalDb.close();
-    }
-  });
 
-  if (!prep.ok) {
+      let submitCalls = 0;
+      let regId = "";
+      try {
+        const insp = readAndValidateJournal(journalDb, bindingKey, closeS);
+        if (!insp.ok) {
+          const latched = freezeTrial(dir, insp.reason, opts.ioHooks);
+          return makeOutcome("STOP", [latched]);
+        }
+        if (insp.events.length !== 2) {
+          const latched = freezeTrial(dir, "STOP_ORDER", opts.ioHooks);
+          return makeOutcome("STOP", [latched]);
+        }
+        const nowS = opts.clockS();
+        if (!isSafeInt(nowS) || nowS < insp.events[1]!.stamp || nowS * 1000 >= opts.closeMs) {
+          const latched = freezeTrial(dir, "STOP_TIME", opts.ioHooks);
+          return makeOutcome("STOP", [latched]);
+        }
+        const rxPath = join(dir, RECEIVER_FILE);
+        const rxKey = {
+          repository_id: opts.identity.repository_id,
+          request_id: opts.identity.request_id,
+          run_id: opts.identity.run_id,
+          attempt: opts.identity.attempt,
+        };
+        const rxState = readExistingReceiverTrialState(rxPath, rxKey, opts.busyTimeoutMs ?? 2000);
+        if (
+          !rxState ||
+          rxState.registrationCount !== 1 ||
+          rxState.receiptCount !== 0 ||
+          !rxState.registration ||
+          rxState.registration.registration_id !== insp.events[1]!.reg_id
+        ) {
+          const latched = freezeTrial(dir, "STOP_REG", opts.ioHooks);
+          return makeOutcome("STOP", [latched]);
+        }
+
+        regId = insp.events[1]!.reg_id;
+        const submitIntentS = nowS;
+        appendJournalEvent(journalDb, {
+          seq: 3,
+          kind: "SUBMIT_INTENT",
+          binding_key: bindingKey,
+          reg_id: regId,
+          receipt_id: "",
+          stamp: submitIntentS,
+        });
+
+        opts.onFault?.("after_submit_intent");
+
+        // Re-check latch immediately before invoking submit() in case of external fault.
+        if (hasAnyLatch(dir)) {
+          return makeOutcome("LATCHED", ["LATCHED"], { registration_id: regId, submit_calls: 0 });
+        }
+
+        const rx = opts.openReceiver(rxPath);
+        let submitResult;
+        try {
+          submitCalls = 1;
+          submitResult = await rx.submit(opts.submitInput);
+        } finally {
+          rx.close();
+        }
+
+        if (submitResult.outcome !== "accepted") {
+          const latched = freezeTrial(dir, "STOP_UNCERTAIN", opts.ioHooks);
+          return makeOutcome("STOP", [latched], { registration_id: regId, submit_calls: submitCalls });
+        }
+
+        const postNowS = opts.clockS();
+        const postState = readExistingReceiverTrialState(rxPath, rxKey, opts.busyTimeoutMs ?? 2000);
+        if (
+          !postState ||
+          postState.registrationCount !== 1 ||
+          postState.receiptCount !== 1 ||
+          !postState.registration ||
+          !postState.receipt ||
+          postState.registration.registration_id !== regId ||
+          !receiptMatchesIdentity(
+            postState.registration,
+            postState.receipt,
+            opts.identity,
+            opts.expectedManifestSha256,
+            closeS,
+            expectedBodySha256,
+          )
+        ) {
+          const latched = freezeTrial(dir, "STOP_INCOMPLETE_RECEIPT", opts.ioHooks);
+          return makeOutcome("STOP", [latched], { registration_id: regId, submit_calls: submitCalls });
+        }
+        if (
+          !isSafeInt(postNowS) ||
+          postState.receipt.accepted_at < submitIntentS ||
+          postState.receipt.accepted_at > postNowS ||
+          postNowS * 1000 >= opts.closeMs
+        ) {
+          const latched = freezeTrial(dir, "STOP_TIME", opts.ioHooks);
+          return makeOutcome("STOP", [latched], { registration_id: regId, submit_calls: submitCalls });
+        }
+
+        appendJournalEvent(journalDb, {
+          seq: 4,
+          kind: "CONFIRMED",
+          binding_key: bindingKey,
+          reg_id: regId,
+          receipt_id: postState.receipt.receipt_id,
+          stamp: postNowS,
+        });
+        opts.onFault?.("after_confirmed");
+
+        return makeOutcome("SUBMITTED", ["CONFIRMED"], {
+          registration_id: regId,
+          receipt_id: postState.receipt.receipt_id,
+          submit_calls: submitCalls,
+        });
+      } catch {
+        const latched = freezeTrial(dir, "STOP_INVALID", opts.ioHooks);
+        return makeOutcome("STOP", [latched], { registration_id: regId, submit_calls: submitCalls });
+      } finally {
+        journalDb.close();
+      }
+    },
+  );
+
+  if (!lockRes.ok) {
+    if (lockRes.reason === "LOCK_BUSY") {
+      return makeOutcome("BUSY", ["LOCK_BUSY"]);
+    }
     const latched = freezeTrial(dir, "STOP_INVALID", opts.ioHooks);
     return makeOutcome("STOP", [latched]);
   }
-  if (prep.value !== null) {
-    return prep.value;
-  }
-
-  opts.onFault?.("after_submit_intent");
-
-  // Phase 2: invoke receiver.submit() once (may crash via testHooks.beforeCommit/afterCommit).
-  const rxPath = join(dir, RECEIVER_FILE);
-  const rx = opts.openReceiver(rxPath);
-  let submitResult;
-  try {
-    submitCalls = 1;
-    submitResult = await rx.submit(opts.submitInput);
-  } finally {
-    rx.close();
-  }
-
-  if (submitResult.outcome !== "accepted") {
-    const latched = freezeTrial(dir, "STOP_UNCERTAIN", opts.ioHooks);
-    return makeOutcome("STOP", [latched], { registration_id: regId, submit_calls: submitCalls });
-  }
-
-  // Phase 3 (under lock): verify complete receipt and append CONFIRMED.
-  const fin = withExistingTrialLock(join(dir, LOCK_FILE), opts.busyTimeoutMs ?? 5000, () => {
-    if (hasAnyLatch(dir)) {
-      return makeOutcome("LATCHED", ["LATCHED"], { submit_calls: submitCalls });
-    }
-    const journalDb = openExistingJournalDb(join(dir, JOURNAL_FILE), opts.busyTimeoutMs ?? 5000, false);
-    if (!journalDb) {
-      const latched = freezeTrial(dir, "STOP_INVALID", opts.ioHooks);
-      return makeOutcome("STOP", [latched], { submit_calls: submitCalls });
-    }
-    try {
-      const nowS = opts.clockS();
-      const rxKey = {
-        repository_id: opts.identity.repository_id,
-        request_id: opts.identity.request_id,
-        run_id: opts.identity.run_id,
-        attempt: opts.identity.attempt,
-      };
-      const postState = readExistingReceiverTrialState(rxPath, rxKey, opts.busyTimeoutMs ?? 2000);
-      if (
-        !postState ||
-        postState.registrationCount !== 1 ||
-        postState.receiptCount !== 1 ||
-        !postState.registration ||
-        !postState.receipt ||
-        postState.registration.registration_id !== regId ||
-        !receiptMatchesIdentity(postState.registration, postState.receipt, opts.identity, opts.expectedManifestSha256)
-      ) {
-        const latched = freezeTrial(dir, "STOP_INCOMPLETE_RECEIPT", opts.ioHooks);
-        return makeOutcome("STOP", [latched], { registration_id: regId, submit_calls: submitCalls });
-      }
-      if (
-        !isSafeInt(nowS) ||
-        postState.receipt.accepted_at < submitIntentS ||
-        postState.receipt.accepted_at > nowS ||
-        nowS * 1000 >= opts.closeMs
-      ) {
-        const latched = freezeTrial(dir, "STOP_TIME", opts.ioHooks);
-        return makeOutcome("STOP", [latched], { registration_id: regId, submit_calls: submitCalls });
-      }
-      appendJournalEvent(journalDb, {
-        seq: 4,
-        kind: "CONFIRMED",
-        binding_key: bindingKey,
-        reg_id: regId,
-        receipt_id: postState.receipt.receipt_id,
-        stamp: nowS,
-      });
-      opts.onFault?.("after_confirmed");
-      return makeOutcome("SUBMITTED", ["CONFIRMED"], {
-        registration_id: regId,
-        receipt_id: postState.receipt.receipt_id,
-        submit_calls: submitCalls,
-      });
-    } catch {
-      const latched = freezeTrial(dir, "STOP_INVALID", opts.ioHooks);
-      return makeOutcome("STOP", [latched], { registration_id: regId, submit_calls: submitCalls });
-    } finally {
-      journalDb.close();
-    }
-  });
-
-  if (!fin.ok) {
-    const latched = freezeTrial(dir, "STOP_INVALID", opts.ioHooks);
-    return makeOutcome("STOP", [latched], { registration_id: regId, submit_calls: submitCalls });
-  }
-  return fin.value;
+  return lockRes.value;
 }
 
 export interface RecoverTrialOptions {
@@ -694,6 +947,7 @@ export interface RecoverTrialOptions {
   readonly expectations: ProbeExpectations;
   readonly identity: TrialIdentity;
   readonly expectedManifestSha256: string;
+  readonly expectedBodySha256?: string;
   readonly clockKnown: boolean;
   readonly clockS: () => number;
   readonly busyTimeoutMs?: number;
@@ -704,6 +958,8 @@ export interface RecoverTrialOptions {
 /**
  * Recovers an existing trial by inspecting ONLY existing stores (never creates
  * missing DBs, never calls register/submit, never alters receipts or deadlines).
+ * Verifies bridge TAKEN state, registration, and complete receipt before either
+ * RECORDED or VERIFIED.
  */
 export function recoverTrial(opts: RecoverTrialOptions): CoordinatorOutcome {
   const dir = opts.trialDir;
@@ -757,6 +1013,28 @@ export function recoverTrial(opts: RecoverTrialOptions): CoordinatorOutcome {
           return makeOutcome("STOP", [latched]);
         }
 
+        // Verify existing bridge DB strictly read-only (never auto-create).
+        const expectedBridge: ExpectedBridgeBinding = {
+          request_id: opts.identity.request_id,
+          plan_sha256: opts.identity.plan_sha256,
+          repository_id: opts.identity.repository_id,
+          run_id: opts.identity.run_id,
+          attempt: opts.identity.attempt,
+          job_id: opts.identity.job_id,
+          check_run_id: opts.identity.check_run_id,
+          packet_sha256: opts.identity.packet_sha256,
+          key_pin: opts.expectations.key_pin,
+        };
+        const bridgeCheck = verifyExistingBridgeTaken(
+          join(dir, BRIDGE_FILE),
+          expectedBridge,
+          opts.busyTimeoutMs ?? 2000,
+        );
+        if (!bridgeCheck.ok) {
+          const latched = freezeTrial(dir, bridgeCheck.reason, opts.ioHooks);
+          return makeOutcome("STOP", [latched]);
+        }
+
         const rxKey = {
           repository_id: opts.identity.repository_id,
           request_id: opts.identity.request_id,
@@ -783,8 +1061,16 @@ export function recoverTrial(opts: RecoverTrialOptions): CoordinatorOutcome {
         const rcpt = rxState.receipt;
         const receiptComplete =
           rcpt !== null &&
-          receiptMatchesIdentity(reg, rcpt, opts.identity, opts.expectedManifestSha256);
+          receiptMatchesIdentity(
+            reg,
+            rcpt,
+            opts.identity,
+            opts.expectedManifestSha256,
+            closeS,
+            opts.expectedBodySha256,
+          );
 
+        // Pass the ACTUAL OBSERVED plan_sha256 from storage (never substitute expected values).
         const decision = evaluateProbeDecision({
           version: CONTRACT_VERSION,
           mode: "recover",
@@ -810,8 +1096,8 @@ export function recoverTrial(opts: RecoverTrialOptions): CoordinatorOutcome {
             present: true,
             provenance_verified: true,
             key_pin: opts.expectations.key_pin,
-            plan_sha256: opts.expectations.plan_sha256,
-            packet_sha256: opts.expectations.packet_sha256,
+            plan_sha256: reg.plan_sha256,
+            packet_sha256: opts.identity.packet_sha256,
             registration_id: reg.registration_id,
             receipt_id: rcpt ? rcpt.receipt_id : null,
             accepted_at_s: rcpt ? rcpt.accepted_at : undefined,
@@ -859,7 +1145,9 @@ export function recoverTrial(opts: RecoverTrialOptions): CoordinatorOutcome {
   );
 
   if (!lockRes.ok) {
-    // Missing or unreadable lock DB: freeze without creating a replacement DB.
+    if (lockRes.reason === "LOCK_BUSY") {
+      return makeOutcome("BUSY", ["LOCK_BUSY"]);
+    }
     const latched = freezeTrial(dir, "STOP_INVALID", opts.ioHooks);
     return makeOutcome("STOP", [latched]);
   }

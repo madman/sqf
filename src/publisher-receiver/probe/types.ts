@@ -160,7 +160,7 @@ export interface TrialIdentity {
   readonly repository_id: string;
   readonly request_id: string;
   readonly run_id: string;
-  readonly attempt: "1";
+  readonly attempt: string;
   readonly plan_sha256: string;
   readonly packet_sha256: string;
   readonly job_id: string;
@@ -174,7 +174,15 @@ export interface VerifiedTrialArtifact {
   readonly challenge: string;
   readonly start_s: number;
   readonly end_s: number;
-  readonly binding: ProbeBinding;
+  readonly binding: {
+    readonly request_id: string;
+    readonly plan_sha256: string;
+    readonly repository_id: string;
+    readonly run_id: string;
+    readonly attempt: string;
+    readonly job_id: string;
+    readonly check_run_id: string;
+  };
   readonly key_pin: string;
 }
 
@@ -199,6 +207,7 @@ export interface CoordinatorOutcome {
     | "WAIT"
     | "DENIED"
     | "LATCHED"
+    | "BUSY"
     | "STOP";
   readonly reasons: readonly string[];
   readonly binding: ProbeBinding | null;

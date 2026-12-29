@@ -338,7 +338,6 @@ function setupSyntheticTrial(rootDir, opts = {}) {
       key_pin: keyPin,
     },
     jti: "b1349-jti-1",
-    issuePermit: true,
   };
   const configPath = join(rootDir, `${opts.name ?? "trial"}.config.json`);
   writeFileSync(configPath, JSON.stringify(config), "utf8");
@@ -435,14 +434,17 @@ function runWorkerSync(configPath, mode, opts = {}) {
     opts.nowS !== undefined ? String(opts.nowS) : "",
     opts.clockKnown === false ? "unknown" : "known",
   ];
-  const stdio = opts.pipeToken ? ["ignore", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"];
+  const stdio = opts.pipeToken ? ["pipe", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"];
   const res = spawnSync(process.execPath, args, {
     stdio,
-    input: undefined,
     timeout: 15000,
-    ...(opts.pipeToken ? { } : {}),
   });
   return res;
+}
+
+function startViaPipe(t, opts = {}) {
+  const pipeToken = opts.pipeToken ?? computePermitDigest(t.trialDir, t.bindingKey);
+  return runWorkerAsync(t.configPath, "start", { ...opts, pipeToken });
 }
 
 function runWorkerAsync(configPath, mode, opts = {}) {
@@ -790,20 +792,16 @@ test("SIGKILL crash matrix: before_intent, after_intent, after_register, after_r
     // 5a. before_intent (anonymous pipe permit consumed)
     {
       const t = setupSyntheticTrial(root, { name: "cut-before-intent" });
-      const pipeToken = computePermitDigest(t.trialDir, t.bindingKey);
-      const crashed = await runWorkerAsync(t.configPath, "start", { fault: "before_intent", pipeToken });
+      const crashed = await startViaPipe(t, { fault: "before_intent" });
       assert.equal(crashed.signal, "SIGKILL");
       assert.equal(journalKinds(t.trialDir).length, 0);
       assert.deepEqual(countRx(t.trialDir), { regs: 0, rcpts: 0 });
       // Restart without permit -> DENIED
-      const noPermitConfig = { ...t.config, issuePermit: false };
-      const noPermitPath = join(root, "cut-before-intent.nopermit.json");
-      writeFileSync(noPermitPath, JSON.stringify(noPermitConfig), "utf8");
-      const retry = JSON.parse((await runWorkerAsync(noPermitPath, "start")).stdout);
+      const retry = JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout);
       assert.equal(retry.status, "DENIED");
       assert.equal(retry.register_calls, 0);
-      // Even with a fresh permit, already-TAKEN bridge blocks register with STOP.
-      const retryWithFreshPermit = JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout);
+      // Even with a fresh supervisor-issued pipe permit, already-TAKEN bridge blocks register with STOP.
+      const retryWithFreshPermit = JSON.parse((await startViaPipe(t)).stdout);
       assert.equal(retryWithFreshPermit.status, "STOP");
       assert.equal(retryWithFreshPermit.register_calls, 0);
     }
@@ -811,7 +809,7 @@ test("SIGKILL crash matrix: before_intent, after_intent, after_register, after_r
     // 5b. after_intent -> STOP_GAP
     {
       const t = setupSyntheticTrial(root, { name: "cut-after-intent" });
-      const crashed = await runWorkerAsync(t.configPath, "start", { fault: "after_intent" });
+      const crashed = await startViaPipe(t, { fault: "after_intent" });
       assert.equal(crashed.signal, "SIGKILL");
       assert.deepEqual(journalKinds(t.trialDir).map((r) => r.kind), ["INTENT"]);
       assert.deepEqual(countRx(t.trialDir), { regs: 0, rcpts: 0 });
@@ -825,7 +823,7 @@ test("SIGKILL crash matrix: before_intent, after_intent, after_register, after_r
     // 5c. after_register (before REGISTERED) -> STOP_REG_ONLY
     {
       const t = setupSyntheticTrial(root, { name: "cut-after-register" });
-      const crashed = await runWorkerAsync(t.configPath, "start", { fault: "after_register" });
+      const crashed = await startViaPipe(t, { fault: "after_register" });
       assert.equal(crashed.signal, "SIGKILL");
       assert.deepEqual(journalKinds(t.trialDir).map((r) => r.kind), ["INTENT"]);
       assert.deepEqual(countRx(t.trialDir), { regs: 1, rcpts: 0 });
@@ -837,7 +835,7 @@ test("SIGKILL crash matrix: before_intent, after_intent, after_register, after_r
     // 5d. after_registered -> STOP_REG_ONLY
     {
       const t = setupSyntheticTrial(root, { name: "cut-after-registered" });
-      const crashed = await runWorkerAsync(t.configPath, "start", { fault: "after_registered" });
+      const crashed = await startViaPipe(t, { fault: "after_registered" });
       assert.equal(crashed.signal, "SIGKILL");
       assert.deepEqual(journalKinds(t.trialDir).map((r) => r.kind), ["INTENT", "REGISTERED"]);
       assert.deepEqual(countRx(t.trialDir), { regs: 1, rcpts: 0 });
@@ -849,7 +847,7 @@ test("SIGKILL crash matrix: before_intent, after_intent, after_register, after_r
     // 5e. after_submit_intent -> STOP_UNCERTAIN
     {
       const t = setupSyntheticTrial(root, { name: "cut-after-submit-intent" });
-      assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout).status, "REGISTERED");
+      assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
       const crashed = await runWorkerAsync(t.configPath, "submit", { fault: "after_submit_intent" });
       assert.equal(crashed.signal, "SIGKILL");
       assert.deepEqual(journalKinds(t.trialDir).map((r) => r.kind), ["INTENT", "REGISTERED", "SUBMIT_INTENT"]);
@@ -862,7 +860,7 @@ test("SIGKILL crash matrix: before_intent, after_intent, after_register, after_r
     // 5f. before_commit (receiver testHook) -> STOP_UNCERTAIN
     {
       const t = setupSyntheticTrial(root, { name: "cut-before-commit" });
-      assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout).status, "REGISTERED");
+      assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
       const crashed = await runWorkerAsync(t.configPath, "submit", { fault: "before_commit" });
       assert.equal(crashed.signal, "SIGKILL");
       assert.deepEqual(journalKinds(t.trialDir).map((r) => r.kind), ["INTENT", "REGISTERED", "SUBMIT_INTENT"]);
@@ -875,7 +873,7 @@ test("SIGKILL crash matrix: before_intent, after_intent, after_register, after_r
     // 5g. after_commit (receiver testHook) -> RECORDED -> VERIFIED
     {
       const t = setupSyntheticTrial(root, { name: "cut-after-commit" });
-      assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout).status, "REGISTERED");
+      assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
       const crashed = await runWorkerAsync(t.configPath, "submit", { fault: "after_commit" });
       assert.equal(crashed.signal, "SIGKILL");
       assert.deepEqual(journalKinds(t.trialDir).map((r) => r.kind), ["INTENT", "REGISTERED", "SUBMIT_INTENT"]);
@@ -891,7 +889,7 @@ test("SIGKILL crash matrix: before_intent, after_intent, after_register, after_r
     // 5h. after_confirmed -> VERIFIED
     {
       const t = setupSyntheticTrial(root, { name: "cut-after-confirmed" });
-      assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout).status, "REGISTERED");
+      assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
       const crashed = await runWorkerAsync(t.configPath, "submit", { fault: "after_confirmed" });
       assert.equal(crashed.signal, "SIGKILL");
       assert.deepEqual(journalKinds(t.trialDir).length, 4);
@@ -902,7 +900,7 @@ test("SIGKILL crash matrix: before_intent, after_intent, after_register, after_r
     // 5i. during_checking -> LATCHED
     {
       const t = setupSyntheticTrial(root, { name: "cut-during-checking" });
-      assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout).status, "REGISTERED");
+      assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
       assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "submit")).stdout).status, "SUBMITTED");
       const crashed = await runWorkerAsync(t.configPath, "recover", { fault: "during_checking", nowS: t.nowS + 1 });
       assert.equal(crashed.signal, "SIGKILL");
@@ -922,18 +920,37 @@ test("SIGKILL crash matrix: before_intent, after_intent, after_register, after_r
 test("5 concurrent processes: first start admits exactly one registration", async () => {
   const root = makeTempDir();
   try {
-    const t = setupSyntheticTrial(root, { name: "race-start" });
-    const runs = await Promise.all(
-      Array.from({ length: 5 }, () => runWorkerAsync(t.configPath, "start")),
-    );
-    const parsed = runs.map((r) => {
-      assert.equal(r.code, 0, r.stderr);
-      return JSON.parse(r.stdout);
-    });
-    const registered = parsed.filter((r) => r.status === "REGISTERED");
-    assert.equal(registered.length, 1);
-    assert.equal(parsed.reduce((acc, r) => acc + r.register_calls, 0), 1);
-    assert.deepEqual(countRx(t.trialDir), { regs: 1, rcpts: 0 });
+    // (a) Single supervisor-issued pipe permit: only that 1 worker succeeds, 4 others DENIED.
+    {
+      const t = setupSyntheticTrial(root, { name: "race-start-single-permit" });
+      const runs = await Promise.all(
+        Array.from({ length: 5 }, (_, i) =>
+          i === 0 ? startViaPipe(t) : runWorkerAsync(t.configPath, "start"),
+        ),
+      );
+      const parsed = runs.map((r) => {
+        assert.equal(r.code, 0, r.stderr);
+        return JSON.parse(r.stdout);
+      });
+      assert.equal(parsed.filter((r) => r.status === "REGISTERED").length, 1);
+      assert.equal(parsed.filter((r) => r.status === "DENIED").length, 4);
+      assert.equal(parsed.reduce((acc, r) => acc + r.register_calls, 0), 1);
+      assert.deepEqual(countRx(t.trialDir), { regs: 1, rcpts: 0 });
+    }
+    // (b) Unique-write serialization: 5 workers each given a pipe token -> still at most 1 registration.
+    {
+      const t = setupSyntheticTrial(root, { name: "race-start-unique" });
+      const runs = await Promise.all(
+        Array.from({ length: 5 }, () => startViaPipe(t)),
+      );
+      const parsed = runs.map((r) => {
+        assert.equal(r.code, 0, r.stderr);
+        return JSON.parse(r.stdout);
+      });
+      assert.equal(parsed.filter((r) => r.status === "REGISTERED").length, 1);
+      assert.equal(parsed.reduce((acc, r) => acc + r.register_calls, 0), 1);
+      assert.deepEqual(countRx(t.trialDir), { regs: 1, rcpts: 0 });
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -943,7 +960,7 @@ test("5 concurrent processes: recovery appends exactly one CONFIRMED (1 RECORDED
   const root = makeTempDir();
   try {
     const t = setupSyntheticTrial(root, { name: "race-recover" });
-    assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout).status, "REGISTERED");
+    assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
     const crashed = await runWorkerAsync(t.configPath, "submit", { fault: "after_commit" });
     assert.equal(crashed.signal, "SIGKILL");
     assert.equal(journalKinds(t.trialDir).length, 3);
@@ -970,7 +987,7 @@ test("5 concurrent processes: rollback stop produces zero positive effects", asy
   const root = makeTempDir();
   try {
     const t = setupSyntheticTrial(root, { name: "race-rollback" });
-    assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout).status, "REGISTERED");
+    assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
     assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "submit")).stdout).status, "SUBMITTED");
     // Simulate receiver rollback: delete receipt and change registration_id.
     const rxPath = join(t.trialDir, RECEIVER_FILE);
@@ -1150,7 +1167,7 @@ test("single-ID drift, time boundaries, and unknown clock halt recover with expl
     // Unknown clock
     {
       const t = setupSyntheticTrial(root, { name: "rec-unknown-clock" });
-      assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout).status, "REGISTERED");
+      assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
       assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "submit")).stdout).status, "SUBMITTED");
       const rec = JSON.parse((await runWorkerAsync(t.configPath, "recover", { nowS: t.nowS + 1, clockKnown: false })).stdout);
       assert.equal(rec.status, "STOP");
@@ -1160,7 +1177,7 @@ test("single-ID drift, time boundaries, and unknown clock halt recover with expl
     // Single receipt_id change
     {
       const t = setupSyntheticTrial(root, { name: "rec-receipt-id" });
-      assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout).status, "REGISTERED");
+      assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
       assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "submit")).stdout).status, "SUBMITTED");
       execDb(join(t.trialDir, RECEIVER_FILE), "UPDATE receipts SET receipt_id = '99999999-9999-4999-8999-999999999999';");
       const rec = JSON.parse((await runWorkerAsync(t.configPath, "recover", { nowS: t.nowS + 1 })).stdout);
@@ -1171,7 +1188,7 @@ test("single-ID drift, time boundaries, and unknown clock halt recover with expl
     // Early accepted_at (before SUBMIT_INTENT)
     {
       const t = setupSyntheticTrial(root, { name: "rec-early-accepted" });
-      assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout).status, "REGISTERED");
+      assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
       assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "submit")).stdout).status, "SUBMITTED");
       execDb(join(t.trialDir, RECEIVER_FILE), `UPDATE receipts SET accepted_at = ${t.nowS - 3};`);
       const rec = JSON.parse((await runWorkerAsync(t.configPath, "recover", { nowS: t.nowS + 2 })).stdout);
@@ -1182,7 +1199,7 @@ test("single-ID drift, time boundaries, and unknown clock halt recover with expl
     // Equal confirmation boundary (accepted_at === CONFIRMED === now) -> VERIFIED
     {
       const t = setupSyntheticTrial(root, { name: "rec-equal-time" });
-      assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout).status, "REGISTERED");
+      assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
       assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "submit")).stdout).status, "SUBMITTED");
       const rec = JSON.parse((await runWorkerAsync(t.configPath, "recover", { nowS: t.nowS })).stdout);
       assert.equal(rec.status, "VERIFIED");
@@ -1191,12 +1208,230 @@ test("single-ID drift, time boundaries, and unknown clock halt recover with expl
     // Receipt lost only (registration_id intact) -> STOP_LOST_RECEIPT
     {
       const t = setupSyntheticTrial(root, { name: "rec-lost-receipt" });
-      assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout).status, "REGISTERED");
+      assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
       assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "submit")).stdout).status, "SUBMITTED");
       execDb(join(t.trialDir, RECEIVER_FILE), "DELETE FROM receipts;");
       const rec = JSON.parse((await runWorkerAsync(t.configPath, "recover", { nowS: t.nowS + 1 })).stdout);
       assert.equal(rec.status, "STOP");
       assert.deepEqual(rec.reasons, ["STOP_LOST_RECEIPT"]);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. B13.50 review regressions (findings 01-05)
+// ---------------------------------------------------------------------------
+
+test("B13.50-01: async two-process barrier prevents recover from interrupting active submit", async () => {
+  const root = makeTempDir();
+  try {
+    const t = setupSyntheticTrial(root, { name: "b1350-interleave" });
+    assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
+
+    let recoverPromise;
+    const submitRes = await harnessSubmitTrial({
+      trialDir: t.trialDir,
+      identity: t.identity,
+      expectedManifestSha256: t.expectedManifestSha256,
+      closeMs: t.expectations.close_ms,
+      submitInput: t.makeSubmitInput(),
+      clockS: () => t.nowS,
+      openReceiver: t.openReceiver,
+      busyTimeoutMs: 500,
+      onFault(point) {
+        if (point === "after_submit_intent") {
+          // Non-blocking async launch of competing recover worker.
+          recoverPromise = runWorkerAsync(t.configPath, "recover", { nowS: t.nowS + 1 });
+        }
+      },
+    });
+    assert.equal(submitRes.status, "SUBMITTED");
+    assert.equal(submitRes.submit_calls, 1);
+    assert.deepEqual(countRx(t.trialDir), { regs: 1, rcpts: 1 });
+    assert.ok(recoverPromise);
+    const rec = JSON.parse((await recoverPromise).stdout);
+    assert.ok(rec.status === "BUSY" || rec.status === "VERIFIED", `unexpected recover status: ${rec.status}`);
+    assert.equal(existsSync(join(t.trialDir, STOP_FILE)), false);
+
+    // Pre-existing STOP before submit forbids any submit effect.
+    const t2 = setupSyntheticTrial(root, { name: "b1350-stop-before-submit" });
+    assert.equal(JSON.parse((await startViaPipe(t2)).stdout).status, "REGISTERED");
+    freezeTrial(t2.trialDir, "STOP_MANUAL");
+    const blocked = await harnessSubmitTrial({
+      trialDir: t2.trialDir,
+      identity: t2.identity,
+      expectedManifestSha256: t2.expectedManifestSha256,
+      closeMs: t2.expectations.close_ms,
+      submitInput: t2.makeSubmitInput(),
+      clockS: () => t2.nowS,
+      openReceiver: t2.openReceiver,
+    });
+    assert.equal(blocked.status, "LATCHED");
+    assert.equal(blocked.submit_calls, 0);
+    assert.deepEqual(countRx(t2.trialDir), { regs: 1, rcpts: 0 });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("B13.50-02/03/04/05: binding mismatch, recovery integrity, 90000ms bind deadline, and no auto-reissued permit", async () => {
+  const root = makeTempDir();
+  try {
+    // 02: mismatched bridge job_id/run_id, packet end_s, packet attempt all stop with 0 registers.
+    for (const variant of ["bridge-job", "bridge-run", "packet-end", "packet-attempt"]) {
+      const t = setupSyntheticTrial(root, { name: `b1350-${variant}` });
+      const artifact = {
+        ...t.config.artifact,
+        binding: { ...t.config.artifact.binding },
+        planBytes: new Uint8Array(t.planBytes),
+        manifestBytes: new Uint8Array(t.manifestBytes),
+        packetBytes: new Uint8Array(t.packetBytes),
+        challenge: t.challenge,
+      };
+      if (variant === "bridge-job") {
+        execDb(join(t.trialDir, BRIDGE_FILE), "UPDATE trial SET binding_json=json_set(binding_json,'$.job_id','1234')");
+      } else if (variant === "bridge-run") {
+        execDb(join(t.trialDir, BRIDGE_FILE), "UPDATE trial SET binding_json=json_set(binding_json,'$.run_id','1234')");
+      } else if (variant === "packet-end") {
+        artifact.end_s += 60;
+      } else if (variant === "packet-attempt") {
+        artifact.binding.attempt = "2";
+      }
+      const res = startTrial({
+        trialDir: t.trialDir,
+        expectations: t.expectations,
+        provenance: t.provenance,
+        expectedManifestSha256: t.expectedManifestSha256,
+        artifact,
+        clockMs: () => t.nowS * 1000,
+        clockS: () => t.nowS,
+        permit: issueInProcessPermit(t.trialDir, t.bindingKey),
+        openReceiver: t.openReceiver,
+      });
+      if (variant === "packet-attempt") {
+        // Mismatched attempt invalidates permit key (DENIED) AND fails execution boundary (STOP) even with matching permit.
+        assert.equal(res.status, "DENIED", variant);
+        assert.equal(res.register_calls, 0, variant);
+        const attempt2Key = computeTrialBindingKey({ ...t.identity, attempt: "2" });
+        const res2 = startTrial({
+          trialDir: t.trialDir,
+          expectations: t.expectations,
+          provenance: t.provenance,
+          expectedManifestSha256: t.expectedManifestSha256,
+          artifact,
+          clockMs: () => t.nowS * 1000,
+          clockS: () => t.nowS,
+          permit: issueInProcessPermit(t.trialDir, attempt2Key),
+          openReceiver: t.openReceiver,
+        });
+        assert.equal(res2.status, "STOP", "packet-attempt-with-permit");
+        assert.deepEqual(res2.reasons, ["STOP_ATTEMPT"]);
+        assert.equal(res2.register_calls, 0, "packet-attempt-with-permit");
+      } else {
+        assert.equal(res.status, "STOP", variant);
+        assert.equal(res.register_calls, 0, variant);
+      }
+      assert.deepEqual(countRx(t.trialDir), { regs: 0, rcpts: 0 }, variant);
+    }
+
+    // 03: lost/rolled bridge, bad body_sha256, bad uploads_json, bad registration plan_sha256 all STOP recover.
+    for (const variant of ["lost-bridge", "rolled-bridge", "bad-body", "bad-uploads", "bad-registration"]) {
+      const t = setupSyntheticTrial(root, { name: `b1350-rec-${variant}` });
+      assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
+      assert.equal(JSON.parse((await runWorkerAsync(t.configPath, "submit")).stdout).status, "SUBMITTED");
+      if (variant === "lost-bridge") rmSync(join(t.trialDir, BRIDGE_FILE));
+      else if (variant === "rolled-bridge") execDb(join(t.trialDir, BRIDGE_FILE), "UPDATE trial SET state='BOUND', tick=100");
+      else if (variant === "bad-body") execDb(join(t.trialDir, RECEIVER_FILE), "UPDATE receipts SET body_sha256='invalid'");
+      else if (variant === "bad-uploads") execDb(join(t.trialDir, RECEIVER_FILE), "UPDATE receipts SET uploads_json='[{},{}]'");
+      else if (variant === "bad-registration") execDb(join(t.trialDir, RECEIVER_FILE), "UPDATE registrations SET plan_sha256='other'");
+      const rec = JSON.parse((await runWorkerAsync(t.configPath, "recover", { nowS: t.nowS + 1 })).stdout);
+      assert.equal(rec.status, "STOP", variant);
+    }
+
+    // 04: 89999 ms allowed, 90000 ms stopped before register.
+    for (const delay of [89999, 90000]) {
+      const t = setupSyntheticTrial(root, { name: `b1350-clock-${delay}` });
+      const exp = t.expectations;
+      const x = makeBaseVectorSnapshot("start");
+      const { reader, runner } = x;
+      const p = reader.polls[0];
+      const api = `https://api.github.com/repos/${exp.repository}`;
+      const url = `${api}/actions/runs/${t.identity.run_id}`;
+      reader.dispatch.url = `${api}/actions/workflows/${exp.workflow_id}/dispatches`;
+      reader.dispatch.body.run_url = url;
+      p.run.url = url;
+      p.run.body.repository = { id: exp.repository_id, owner: { id: exp.owner_id }, full_name: exp.repository };
+      p.run.body.display_title = `sqf-probe ${exp.request_id} ${exp.plan_sha256}`;
+      p.jobs.url = `${url}/attempts/1/jobs?per_page=100&page=1`;
+      Object.assign(p.jobs.body.jobs[0], { run_url: url, check_run_url: `${api}/check-runs/${t.identity.check_run_id}` });
+      Object.assign(runner, {
+        GITHUB_REPOSITORY: exp.repository,
+        GITHUB_REPOSITORY_ID: exp.repository_id,
+        GITHUB_REPOSITORY_OWNER_ID: exp.owner_id,
+        REQUEST_ID: exp.request_id,
+        PLAN_SHA256: exp.plan_sha256,
+      });
+      const ms = reader.bind_start_ms + delay;
+      const r = startTrial({
+        trialDir: t.trialDir,
+        expectations: exp,
+        provenance: t.provenance,
+        expectedManifestSha256: t.expectedManifestSha256,
+        artifact: {
+          ...t.config.artifact,
+          planBytes: new Uint8Array(t.planBytes),
+          manifestBytes: new Uint8Array(t.manifestBytes),
+          packetBytes: new Uint8Array(t.packetBytes),
+          challenge: t.challenge,
+        },
+        reader,
+        runner,
+        clockMs: () => ms,
+        clockS: () => Math.floor(ms / 1000),
+        permit: issueInProcessPermit(t.trialDir, t.bindingKey),
+        openReceiver: t.openReceiver,
+      });
+      if (delay < 90000) {
+        assert.equal(r.status, "REGISTERED");
+      } else {
+        assert.equal(r.status, "STOP");
+        assert.equal(r.register_calls, 0);
+        assert.deepEqual(r.reasons, ["STOP_DEADLINE"]);
+      }
+    }
+
+    // 05: after both markers fail, new direct worker without permit returns DENIED with 0 register calls.
+    {
+      const t = setupSyntheticTrial(root, { name: "b1350-both-markers" });
+      const permit = issueInProcessPermit(t.trialDir, t.bindingKey);
+      const opts = {
+        trialDir: t.trialDir,
+        expectations: t.expectations,
+        provenance: t.provenance,
+        expectedManifestSha256: t.expectedManifestSha256,
+        artifact: {
+          ...t.config.artifact,
+          planBytes: new Uint8Array(t.planBytes),
+          manifestBytes: new Uint8Array(t.manifestBytes),
+          packetBytes: new Uint8Array(t.packetBytes),
+          challenge: t.challenge,
+        },
+        clockMs: () => t.nowS * 1000,
+        clockS: () => Number.NaN,
+        permit,
+        openReceiver: t.openReceiver,
+        ioHooks: { beforeOpenMarker() { throw new Error("simulated I/O failure"); } },
+      };
+      const first = startTrial(opts);
+      const same = startTrial(opts);
+      const next = JSON.parse((await runWorkerAsync(t.configPath, "start")).stdout);
+      assert.equal(first.status, "STOP");
+      assert.equal(same.status, "DENIED");
+      assert.equal(next.status, "DENIED");
+      assert.equal(next.register_calls, 0);
+      assert.deepEqual(countRx(t.trialDir), { regs: 0, rcpts: 0 });
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

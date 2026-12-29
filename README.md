@@ -243,6 +243,33 @@ sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report R
 - Незмінна схема `external-project.schema.json` (B12.2 Draft 2020-12) постачається в `dist/validate-external/`. Перевірка схеми виконується вбудованим автономним валідатором без нових runtime-залежностей і без мережевих викликів, зі збереженням точної `bigint`-арифметики та суворої перевірки календарних дат UTC.
 - **Обмеження B12.3:** живі інтеграції CI для `origin="native"` повертають `unsupported_source`; зовнішній сервіс незалежного підтвердження часу (TSA) поза обсягом (самозаявлений `binding.status="verified"` без довіреного джерела в `control.evidence.trusted_receipt_sources` відхиляється як `unsupported_binding`). Перевірка історії повторів виконується лише за явно переданим `priorDeliveries` у бібліотечному API без глобального сховища.
 
+## `sqf replay-ci` (офлайн-перевірка синтетичного CI-пакета, B13.66)
+
+Команда виконує локальну детерміновану перевірку узгодженості синтетичного CI-пакета профілю `ci-synthetic` за контрактом B13.65 без мережі, токенів і запису у вхідний каталог:
+
+```sh
+sqf replay-ci DIR
+```
+
+Очікувані файли в `DIR`:
+
+- `plan.json` (`sqf-ci-plan/1`, `profile: "ci-synthetic"`, ролі `build` → `build.json` і `raw` → `rows.txt`)
+- `dispatch.json` (запис локального dispatch: `status` `200`/`204`/`null`, точний `workflow_run_id` як signed int64, `request_id`, `plan_sha256`)
+- `capture.json` (`sqf-ci-capture/1`, `origin: "fixture"`, `run`, `jobs`, `artifacts`, `jobs_total`, `artifacts_total`, `complete`)
+- `final-run.json` (проєкція `run` після завантаження артефактів, порівнюється структурно)
+- `archives/<id>.zip` (два ZIP, до 64 КіБ на архів і до 1 КіБ на єдиний файл; розпакування лише в пам’яті)
+
+Вивід у `stdout` — один детермінований JSON `sqf-ci-replay/1` з фінальним LF (`scope: "fixture"`, `origin: "fixture"`, `method: "offline_replay"`, `purpose: "synthetic_ci_consistency"`, `history: "visible_only"`, `independent_witness: false`, `trusted_time: false`, `job_upload_binding: "unverified"`, `native_c1: null`, `delivery: null`, `decision: null`, `executed_actions: []`).
+
+Коди завершення:
+
+- `0` — `consistent`
+- `1` — `mismatch`
+- `2` — `incomplete`
+- `3` — `invalid` (зокрема помилка синтаксису виклику з `usage:` у `stderr`)
+
+Пріоритет підсумку: `invalid` → `mismatch` → `incomplete` → `consistent`. Команда не читає `expected/`, не виконує вміст архівів і не доводить автентичність самостійно переписаного пакета.
+
 ## Ізольовані модулі (ще не підключені до CLI)
 
 У репозиторії також є три модулі з власними тестами, які **поки не мають окремих команд у `src/cli.ts`**:

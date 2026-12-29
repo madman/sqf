@@ -112,6 +112,8 @@ export interface JournalEvent {
   readonly reg_id: string;
   readonly receipt_id: string;
   readonly stamp: number;
+  readonly body_sha256?: string;
+  readonly uploads_sha256?: string;
 }
 
 export interface ProbeBridgeSnapshot {

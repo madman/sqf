@@ -229,6 +229,31 @@ export function verifyExecutionBoundary(
   ) {
     return { ok: false, reason: "STOP_BINDING" };
   }
+  // Cross-check optional controller expectations against plan fields in ALL modes.
+  if (expectations.ref !== undefined && planObj.ref !== expectations.ref) {
+    return { ok: false, reason: "STOP_BINDING" };
+  }
+  if (expectations.workflow_ref !== undefined && planObj.workflow_ref !== expectations.workflow_ref) {
+    return { ok: false, reason: "STOP_BINDING" };
+  }
+  if (expectations.sha !== undefined && planObj.workflow_oid !== expectations.sha) {
+    return { ok: false, reason: "STOP_BINDING" };
+  }
+  if (expectations.workflow_path !== undefined) {
+    const wfRef = planObj.workflow_ref;
+    const prefix = `${expectations.repository}/`;
+    if (typeof wfRef !== "string" || !wfRef.startsWith(prefix)) {
+      return { ok: false, reason: "STOP_BINDING" };
+    }
+    const atIdx = wfRef.indexOf("@", prefix.length);
+    const planPath = atIdx === -1 ? "" : wfRef.slice(prefix.length, atIdx);
+    if (planPath !== expectations.workflow_path) {
+      return { ok: false, reason: "STOP_BINDING" };
+    }
+  }
+  if (expectations.job_name !== undefined && planObj.job_key !== expectations.job_name) {
+    return { ok: false, reason: "STOP_BINDING" };
+  }
 
   const packetStart = parseExactSafeInt(packetObj.start);
   const packetEnd = parseExactSafeInt(packetObj.end);
@@ -282,33 +307,42 @@ export function verifyExecutionBoundary(
   };
 }
 
-function validateUploadsStrict(uploads: readonly unknown[]): boolean {
+/**
+ * Validates both uploads strictly (exact roles build/raw, matching step_id,
+ * distinct canonical decimal artifact_id, 64-hex sha256) and returns the
+ * SHA-256 digest of their canonical role-sorted projection. Returns null if invalid.
+ */
+export function computeCanonicalUploadsDigest(uploads: unknown): string | null {
   if (!Array.isArray(uploads) || uploads.length !== 2) {
-    return false;
+    return null;
   }
   const seenRoles = new Set<string>();
   const seenArtifacts = new Set<string>();
+  const canonical: { role: string; step_id: string; artifact_id: string; sha256: string }[] = [];
   for (const item of uploads) {
-    if (!isPlainObject(item)) return false;
+    if (!isPlainObject(item)) return null;
     const role = item.role;
     const stepId = item.step_id;
     const artifactId = item.artifact_id;
     const sha = item.sha256;
     if (role === "build") {
-      if (stepId !== "upload_build") return false;
+      if (stepId !== "upload_build") return null;
     } else if (role === "raw") {
-      if (stepId !== "upload_raw") return false;
+      if (stepId !== "upload_raw") return null;
     } else {
-      return false;
+      return null;
     }
-    if (seenRoles.has(role)) return false;
+    if (seenRoles.has(role)) return null;
     seenRoles.add(role);
-    if (typeof artifactId !== "string" || !DECIMAL_ID_RE.test(artifactId)) return false;
-    if (seenArtifacts.has(artifactId)) return false;
+    if (typeof artifactId !== "string" || !DECIMAL_ID_RE.test(artifactId)) return null;
+    if (seenArtifacts.has(artifactId)) return null;
     seenArtifacts.add(artifactId);
-    if (!isHex64(sha)) return false;
+    if (!isHex64(sha)) return null;
+    canonical.push({ role, step_id: stepId, artifact_id: artifactId, sha256: sha });
   }
-  return seenRoles.size === 2;
+  if (seenRoles.size !== 2) return null;
+  canonical.sort((a, b) => (a.role < b.role ? -1 : a.role > b.role ? 1 : 0));
+  return sha256Hex(JSON.stringify(canonical));
 }
 
 function receiptMatchesIdentity(
@@ -367,7 +401,8 @@ function receiptMatchesIdentity(
   identity: TrialIdentity,
   expectedManifestSha256: string,
   closeS: number,
-  expectedBodySha256?: string,
+  expectedBodySha256: string,
+  expectedUploadsSha256: string,
 ): boolean {
   const job = reg.jobs.length === 1 ? reg.jobs[0] : undefined;
   if (
@@ -383,6 +418,8 @@ function receiptMatchesIdentity(
     return false;
   }
   if (
+    !isHex64(expectedBodySha256) ||
+    !isHex64(expectedUploadsSha256) ||
     !isHex64(rcpt.body_sha256) ||
     !isHex64(rcpt.challenge_sha256) ||
     !isHex64(rcpt.jti_sha256) ||
@@ -394,7 +431,7 @@ function receiptMatchesIdentity(
   ) {
     return false;
   }
-  if (expectedBodySha256 !== undefined && rcpt.body_sha256 !== expectedBodySha256) {
+  if (rcpt.body_sha256 !== expectedBodySha256) {
     return false;
   }
   if (
@@ -432,7 +469,8 @@ function receiptMatchesIdentity(
   ) {
     return false;
   }
-  return validateUploadsStrict(rcpt.uploads);
+  const actualUploadsDigest = computeCanonicalUploadsDigest(rcpt.uploads);
+  return actualUploadsDigest !== null && actualUploadsDigest === expectedUploadsSha256;
 }
 
 function makeOutcome(
@@ -793,7 +831,21 @@ export async function harnessSubmitTrial(opts: HarnessSubmitOptions): Promise<Co
   const dir = opts.trialDir;
   const bindingKey = computeTrialBindingKey(opts.identity);
   const closeS = Math.floor(opts.closeMs / 1000);
-  const expectedBodySha256 = sha256Hex(opts.submitInput.body);
+  const bodyCopy = new Uint8Array(opts.submitInput.body);
+  const expectedBodySha256 = sha256Hex(bodyCopy);
+  let parsedStmtUploads: unknown = null;
+  try {
+    const parsedStmt = parseStrictDecimalJson(Buffer.from(bodyCopy).toString("utf8"));
+    if (isPlainObject(parsedStmt)) {
+      parsedStmtUploads = parsedStmt.uploads;
+    }
+  } catch {
+    parsedStmtUploads = null;
+  }
+  const expectedUploadsSha256 = computeCanonicalUploadsDigest(parsedStmtUploads);
+  if (expectedUploadsSha256 === null) {
+    return makeOutcome("STOP", ["STOP_INVALID"]);
+  }
 
   const lockRes = await withExistingTrialLockAsync(
     join(dir, LOCK_FILE),
@@ -854,6 +906,8 @@ export async function harnessSubmitTrial(opts: HarnessSubmitOptions): Promise<Co
           reg_id: regId,
           receipt_id: "",
           stamp: submitIntentS,
+          body_sha256: expectedBodySha256,
+          uploads_sha256: expectedUploadsSha256,
         });
 
         opts.onFault?.("after_submit_intent");
@@ -867,7 +921,7 @@ export async function harnessSubmitTrial(opts: HarnessSubmitOptions): Promise<Co
         let submitResult;
         try {
           submitCalls = 1;
-          submitResult = await rx.submit(opts.submitInput);
+          submitResult = await rx.submit({ body: bodyCopy, jwt: opts.submitInput.jwt });
         } finally {
           rx.close();
         }
@@ -893,6 +947,7 @@ export async function harnessSubmitTrial(opts: HarnessSubmitOptions): Promise<Co
             opts.expectedManifestSha256,
             closeS,
             expectedBodySha256,
+            expectedUploadsSha256,
           )
         ) {
           const latched = freezeTrial(dir, "STOP_INCOMPLETE_RECEIPT", opts.ioHooks);
@@ -915,6 +970,8 @@ export async function harnessSubmitTrial(opts: HarnessSubmitOptions): Promise<Co
           reg_id: regId,
           receipt_id: postState.receipt.receipt_id,
           stamp: postNowS,
+          body_sha256: expectedBodySha256,
+          uploads_sha256: expectedUploadsSha256,
         });
         opts.onFault?.("after_confirmed");
 
@@ -1059,15 +1116,28 @@ export function recoverTrial(opts: RecoverTrialOptions): CoordinatorOutcome {
 
         const reg = rxState.registration;
         const rcpt = rxState.receipt;
+        const intentEvent = n >= 3 ? events[2] : undefined;
+        const intentBodySha = intentEvent?.body_sha256 ?? "";
+        const intentUploadsSha = intentEvent?.uploads_sha256 ?? "";
+        if (
+          intentEvent !== undefined &&
+          opts.expectedBodySha256 !== undefined &&
+          opts.expectedBodySha256 !== intentBodySha
+        ) {
+          const latched = freezeTrial(dir, "STOP_BINDING", opts.ioHooks);
+          return makeOutcome("STOP", [latched]);
+        }
         const receiptComplete =
           rcpt !== null &&
+          intentEvent !== undefined &&
           receiptMatchesIdentity(
             reg,
             rcpt,
             opts.identity,
             opts.expectedManifestSha256,
             closeS,
-            opts.expectedBodySha256,
+            intentBodySha,
+            intentUploadsSha,
           );
 
         // Pass the ACTUAL OBSERVED plan_sha256 from storage (never substitute expected values).
@@ -1113,6 +1183,8 @@ export function recoverTrial(opts: RecoverTrialOptions): CoordinatorOutcome {
             reg_id: reg.registration_id,
             receipt_id: rcpt.receipt_id,
             stamp: nowS,
+            body_sha256: intentBodySha,
+            uploads_sha256: intentUploadsSha,
           });
           removeCheckingMarker(dir, opts.ioHooks);
           return makeOutcome("RECORDED", decision.reasons, {

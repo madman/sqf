@@ -1438,6 +1438,107 @@ test("B13.50-02/03/04/05: binding mismatch, recovery integrity, 90000ms bind dea
   }
 });
 
+test("B13.51-01/02: SUBMIT_INTENT body/uploads digests verified on recover and optional plan expectations checked before register", async () => {
+  const root = makeTempDir();
+  try {
+    // B13.51-01: valid-format mutation of body_sha256 or upload artifact_id stops BOTH confirmed and unconfirmed recover.
+    for (const [id, sql] of [
+      ["changed-body", `UPDATE receipts SET body_sha256='${"f".repeat(64)}'`],
+      ["changed-upload", "UPDATE receipts SET uploads_json=json_set(uploads_json,'$[0].artifact_id','8101')"],
+      ["missing-intent-body-sha", null],
+      ["missing-intent-uploads-sha", null],
+    ]) {
+      for (const crash of [false, true]) {
+        const t = setupSyntheticTrial(root, { name: `b1351-${id}-${crash ? "u" : "c"}` });
+        assert.equal(JSON.parse((await startViaPipe(t)).stdout).status, "REGISTERED");
+        const sub = await runWorkerAsync(t.configPath, "submit", crash ? { fault: "after_commit" } : {});
+        if (crash) assert.equal(sub.signal, "SIGKILL");
+        else assert.equal(JSON.parse(sub.stdout).status, "SUBMITTED");
+
+        if (sql) {
+          execDb(join(t.trialDir, RECEIVER_FILE), sql);
+        } else if (id === "missing-intent-body-sha") {
+          execDb(join(t.trialDir, JOURNAL_FILE), "UPDATE events SET body_sha256='' WHERE seq=3");
+        } else {
+          execDb(join(t.trialDir, JOURNAL_FILE), "UPDATE events SET uploads_sha256='' WHERE seq=3");
+        }
+
+        const beforeCount = journalKinds(t.trialDir).length;
+        const rec = JSON.parse((await runWorkerAsync(t.configPath, "recover", { nowS: t.nowS + 1 })).stdout);
+        const afterCount = journalKinds(t.trialDir).length;
+        assert.equal(rec.status, "STOP", `${id}-${crash}`);
+        assert.equal(afterCount, beforeCount, `${id}-${crash} must not append`);
+      }
+    }
+
+    // B13.51-02: contradictory optional expectations stop before register in non-reader mode.
+    for (const [name, patch] of [
+      ["ref", { ref: "refs/heads/other" }],
+      ["workflow_ref", { workflow_ref: "other/repo/.github/workflows/other.yml@refs/heads/main" }],
+      ["sha", { sha: "d".repeat(64) }],
+      ["workflow_path", { workflow_path: ".github/workflows/other.yml" }],
+      ["job_name", { job_name: "other" }],
+    ]) {
+      const t = setupSyntheticTrial(root, { name: `b1351-plan-${name}` });
+      const res = startTrial({
+        trialDir: t.trialDir,
+        expectations: { ...t.expectations, ...patch },
+        provenance: t.provenance,
+        expectedManifestSha256: t.expectedManifestSha256,
+        artifact: {
+          ...t.config.artifact,
+          planBytes: new Uint8Array(t.planBytes),
+          manifestBytes: new Uint8Array(t.manifestBytes),
+          packetBytes: new Uint8Array(t.packetBytes),
+          challenge: t.challenge,
+        },
+        clockMs: () => t.nowS * 1000,
+        clockS: () => t.nowS,
+        permit: issueInProcessPermit(t.trialDir, t.bindingKey),
+        openReceiver: t.openReceiver,
+      });
+      assert.equal(res.status, "STOP", name);
+      assert.equal(res.register_calls, 0, name);
+      assert.deepEqual(countRx(t.trialDir), { regs: 0, rcpts: 0 }, name);
+    }
+
+    // Positive control with matching optional expectations succeeds.
+    {
+      const t = setupSyntheticTrial(root, { name: "b1351-plan-match" });
+      const planObj = JSON.parse(t.planBytes.toString("utf8"));
+      const res = startTrial({
+        trialDir: t.trialDir,
+        expectations: {
+          ...t.expectations,
+          ref: planObj.ref,
+          workflow_ref: planObj.workflow_ref,
+          sha: planObj.workflow_oid,
+          workflow_path: ".github/workflows/probe.yml",
+          job_name: planObj.job_key,
+        },
+        provenance: t.provenance,
+        expectedManifestSha256: t.expectedManifestSha256,
+        artifact: {
+          ...t.config.artifact,
+          planBytes: new Uint8Array(t.planBytes),
+          manifestBytes: new Uint8Array(t.manifestBytes),
+          packetBytes: new Uint8Array(t.packetBytes),
+          challenge: t.challenge,
+        },
+        clockMs: () => t.nowS * 1000,
+        clockS: () => t.nowS,
+        permit: issueInProcessPermit(t.trialDir, t.bindingKey),
+        openReceiver: t.openReceiver,
+      });
+      assert.equal(res.status, "REGISTERED");
+      assert.equal(res.register_calls, 1);
+      assert.deepEqual(countRx(t.trialDir), { regs: 1, rcpts: 0 });
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("src/publisher-receiver/probe modules have no forbidden imports from test/, Python, or kit", () => {
   for (const file of ["types.ts", "strict-json.ts", "decision.ts", "storage.ts", "coordinator.ts"]) {
     const src = readFileSync(resolve(here, "../src/publisher-receiver/probe", file), "utf8");

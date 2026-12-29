@@ -247,6 +247,8 @@ export async function withExistingTrialLockAsync<T>(
   }
 }
 
+const JOURNAL_HEX64_RE = /^[0-9a-f]{64}$/;
+
 const JOURNAL_SCHEMA_SQL = `
 CREATE TABLE events (
   seq INTEGER PRIMARY KEY CHECK (seq BETWEEN 1 AND 4),
@@ -254,7 +256,9 @@ CREATE TABLE events (
   binding_key TEXT NOT NULL,
   reg_id TEXT NOT NULL,
   receipt_id TEXT NOT NULL,
-  stamp INTEGER NOT NULL
+  stamp INTEGER NOT NULL,
+  body_sha256 TEXT NOT NULL DEFAULT '',
+  uploads_sha256 TEXT NOT NULL DEFAULT ''
 );
 `;
 
@@ -291,9 +295,18 @@ export function appendJournalEvent(db: DatabaseSync, ev: JournalEvent): void {
   db.exec("BEGIN IMMEDIATE;");
   try {
     db.prepare(
-      `INSERT INTO events (seq, kind, binding_key, reg_id, receipt_id, stamp)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(ev.seq, ev.kind, ev.binding_key, ev.reg_id, ev.receipt_id, ev.stamp);
+      `INSERT INTO events (seq, kind, binding_key, reg_id, receipt_id, stamp, body_sha256, uploads_sha256)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      ev.seq,
+      ev.kind,
+      ev.binding_key,
+      ev.reg_id,
+      ev.receipt_id,
+      ev.stamp,
+      ev.body_sha256 ?? "",
+      ev.uploads_sha256 ?? "",
+    );
     db.exec("COMMIT;");
   } catch (err: unknown) {
     try {
@@ -312,6 +325,8 @@ interface RawJournalRow {
   reg_id: string;
   receipt_id: string;
   stamp: number;
+  body_sha256: string;
+  uploads_sha256: string;
 }
 
 export type JournalInspectionResult =
@@ -326,7 +341,9 @@ export function readAndValidateJournal(
   let rows: RawJournalRow[];
   try {
     rows = db
-      .prepare("SELECT seq, kind, binding_key, reg_id, receipt_id, stamp FROM events ORDER BY seq")
+      .prepare(
+        "SELECT seq, kind, binding_key, reg_id, receipt_id, stamp, body_sha256, uploads_sha256 FROM events ORDER BY seq",
+      )
       .all() as unknown as RawJournalRow[];
   } catch {
     return { ok: false, reason: "STOP_INVALID" };
@@ -337,6 +354,8 @@ export function readAndValidateJournal(
 
   const events: JournalEvent[] = [];
   let regFromJournal = "";
+  let bodyShaFromIntent = "";
+  let uploadsShaFromIntent = "";
   for (let i = 0; i < rows.length; i += 1) {
     const r = rows[i];
     if (!r) return { ok: false, reason: "STOP_INVALID" };
@@ -354,20 +373,41 @@ export function readAndValidateJournal(
       return { ok: false, reason: "STOP_TIME" };
     }
     if (i === 0) {
-      if (r.reg_id !== "" || r.receipt_id !== "") {
+      if (r.reg_id !== "" || r.receipt_id !== "" || r.body_sha256 !== "" || r.uploads_sha256 !== "") {
         return { ok: false, reason: "STOP_INVALID" };
       }
     } else if (i === 1) {
-      if (typeof r.reg_id !== "string" || r.reg_id.length === 0 || r.receipt_id !== "") {
+      if (
+        typeof r.reg_id !== "string" ||
+        r.reg_id.length === 0 ||
+        r.receipt_id !== "" ||
+        r.body_sha256 !== "" ||
+        r.uploads_sha256 !== ""
+      ) {
         return { ok: false, reason: "STOP_INVALID" };
       }
       regFromJournal = r.reg_id;
     } else if (i === 2) {
-      if (r.reg_id !== regFromJournal || r.receipt_id !== "") {
+      if (
+        r.reg_id !== regFromJournal ||
+        r.receipt_id !== "" ||
+        typeof r.body_sha256 !== "string" ||
+        !JOURNAL_HEX64_RE.test(r.body_sha256) ||
+        typeof r.uploads_sha256 !== "string" ||
+        !JOURNAL_HEX64_RE.test(r.uploads_sha256)
+      ) {
         return { ok: false, reason: "STOP_INVALID" };
       }
+      bodyShaFromIntent = r.body_sha256;
+      uploadsShaFromIntent = r.uploads_sha256;
     } else {
-      if (r.reg_id !== regFromJournal || typeof r.receipt_id !== "string" || r.receipt_id.length === 0) {
+      if (
+        r.reg_id !== regFromJournal ||
+        typeof r.receipt_id !== "string" ||
+        r.receipt_id.length === 0 ||
+        r.body_sha256 !== bodyShaFromIntent ||
+        r.uploads_sha256 !== uploadsShaFromIntent
+      ) {
         return { ok: false, reason: "STOP_INVALID" };
       }
     }
@@ -378,6 +418,8 @@ export function readAndValidateJournal(
       reg_id: r.reg_id,
       receipt_id: r.receipt_id,
       stamp: r.stamp,
+      body_sha256: r.body_sha256,
+      uploads_sha256: r.uploads_sha256,
     });
   }
   return { ok: true, events };

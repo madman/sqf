@@ -1,4 +1,5 @@
 export const CONTRACT_VERSION = "sqf.probe.decision.v1-draft";
+export const PINNED_API_VERSION = "2026-03-10";
 
 const DECIMAL_ID_RE = /^[1-9][0-9]*$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
@@ -309,14 +310,14 @@ function checkExpectations(exp) {
   if (exp.plan_sha256_kind !== "synthetic_placeholder" && exp.plan_sha256_kind !== "plan_wire_sha256") {
     return { ok: false, reason: "STOP_PLAN_HASH_KIND" };
   }
-  if (exp.sha !== undefined && !isHex64(exp.sha)) {
-    return { ok: false, reason: "STOP_INVALID" };
-  }
-  if (exp.key_pin !== undefined && (typeof exp.key_pin !== "string" || exp.key_pin.length === 0)) {
+  if (typeof exp.key_pin !== "string" || exp.key_pin.length === 0) {
     return { ok: false, reason: "STOP_KEY" };
   }
-  if (exp.packet_sha256 !== undefined && !isHex64(exp.packet_sha256)) {
+  if (typeof exp.packet_sha256 !== "string" || !isHex64(exp.packet_sha256)) {
     return { ok: false, reason: "STOP_PACKET_HASH" };
+  }
+  if (exp.sha !== undefined && !isHex64(exp.sha)) {
+    return { ok: false, reason: "STOP_INVALID" };
   }
   return { ok: true };
 }
@@ -330,8 +331,17 @@ function asSafeIntFromRaw(v, fromRaw) {
   return null;
 }
 
+function checkApiVersion(resp, exp) {
+  const expected = exp.api_version ?? PINNED_API_VERSION;
+  if (resp.version !== undefined && resp.version !== expected) {
+    return false;
+  }
+  return true;
+}
+
 function evaluateReader(reader, exp, runner) {
   if (!isPlainObject(reader)) return { status: "STOP", reason: "STOP_INVALID" };
+  if (!isPlainObject(runner)) return { status: "STOP", reason: "STOP_INVALID" };
   if (reader.clock_known !== true) return { status: "STOP", reason: "STOP_TIME" };
   if (!isSafeInt(reader.bind_start_ms)) return { status: "STOP", reason: "STOP_TIME" };
   if (!isSafeInt(exp.receipt_latest_ms) || !isSafeInt(exp.start_end_ms) || !isSafeInt(exp.close_ms)) {
@@ -349,6 +359,7 @@ function evaluateReader(reader, exp, runner) {
     }
   }
   if (!isPlainObject(dispatch)) return { status: "STOP", reason: "STOP_INVALID" };
+  if (!checkApiVersion(dispatch, exp)) return { status: "STOP", reason: "STOP_API_VERSION" };
   const dispatchEarliest = asSafeIntFromRaw(dispatch.earliest_ms, dispatchFromRaw);
   const dispatchLatest = asSafeIntFromRaw(dispatch.latest_ms, dispatchFromRaw);
   if (dispatchEarliest === null || dispatchLatest === null) {
@@ -392,19 +403,29 @@ function evaluateReader(reader, exp, runner) {
     return { status: "STOP", reason: "STOP_READER_URL" };
   }
 
-  if (runner) {
-    if ("job_id" in runner) return { status: "STOP", reason: "STOP_SELF_ID" };
-    if (runner.REQUEST_ID !== exp.request_id) return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
-    if (runner.PLAN_SHA256 !== exp.plan_sha256) return { status: "STOP", reason: "STOP_PLAN_HASH" };
-    if (runner.GITHUB_RUN_ID !== rid) return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
-    if (runner.GITHUB_RUN_ATTEMPT !== "1") return { status: "STOP", reason: "STOP_ATTEMPT" };
-    if (runner.GITHUB_JOB !== (exp.job_name ?? "measure")) return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
-    if (runner.GITHUB_REPOSITORY !== exp.repository) return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
-    if (runner.GITHUB_REPOSITORY_ID !== exp.repository_id) return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
-    if (runner.GITHUB_REPOSITORY_OWNER_ID !== exp.owner_id) return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
-    const checkRes = normalizeCanonicalId(runner.CHECK_ID);
-    if (!checkRes.ok) return { status: "STOP", reason: checkRes.reason };
+  // Runner validation (runner is required in reader mode).
+  if ("job_id" in runner) return { status: "STOP", reason: "STOP_SELF_ID" };
+  if (runner.REQUEST_ID !== exp.request_id) return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
+  if (runner.PLAN_SHA256 !== exp.plan_sha256) return { status: "STOP", reason: "STOP_PLAN_HASH" };
+  if (runner.GITHUB_RUN_ID !== rid) return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
+  if (runner.GITHUB_RUN_ATTEMPT !== "1") return { status: "STOP", reason: "STOP_ATTEMPT" };
+  if (runner.GITHUB_JOB !== (exp.job_name ?? "measure")) return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
+  if (runner.GITHUB_REPOSITORY !== exp.repository) return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
+  if (runner.GITHUB_REPOSITORY_ID !== exp.repository_id) return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
+  if (runner.GITHUB_REPOSITORY_OWNER_ID !== exp.owner_id) return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
+  if (exp.ref !== undefined && runner.GITHUB_REF !== exp.ref) return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
+  if (exp.event_name !== undefined && runner.GITHUB_EVENT_NAME !== exp.event_name) {
+    return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
   }
+  if (exp.sha !== undefined && (runner.GITHUB_SHA !== exp.sha || runner.GITHUB_WORKFLOW_SHA !== exp.sha)) {
+    return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
+  }
+  if (exp.workflow_ref !== undefined && runner.GITHUB_WORKFLOW_REF !== exp.workflow_ref) {
+    return { status: "STOP", reason: "STOP_RUNNER_BINDING" };
+  }
+  const checkRes = normalizeCanonicalId(runner.CHECK_ID);
+  if (!checkRes.ok) return { status: "STOP", reason: checkRes.reason };
+  const checkId = checkRes.value;
 
   const polls = reader.polls;
   if (!Array.isArray(polls) || polls.length === 0) {
@@ -452,12 +473,22 @@ function evaluateReader(reader, exp, runner) {
     ) {
       return { status: "STOP", reason: "STOP_READER_INCOMPLETE" };
     }
+    if (!checkApiVersion(runResp, exp)) return { status: "STOP", reason: "STOP_API_VERSION" };
     const r = runResp.body;
     const rId = normalizeCanonicalId(r.id);
     if (!rId.ok || rId.value !== rid) return { status: "STOP", reason: rId.ok ? "STOP_RUN_ID" : rId.reason };
     if (asSafeIntFromRaw(r.run_attempt, pollFromRaw) !== 1) return { status: "STOP", reason: "STOP_ATTEMPT" };
     const rWf = normalizeCanonicalId(r.workflow_id);
     if (!rWf.ok || rWf.value !== exp.workflow_id) return { status: "STOP", reason: "STOP_READER_BINDING" };
+    if (exp.workflow_path !== undefined && r.path !== exp.workflow_path) {
+      return { status: "STOP", reason: "STOP_READER_BINDING" };
+    }
+    if (exp.event_name !== undefined && r.event !== exp.event_name) {
+      return { status: "STOP", reason: "STOP_READER_BINDING" };
+    }
+    if (exp.sha !== undefined && r.head_sha !== exp.sha) {
+      return { status: "STOP", reason: "STOP_READER_BINDING" };
+    }
     if (r.status !== "in_progress" || r.conclusion !== null) return { status: "STOP", reason: "STOP_READER_STATE" };
     if (exp.display_title !== undefined && r.display_title !== exp.display_title) {
       return { status: "STOP", reason: "STOP_MARKER" };
@@ -472,6 +503,15 @@ function evaluateReader(reader, exp, runner) {
     }
     if (!ownerId.ok || ownerId.value !== exp.owner_id) {
       return { status: "STOP", reason: "STOP_READER_BINDING" };
+    }
+    for (const actorKey of ["actor", "triggering_actor"]) {
+      if (r[actorKey] !== undefined) {
+        if (!isPlainObject(r[actorKey])) return { status: "STOP", reason: "STOP_READER_BINDING" };
+        const actorRes = normalizeCanonicalId(r[actorKey].id);
+        if (!actorRes.ok || actorRes.value !== exp.actor_id) {
+          return { status: "STOP", reason: "STOP_ACTOR" };
+        }
+      }
     }
     const runStartedAt = asSafeIntFromRaw(r.run_started_at_ms, pollFromRaw);
     if (runStartedAt === null) return { status: "STOP", reason: "STOP_TIME" };
@@ -496,6 +536,7 @@ function evaluateReader(reader, exp, runner) {
     ) {
       return { status: "STOP", reason: "STOP_READER_INCOMPLETE" };
     }
+    if (!checkApiVersion(jobsResp, exp)) return { status: "STOP", reason: "STOP_API_VERSION" };
     const jobs = jobsResp.body.jobs;
     if (!Array.isArray(jobs)) return { status: "STOP", reason: "STOP_READER_INCOMPLETE" };
     if (jobs.length > 1) return { status: "STOP", reason: "STOP_CARDINALITY" };
@@ -516,14 +557,22 @@ function evaluateReader(reader, exp, runner) {
     if (!jRunId.ok || jRunId.value !== rid || job.run_url !== runUrl) {
       return { status: "STOP", reason: "STOP_READER_URL" };
     }
-    if (job.name !== (exp.job_name ?? "measure") || job.status !== "in_progress" || job.conclusion !== null) {
+    if (
+      job.name !== (exp.job_name ?? "measure") ||
+      job.status !== "in_progress" ||
+      job.conclusion !== null ||
+      (job.completed_at !== undefined && job.completed_at !== null)
+    ) {
       return { status: "STOP", reason: "STOP_READER_STATE" };
     }
     if (job.run_attempt !== undefined && asSafeIntFromRaw(job.run_attempt, pollFromRaw) !== 1) {
       return { status: "STOP", reason: "STOP_ATTEMPT" };
     }
-    const expectedCheckUrl = runner ? `${apiBase}/check-runs/${runner.CHECK_ID}` : undefined;
-    if (expectedCheckUrl !== undefined && job.check_run_url !== expectedCheckUrl) {
+    if (exp.sha !== undefined && job.head_sha !== undefined && job.head_sha !== exp.sha) {
+      return { status: "STOP", reason: "STOP_READER_BINDING" };
+    }
+    const expectedCheckUrl = `${apiBase}/check-runs/${checkId}`;
+    if (job.check_run_url !== expectedCheckUrl) {
       return { status: "STOP", reason: "STOP_CHECK_URL" };
     }
     const jobStartedAt = asSafeIntFromRaw(job.started_at_ms, pollFromRaw);
@@ -543,7 +592,7 @@ function evaluateReader(reader, exp, runner) {
         run_id: rid,
         attempt: "1",
         job_id: jidRes.value,
-        check_run_id: runner ? runner.CHECK_ID : null,
+        check_run_id: checkId,
       },
     };
   }
@@ -565,12 +614,8 @@ function checkBindingObject(b, exp) {
   }
   if (repo.value !== exp.repository_id) return { ok: false, reason: "STOP_BINDING" };
   if (b.attempt !== "1") return { ok: false, reason: "STOP_ATTEMPT" };
-  if (exp.packet_sha256 !== undefined && b.packet_sha256 !== exp.packet_sha256) {
-    return { ok: false, reason: "STOP_PACKET_HASH" };
-  }
-  if (exp.key_pin !== undefined && b.key_pin !== exp.key_pin) {
-    return { ok: false, reason: "STOP_KEY" };
-  }
+  if (b.packet_sha256 !== exp.packet_sha256) return { ok: false, reason: "STOP_PACKET_HASH" };
+  if (b.key_pin !== exp.key_pin) return { ok: false, reason: "STOP_KEY" };
   return {
     ok: true,
     binding: {
@@ -587,10 +632,8 @@ function checkBindingObject(b, exp) {
 
 function checkBridge(bridge, exp) {
   if (!isPlainObject(bridge)) return { ok: false, reason: "STOP_BINDING" };
-  if (bridge.history_valid === false) return { ok: false, reason: "STOP_INVALID" };
-  if (bridge.updated_rows !== undefined && bridge.updated_rows !== 1) {
-    return { ok: false, reason: "STOP_INVALID" };
-  }
+  if (bridge.history_valid !== true) return { ok: false, reason: "STOP_INVALID" };
+  if (bridge.updated_rows !== 1) return { ok: false, reason: "STOP_INVALID" };
   const rows = bridge.rows;
   if (!Array.isArray(rows) || rows.length !== 1) {
     return { ok: false, reason: "STOP_BINDING" };
@@ -603,23 +646,17 @@ function checkBridge(bridge, exp) {
 }
 
 function checkProvenance(ctx, exp) {
-  if (!isPlainObject(ctx)) return { ok: true };
-  if (ctx.provenance_verified === false) return { ok: false, reason: "STOP_PROVENANCE" };
-  if (exp.key_pin !== undefined && ctx.key_pin !== undefined && ctx.key_pin !== exp.key_pin) {
-    return { ok: false, reason: "STOP_KEY" };
-  }
-  if (exp.packet_sha256 !== undefined && ctx.packet_sha256 !== undefined && ctx.packet_sha256 !== exp.packet_sha256) {
-    return { ok: false, reason: "STOP_PACKET_HASH" };
-  }
-  if (ctx.plan_sha256 !== undefined && ctx.plan_sha256 !== exp.plan_sha256) {
-    return { ok: false, reason: "STOP_PLAN_HASH" };
-  }
+  if (!isPlainObject(ctx)) return { ok: false, reason: "STOP_PROVENANCE" };
+  if (ctx.provenance_verified !== true) return { ok: false, reason: "STOP_PROVENANCE" };
+  if (ctx.key_pin !== exp.key_pin) return { ok: false, reason: "STOP_KEY" };
+  if (ctx.packet_sha256 !== exp.packet_sha256) return { ok: false, reason: "STOP_PACKET_HASH" };
+  if (ctx.plan_sha256 !== exp.plan_sha256) return { ok: false, reason: "STOP_PLAN_HASH" };
   return { ok: true };
 }
 
 function evaluateRecover(input, exp) {
   const journal = input.journal;
-  if (!isPlainObject(journal) || journal.present === false || !Array.isArray(journal.events)) {
+  if (!isPlainObject(journal) || journal.present !== true || !Array.isArray(journal.events)) {
     return decisionResult("STOP", ["STOP_INVALID"]);
   }
   const events = journal.events;
@@ -657,15 +694,19 @@ function evaluateRecover(input, exp) {
   if (!isPlainObject(time) || time.precision !== "second" || time.clock_known !== true) {
     return decisionResult("STOP", ["STOP_TIME"]);
   }
-  if (!isSafeInt(time.now_s) || !isSafeInt(time.close_s)) {
+  if (!isSafeInt(time.now_s) || !isSafeInt(time.close_s) || !isSafeInt(exp.close_ms)) {
     return decisionResult("STOP", ["STOP_TIME"]);
   }
-  if (time.now_s < events[n - 1].stamp || time.now_s >= time.close_s) {
+  const pinnedCloseS = Math.floor(exp.close_ms / 1000);
+  if (time.close_s > pinnedCloseS) {
+    return decisionResult("STOP", ["STOP_TIME"]);
+  }
+  if (time.now_s < events[n - 1].stamp || time.now_s >= time.close_s || time.now_s * 1000 >= exp.close_ms) {
     return decisionResult("STOP", ["STOP_TIME"]);
   }
 
   const rx = input.receiver;
-  if (!isPlainObject(rx) || rx.present === false) {
+  if (!isPlainObject(rx) || rx.present !== true) {
     return decisionResult("STOP", ["STOP_INVALID"]);
   }
   const prov = checkProvenance(rx, exp);
@@ -676,16 +717,22 @@ function evaluateRecover(input, exp) {
     return decisionResult("STOP", ["STOP_INVALID"]);
   }
 
-  const hasReceipt = rx.receipt_id !== null && rx.receipt_id !== undefined && rx.receipt_id !== "";
-  if (!hasReceipt && n === 4) {
+  const receiptAbsent = rx.receipt_id === null || rx.receipt_id === undefined || rx.receipt_id === "";
+  if (!receiptAbsent && typeof rx.receipt_id !== "string") {
+    return decisionResult("STOP", ["STOP_INVALID"]);
+  }
+  if (receiptAbsent && n === 4) {
     const code = rx.registration_id === regFromJournal ? "STOP_LOST_RECEIPT" : "STOP_LOST_RECEIPT+REG_ID";
     return decisionResult("STOP", [code]);
   }
   if (n >= 2 && rx.registration_id !== regFromJournal) {
     return decisionResult("STOP", ["STOP_REG_ID"]);
   }
-  if (!hasReceipt) {
+  if (receiptAbsent) {
     return decisionResult("STOP", [n === 3 ? "STOP_UNCERTAIN" : "STOP_REG_ONLY"]);
+  }
+  if (rx.receipt_complete !== true) {
+    return decisionResult("STOP", ["STOP_INCOMPLETE_RECEIPT"]);
   }
   if (n < 3) {
     return decisionResult("STOP", ["STOP_ORDER"]);
@@ -766,13 +813,10 @@ export function evaluateProbeDecision(input) {
   }
 
   if (readerBinding) {
-    for (const k of ["request_id", "plan_sha256", "repository_id", "run_id", "attempt", "job_id"]) {
+    for (const k of ["request_id", "plan_sha256", "repository_id", "run_id", "attempt", "job_id", "check_run_id"]) {
       if (bridgeRes.binding[k] !== readerBinding[k]) {
         return decisionResult("STOP", ["STOP_BINDING"]);
       }
-    }
-    if (readerBinding.check_run_id !== null && bridgeRes.binding.check_run_id !== readerBinding.check_run_id) {
-      return decisionResult("STOP", ["STOP_BINDING"]);
     }
   }
 

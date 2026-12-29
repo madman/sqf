@@ -316,6 +316,9 @@ function checkExpectations(exp) {
   if (typeof exp.packet_sha256 !== "string" || !isHex64(exp.packet_sha256)) {
     return { ok: false, reason: "STOP_PACKET_HASH" };
   }
+  if (exp.ref !== undefined && (typeof exp.ref !== "string" || exp.ref.trim().length === 0)) {
+    return { ok: false, reason: "STOP_INVALID" };
+  }
   if (exp.sha !== undefined && !isHex64(exp.sha)) {
     return { ok: false, reason: "STOP_INVALID" };
   }

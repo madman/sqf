@@ -356,6 +356,15 @@ test("B13.44 regressions: fail-closed bridge, provenance, recovery, reader, and 
   assertStopped("B13.45-late-dispatch-response-after-poll", s, "STOP_TIME");
 });
 
+test("malformed ref pins stop before branch matching", () => {
+  for (const ref of [null, 42, false, "", " "]) {
+    const s = makeBaseSnapshot("start");
+    s.expectations.ref = ref;
+    s.runner.GITHUB_REF = ref;
+    assertStopped("invalid-ref-pin", s, "STOP_INVALID");
+  }
+});
+
 test("evaluate.mjs is pure with zero imports or runtime side effects", () => {
   const source = readFileSync(join(here, "probe/evaluate.mjs"), "utf8");
   for (const forbidden of [/\bimport\s/, /\brequire\s*\(/, /\bprocess\./, /\bDate\.now\b/, /\bMath\.random\b/, /\bfetch\s*\(/]) {

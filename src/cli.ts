@@ -33,6 +33,9 @@ import {
 import { ReconcileDecodeError, decodeReconcileInputBytes } from "./reconcile/decode.js";
 import { reconcile } from "./reconcile/reconcile.js";
 import { formatReconcileReportJson } from "./reconcile/report.js";
+import { replayCiPackage } from "./replay-ci/replay.js";
+import { formatReplayCiReportJson } from "./replay-ci/report.js";
+import { EXIT_CODE_BY_STATUS } from "./replay-ci/types.js";
 import { formatReportJson } from "./report/json.js";
 import { RouteDecodeError, decodeRouteInputBytes } from "./route/decode.js";
 import { formatRouteReportJson } from "./route/report.js";
@@ -391,6 +394,36 @@ async function runValidateExternal(args: readonly string[]): Promise<number> {
   return outcome.exitCode;
 }
 
+async function runReplayCi(args: readonly string[]): Promise<number> {
+  const dirPath = args[1];
+  if (args.length !== 2 || dirPath === undefined || dirPath.length === 0) {
+    writeStderr("usage: sqf replay-ci DIR");
+    return 3;
+  }
+
+  let output: string;
+  let exitCode: number;
+  try {
+    const report = replayCiPackage(dirPath);
+    output = formatReplayCiReportJson(report);
+    exitCode = EXIT_CODE_BY_STATUS[report.result];
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    writeStderr(`internal replay-ci error: ${detail}`);
+    return 3;
+  }
+
+  try {
+    await writeStdoutAll(output);
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    writeStderr(`cannot write output: ${detail}`);
+    return 3;
+  }
+
+  return exitCode;
+}
+
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
   const command = args[0];
@@ -403,6 +436,9 @@ async function main(): Promise<number> {
   if (command === "validate-external") {
     return runValidateExternal(args);
   }
+  if (command === "replay-ci") {
+    return runReplayCi(args);
+  }
   const filePath = args[1];
   if (
     args.length !== 2 ||
@@ -411,7 +447,7 @@ async function main(): Promise<number> {
     filePath.length === 0
   ) {
     writeStderr(
-      "usage: sqf <demo|reconcile|route> FILE | sqf import-ci --control CONTROL.json --case CASE.json | sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR | sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report REPORT.json --evidence DIR",
+      "usage: sqf <demo|reconcile|route> FILE | sqf import-ci --control CONTROL.json --case CASE.json | sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR | sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report REPORT.json --evidence DIR | sqf replay-ci DIR",
     );
     return 2;
   }

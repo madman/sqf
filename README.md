@@ -270,6 +270,23 @@ sqf replay-ci DIR
 
 Пріоритет підсумку: `invalid` → `mismatch` → `incomplete` → `consistent`. Команда не читає `expected/`, не виконує вміст архівів і не доводить автентичність самостійно переписаного пакета.
 
+### Відновлення даних CI (`sqf collect-ci recover` та `sqf replay-ci SUPPLEMENT_DIR`)
+
+Перша команда виконує **лише GET-читання** (без `POST`/dispatch) для зафіксованого початкового пакета в `.sqf/runs/<REQUEST_ID>/`, який зупинився на `queued` із `run_not_completed` та підтвердженим `run_id`. Друга команда працює повністю локально (`get_count: 0`, `post_count: 0`).
+
+```sh
+sqf collect-ci recover REQUEST_ID --source-sha256 SOURCE_COMPLETE_SHA256
+sqf replay-ci .sqf/runs/recovery-<RUN_ID>
+```
+
+- **Змінна середовища для `recover`:** `SQF_GITHUB_TOKEN` (використовується лише для GET-запитів до `api.github.com` і ніколи не передається у сховище артефактів).
+- **Дозволені HTTPS-хости сховища для `recover` (один контрольований `302` на ZIP, без повторних редиректів):** `productionresultssa6.blob.core.windows.net`, `productionresultssa12.blob.core.windows.net`. Політика інших команд (`plan`, `run`) не змінюється.
+- **Файли доповнення (точний набір із 8 файлів у `.sqf/runs/recovery-<RUN_ID>/`):** `run.json`, `jobs.json`, `artifacts.json`, `build.zip`, `raw.zip`, `final.json`, `observation.json`, `complete.json` (записується останнім).
+- **Версіонування схем:** нові доповнення записуються зі схемою `sqf-ci-recovery-supplement/1`. Читач `sqf replay-ci` також приймає маркер пілотної схеми `sqf-b13.105-supplement/1` без міграції файлів оператора на місці. Оскільки вихідний `recover.mjs` із `SQF_B13.106.zip` не входить до цього репозиторію, оператор має звірити реальне доповнення пілота локально.
+- **Збережені обмеження доказовості:** `original_result: "incomplete"`, `history_gap: true`, `job_upload_binding: "unverified"`, `independent_witness: false`, `trusted_time: false`, `decision: null`.
+- **Коди завершення `sqf collect-ci recover`:** `0` — `consistent` (`verified_zips: 2`, `8 GET`, `0 POST` на одній сторінці), `1` — `stop` або `mismatch`, `2` — помилка аргументів або `incomplete`, `3` — `invalid`.
+- **Коди завершення `sqf replay-ci SUPPLEMENT_DIR`:** `0` — `consistent`, `1` — `mismatch`, `2` — `incomplete`, `3` — `invalid`. `supplement_sha256` обчислюється безпосередньо з байтів `complete.json` на диску.
+
 ## Ізольовані модулі (ще не підключені до CLI)
 
 У репозиторії також є три модулі з власними тестами, які **поки не мають окремих команд у `src/cli.ts`**:

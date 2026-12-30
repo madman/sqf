@@ -4,6 +4,7 @@ import {
   CollectDecodeError,
   encodeExactJsonBytes,
   isLowerUuidV4,
+  makeGitHubApiHeaders,
   normalizeRefResponse,
   normalizeRepoResponse,
   normalizeUserResponse,
@@ -16,6 +17,8 @@ import {
   COLLECTION_SUBJECT_SCHEMA,
   DEFAULT_PLAN_TTL_MS,
   GITHUB_API_HOST,
+  GITHUB_JSON_ACCEPT,
+  GITHUB_RAW_ACCEPT,
   PLAN_LIVE_PROFILE,
   PLAN_V2_SCHEMA,
   type CollectionRunState,
@@ -26,13 +29,6 @@ import {
   type SanitizedCallRecord,
   type SourceOrigin,
 } from "./types.js";
-
-function makeApiHeaders(apiVersion: string): Readonly<Record<string, string>> {
-  return {
-    accept: "application/vnd.github+json",
-    "x-github-api-version": apiVersion,
-  };
-}
 
 function isoUtc(ms: number): string {
   return new Date(ms).toISOString();
@@ -64,7 +60,11 @@ export async function planCiCollection(opts: PlanCiOptions): Promise<PlanCiResul
     return stop("invalid_request_uuid");
   }
 
-  const doGet = async (phase: string, path: string): Promise<{ ok: true; body: Uint8Array } | { ok: false; reason: string }> => {
+  const doGet = async (
+    phase: string,
+    path: string,
+    accept: string = GITHUB_JSON_ACCEPT,
+  ): Promise<{ ok: true; body: Uint8Array } | { ok: false; reason: string }> => {
     seq += 1;
     const startedAt = clock.nowMs();
     const monoStart = clock.monotonicMs();
@@ -72,7 +72,7 @@ export async function planCiCollection(opts: PlanCiOptions): Promise<PlanCiResul
     const res = await transport.request({
       method: "GET",
       url,
-      headers: makeApiHeaders(target.api_version),
+      headers: makeGitHubApiHeaders(target.api_version, accept),
       sendCredentials: true,
     });
     const elapsed = Math.max(0, clock.monotonicMs() - monoStart);
@@ -148,7 +148,7 @@ export async function planCiCollection(opts: PlanCiOptions): Promise<PlanCiResul
 
   // 5. GET workflow YAML bytes at fixed SHA
   const yamlPath = `/repos/${target.repository}/contents/${target.path}?ref=${target.head_sha}`;
-  const yamlRes = await doGet("plan_workflow_yaml", yamlPath);
+  const yamlRes = await doGet("plan_workflow_yaml", yamlPath, GITHUB_RAW_ACCEPT);
   if (!yamlRes.ok) return stop(yamlRes.reason);
   if (sha256Hex(yamlRes.body) !== target.workflow_sha256) {
     return stop("workflow_yaml_sha256_mismatch");

@@ -1232,3 +1232,80 @@ for (const mode of [
     }
   });
 }
+
+for (const output of ["report.json", "complete.json", "attempts/1/dispatch.json"]) {
+  test("B13.89 preserve late collision " + output, async () => {
+    const root = makeTempDir();
+    try {
+      initGitRepo(root);
+      const fixture = makeLiveTestFixture();
+      const { target, expected } = fixture;
+      const { planDir, planSha256 } = seedPlanPackage(root, { target, expected });
+      const mock = makeMockFetch(fixture, planSha256);
+      const dest = join(planDir, output);
+      const fetchImpl = async (url, init) => {
+        if (init.method === "POST") {
+          assert.ok(existsSync(join(planDir, "intent.json")));
+          if (output.startsWith("attempts/")) mkdirSync(join(planDir, "attempts", "1"), { recursive: true });
+          writeFileSync(dest, "existing", { flag: "wx" });
+        }
+        return mock.fetchImpl(url, init);
+      };
+      const run = () => runCollectCiRun({
+        worktreeRoot: root, requestId: TEST_REQUEST_ID, approvedPlanSha256: planSha256,
+        env: { SQF_GITHUB_TOKEN: SECRET_TOKEN }, target, expected, fetchImpl,
+        clock: makeClock(BASE_NOW_MS),
+      });
+      const result = await run();
+      assert.equal(result.post_count, 1);
+      assert.equal(readFileSync(dest, "utf8") === "existing", true,
+        "existing output must survive, got " + result.status + " exit " + result.exit_code);
+      assert.equal(result.record_complete, false);
+      assert.notEqual(result.exit_code, 0);
+      assert.ok(existsSync(join(planDir, "intent.json")));
+      assert.equal((await run()).post_count, 0);
+      assert.equal(mock.recorded.filter(c => c.method === "POST").length, 1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const [kind, reason] of [
+  ["missing", "redirect_location_missing"],
+  ["foreign", "redirect_host_not_allowed"],
+]) {
+  test("B13.89 preserve redirect reason " + kind, async () => {
+    const root = makeTempDir();
+    try {
+      initGitRepo(root);
+      const fixture = makeLiveTestFixture();
+      const { target, expected } = fixture;
+      const { planDir, planSha256 } = seedPlanPackage(root, { target, expected });
+      const mock = makeMockFetch(fixture, planSha256);
+      const fetchImpl = async (url, init) => {
+        if (new URL(url).pathname.endsWith("/" + BUILD_ART_ID + "/zip")) {
+          const headers = kind === "missing" ? {} : {
+            location: "https://other.invalid/" + SECRET_LOC_PATH + "?sig=" + SECRET_LOC_QUERY,
+          };
+          return new Response(null, { status: 302, headers });
+        }
+        return mock.fetchImpl(url, init);
+      };
+      const result = await runCollectCiRun({
+        worktreeRoot: root, requestId: TEST_REQUEST_ID, approvedPlanSha256: planSha256,
+        env: { SQF_GITHUB_TOKEN: SECRET_TOKEN }, target, expected, fetchImpl,
+        clock: makeClock(BASE_NOW_MS),
+      });
+      assert.equal(result.status, "invalid");
+      scanDirForSecrets(planDir);
+      const live = JSON.parse(readFileSync(join(planDir, "report.json"), "utf8"));
+      const replay = replayCollectionPackage(planDir);
+      for (const report of [live, replay]) {
+        assert.equal(report.checks.find(c => c.id === "archive_digests").reason, reason);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}

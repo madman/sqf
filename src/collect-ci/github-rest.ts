@@ -20,6 +20,7 @@ import {
   type CiTransport,
   type CiTransportRequest,
   type CiTransportResponse,
+  type RedirectRejectionReason,
   type TargetBinding,
 } from "./types.js";
 
@@ -895,7 +896,8 @@ export function createGitHubRestExecutionTransport(
         }
         usedArtifactIds.add(idStr);
         getCount += 1;
-        return executeFetch(
+        let redirectError: RedirectRejectionReason | undefined;
+        const dlRes = await executeFetch(
           req.url,
           "GET",
           {
@@ -918,7 +920,8 @@ export function createGitHubRestExecutionTransport(
                 pendingBlobUrl = validated.url.toString();
                 return { location: validated.url.toString() };
               }
-              // Never return an invalid/unapproved Location header value.
+              // Never return an invalid/unapproved Location header value; only the fixed code.
+              redirectError = validated.reason as RedirectRejectionReason;
               return {};
             }
             return {};
@@ -926,6 +929,7 @@ export function createGitHubRestExecutionTransport(
           false,
           true,
         );
+        return redirectError !== undefined ? { ...dlRes, redirectError } : dlRes;
       }
 
       stopped = true;

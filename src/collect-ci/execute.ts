@@ -54,6 +54,7 @@ import {
   publishCompleteJson,
   readBoundedFileNoFollow,
   writeFileAtomic,
+  writeFileExclusiveAtomic,
 } from "./storage.js";
 import {
   COLLECTION_EVIDENCE_SCHEMA,
@@ -74,6 +75,7 @@ import {
   MAX_JSON_BYTES,
   MAX_ZIP_BYTES,
   REDACTED_STORAGE_PATH,
+  REDIRECT_REJECTION_REASONS,
   type CollectionEvidence,
   type CollectionIntent,
   type CollectionReport,
@@ -417,13 +419,14 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
   }
 
   const isTransportStopped = (): boolean => transport.stopped === true;
+  const redirectRejectionSet = new Set<string>(REDIRECT_REJECTION_REASONS);
   const doGetRaw = async (
     phase: string,
     urlStr: string,
     sendCredentials: boolean,
     accept: string = GITHUB_JSON_ACCEPT,
   ): Promise<
-    | { ok: true; status: number; headers: Readonly<Record<string, string>>; body: Uint8Array; parsedUrl: URL }
+    | { ok: true; status: number; headers: Readonly<Record<string, string>>; body: Uint8Array; parsedUrl: URL; redirectError?: RedirectRejectionReason }
     | { ok: false; status: number | null; timedOut: boolean; reason: string; parsedUrl: URL; transportStopped: boolean }
   > => {
     const parsedUrl = new URL(urlStr);
@@ -500,7 +503,16 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     if (res.timeout) {
       return { ok: false, status: null, timedOut: true, reason: `${phase}_timeout`, parsedUrl, transportStopped: isTransportStopped() };
     }
-    return { ok: true, status: res.status, headers: res.headers, body: res.body, parsedUrl };
+    return {
+      ok: true,
+      status: res.status,
+      headers: res.headers,
+      body: res.body,
+      parsedUrl,
+      ...(res.redirectError !== undefined && redirectRejectionSet.has(res.redirectError)
+        ? { redirectError: res.redirectError }
+        : {}),
+    };
   };
 
   // 3. Re-verify live bindings via GET before creating intent or sending POST.
@@ -653,6 +665,14 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     transform: "intent_file",
   });
 
+  const writeNewOutputFile = (filePath: string, bytes: Uint8Array): void => {
+    if (isLive) {
+      writeFileExclusiveAtomic(filePath, bytes, true);
+    } else {
+      writeFileAtomic(filePath, bytes, false);
+    }
+  };
+
   const attemptDir = join(planDirAbs, "attempts", "1");
   const writeProjection = (
     relPath: string,
@@ -661,7 +681,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     transform: ProjectionEntry["transform"] = "allowlist_projection",
     pointer = "",
   ): string => {
-    writeFileAtomic(join(attemptDir, relPath), bytes, isLive);
+    writeNewOutputFile(join(attemptDir, relPath), bytes);
     const digest = sha256Hex(bytes);
     projections.push({
       id,
@@ -707,17 +727,21 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       calls,
       ...(paginationStreams.length > 0 ? { pagination: paginationStreams } : {}),
     };
-    writeFileAtomic(join(planDirAbs, "evidence.json"), encodeExactJsonBytes(evidence), isLive);
-    writeFileAtomic(join(planDirAbs, "report.json"), new TextEncoder().encode(formatCollectionReportJson(report)), isLive);
-    writeFileAtomic(join(planDirAbs, "report.md"), new TextEncoder().encode(formatCollectionReportMd(report)), isLive);
+    writeNewOutputFile(join(planDirAbs, "evidence.json"), encodeExactJsonBytes(evidence));
+    writeNewOutputFile(join(planDirAbs, "report.json"), new TextEncoder().encode(formatCollectionReportJson(report)));
+    writeNewOutputFile(join(planDirAbs, "report.md"), new TextEncoder().encode(formatCollectionReportMd(report)));
 
     if (recordComplete) {
-      publishCompleteJson(planDirAbs, {
-        origin: plan.origin,
-        mode: plan.mode,
-        request_id: plan.request_id,
-        result: report.result,
-      });
+      publishCompleteJson(
+        planDirAbs,
+        {
+          origin: plan.origin,
+          mode: plan.mode,
+          request_id: plan.request_id,
+          result: report.result,
+        },
+        isLive,
+      );
     }
 
     return {
@@ -1323,6 +1347,20 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     }
     let zipBody: Uint8Array;
     if (firstRes.status === 302) {
+      if (firstRes.redirectError !== undefined) {
+        const rejectSrc = recordRedirectRejection(
+          `download_${role}_init`,
+          firstRes.status,
+          firstRes.redirectError,
+        );
+        recordDigestProblem({
+          id: "archive_digests",
+          status: "invalid",
+          reason: firstRes.redirectError,
+          sources: [...artsSources, rejectSrc],
+        });
+        continue;
+      }
       const location = getHeaderInsensitive(firstRes.headers, "location");
       const validated = validateRedirectUrl(location, target.allowed_storage_hosts, plan.mode);
       if (!validated.ok) {

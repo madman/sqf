@@ -4,6 +4,7 @@ import {
   constants,
   fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -322,6 +323,53 @@ export function writeFileAtomic(filePath: string, bytes: Uint8Array, strictFsync
 }
 
 /**
+ * Atomically publish a NEW file without ever replacing an existing destination (or symlink).
+ * Uses a synced temp file + hard link (`linkSync`, fails with EEXIST) + unlink of temp name + dir fsync.
+ * Checks parent directory components for symlinks before creating.
+ */
+export function writeFileExclusiveAtomic(filePath: string, bytes: Uint8Array, strictFsync = false): void {
+  const dir = dirname(filePath);
+  const symCheck = checkNoSymlinkPath(dir);
+  if (!symCheck.ok) {
+    throw new Error(symCheck.reason);
+  }
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const symAfter = checkNoSymlinkPath(dir);
+  if (!symAfter.ok) {
+    throw new Error(symAfter.reason);
+  }
+  const tmpPath = join(dir, `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  const fd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+  try {
+    let offset = 0;
+    while (offset < bytes.byteLength) {
+      offset += writeSync(fd, bytes, offset, bytes.byteLength - offset);
+    }
+    fsyncSync(fd);
+  } catch (err) {
+    closeSync(fd);
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+  closeSync(fd);
+  try {
+    // linkSync fails atomically with EEXIST if filePath already exists (never overwrites).
+    linkSync(tmpPath, filePath);
+  } finally {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+  }
+  fsyncDir(dir, strictFsync);
+}
+
+/**
  * Exclusively create intent.json with O_CREAT | O_EXCL and fsync.
  * Returns false if the file already exists (another execution already claimed this plan).
  * When strictFsync is true, directory fsync failure throws explicitly.
@@ -383,6 +431,7 @@ export function publishCompleteJson(
     readonly request_id: string;
     readonly result: ReplayStatus;
   },
+  exclusive = false,
 ): CollectionComplete {
   const files: CompleteFileEntry[] = [];
   collectFilesRecursive(runDir, "", files);
@@ -395,6 +444,11 @@ export function publishCompleteJson(
     result: meta.result,
     files,
   };
-  writeFileAtomic(join(runDir, "complete.json"), encodeExactJsonBytes(complete));
+  const encoded = encodeExactJsonBytes(complete);
+  if (exclusive) {
+    writeFileExclusiveAtomic(join(runDir, "complete.json"), encoded, true);
+  } else {
+    writeFileAtomic(join(runDir, "complete.json"), encoded);
+  }
   return complete;
 }

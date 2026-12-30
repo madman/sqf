@@ -69,6 +69,7 @@ export interface CiTransportResponse {
   readonly headers: Readonly<Record<string, string>>;
   readonly body: Uint8Array;
   readonly timeout?: boolean;
+  readonly redirectError?: RedirectRejectionReason;
 }
 
 export interface CiTransport {

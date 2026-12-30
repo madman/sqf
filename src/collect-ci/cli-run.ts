@@ -13,7 +13,7 @@ import {
   isSha256Hex,
   stringifyExactJson,
 } from "./sanitize.js";
-import { B13_74_EXPECTED, B13_74_TARGET } from "./target.js";
+import { B13_74_EXPECTED, PILOT_RUN_TARGET } from "./target.js";
 import {
   DEFAULT_DEADLINE_MS,
   DEFAULT_HTTP_TIMEOUT_MS,
@@ -102,7 +102,7 @@ export function formatRunCliResultJson(result: RunCliOutput): string {
 
 export async function runCollectCiRun(opts: RunCollectCiRunOptions): Promise<RunCliOutput> {
   const env = opts.env ?? process.env;
-  const target = opts.target ?? B13_74_TARGET;
+  const target = opts.target ?? PILOT_RUN_TARGET;
   const expected = opts.expected ?? B13_74_EXPECTED;
   const clock = opts.clock ?? systemClock();
   const timeoutMs = opts.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;

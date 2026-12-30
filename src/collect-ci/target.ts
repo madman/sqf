@@ -31,3 +31,10 @@ export const B13_74_EXPECTED: readonly [ExpectedArtifact, ExpectedArtifact] = [
     sha256: "5565d90759ec998089bbffea8f6f78bb6af05e02f6fa2aa42bc4a42c87a48f7c",
   },
 ];
+
+// B13.95: exact host approved for the sqf-probe pilot only.
+// Observed on madman/sqf, not guaranteed for future downloads.
+export const PILOT_RUN_TARGET: TargetBinding = Object.freeze({
+  ...B13_74_TARGET,
+  allowed_storage_hosts: Object.freeze(["productionresultssa6.blob.core.windows.net"]),
+});

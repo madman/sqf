@@ -24,7 +24,7 @@ import {
 } from "../dist/collect-ci/github-rest.js";
 import { replayCollectionPackage } from "../dist/collect-ci/replay.js";
 import { encodeExactJsonBytes, stringifyExactJson } from "../dist/collect-ci/sanitize.js";
-import { B13_74_EXPECTED, B13_74_TARGET } from "../dist/collect-ci/target.js";
+import { B13_74_EXPECTED, B13_74_TARGET, PILOT_RUN_TARGET } from "../dist/collect-ci/target.js";
 import { DEFAULT_PLAN_TTL_MS, REDACTED_STORAGE_PATH } from "../dist/collect-ci/types.js";
 import { EXIT_CODE_BY_STATUS } from "../dist/replay-ci/types.js";
 
@@ -413,17 +413,29 @@ function scanDirForSecrets(dir) {
   walk(dir);
 }
 
-test("default empty storage policy blocks CLI and direct executeCiCollection before intent and HTTP", async () => {
+test("explicit empty storage policy blocks CLI adapter and direct executeCiCollection before intent and HTTP", async () => {
   const workDir = makeTempDir();
   try {
     initGitRepo(workDir);
     const { planDir, planSha256 } = seedPlanPackage(workDir);
     let fetchCalls = 0;
 
-    // 1. CLI subprocess with default empty B13_74_TARGET.allowed_storage_hosts
+    const blocked = await runCollectCiRun({
+      worktreeRoot: workDir, requestId: TEST_REQUEST_ID, approvedPlanSha256: planSha256,
+      env: { SQF_GITHUB_TOKEN: SECRET_TOKEN }, target: B13_74_TARGET,
+      fetchImpl: async () => { fetchCalls++; throw Error("unexpected fetch"); },
+    });
+    assert.equal(blocked.reason, "storage_policy_unconfigured");
+    assert.equal(blocked.exit_code, 1);
+    assert.equal(blocked.get_count, 0);
+    assert.equal(blocked.post_count, 0);
+    assert.equal(blocked.dispatch_state, "not_attempted");
+    assert.equal(existsSync(join(planDir, "intent.json")), false);
+
+    // The public run command now reaches local verification. Never approve a real plan.
     const cliRes = spawnSync(
       process.execPath,
-      [CLI, "collect-ci", "run", TEST_REQUEST_ID, "--approve", planSha256],
+      [CLI, "collect-ci", "run", TEST_REQUEST_ID, "--approve", "0".repeat(64)],
       {
         cwd: workDir,
         env: { PATH: process.env.PATH ?? "", SQF_GITHUB_TOKEN: SECRET_TOKEN },
@@ -434,7 +446,7 @@ test("default empty storage policy blocks CLI and direct executeCiCollection bef
     const cliOut = JSON.parse(cliRes.stdout);
     assert.equal(cliOut.ok, false);
     assert.equal(cliOut.status, "stop");
-    assert.equal(cliOut.reason, "storage_policy_unconfigured");
+    assert.equal(cliOut.reason, "plan_digest_mismatch");
     assert.equal(cliOut.get_count, 0);
     assert.equal(cliOut.post_count, 0);
     assert.equal(cliOut.dispatch_state, "not_attempted");
@@ -1304,6 +1316,63 @@ for (const [kind, reason] of [
       for (const report of [live, replay]) {
         assert.equal(report.checks.find(c => c.id === "archive_digests").reason, reason);
       }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+const pilotHost = "productionresultssa6.blob.core.windows.net";
+
+test("B13.95 only run uses the single frozen pilot host", () => {
+  assert.deepEqual(B13_74_TARGET.allowed_storage_hosts, []);
+  assert.deepEqual(PILOT_RUN_TARGET, { ...B13_74_TARGET, allowed_storage_hosts: [pilotHost] });
+  assert.ok(Object.isFrozen(PILOT_RUN_TARGET));
+  assert.ok(Object.isFrozen(PILOT_RUN_TARGET.allowed_storage_hosts));
+});
+
+for (const host of [pilotHost, "productionresultssa7.blob.core.windows.net",
+  "other.blob.core.windows.net", "sub." + pilotHost, pilotHost + ".invalid", pilotHost + "."]) {
+  test("B13.95 offline run redirect " + host, async () => {
+    const root = makeTempDir();
+    try {
+      initGitRepo(root);
+      const fixture = makeLiveTestFixture({ targetOverrides: { allowed_storage_hosts: PILOT_RUN_TARGET.allowed_storage_hosts } });
+      const { target, expected } = fixture;
+      const { planDir, planSha256 } = seedPlanPackage(root, { target, expected });
+      const mock = makeMockFetch(fixture, planSha256);
+      const storage = [];
+      const fetchImpl = async (url, init) => {
+        const u = new URL(url);
+        if (u.hostname !== "api.github.com") {
+          storage.push({ host: u.hostname, method: init.method, headers: init.headers, redirect: init.redirect });
+          return new Response(u.pathname.endsWith("/build") ? fixture.buildZip : fixture.rawZip);
+        }
+        if (u.pathname.endsWith("/zip")) {
+          const role = u.pathname.endsWith("/" + BUILD_ART_ID + "/zip") ? "build" : "raw";
+          return new Response(null, { status: 302, headers: {
+            location: "https://" + host + "/" + SECRET_LOC_PATH + "/" + role + "?sig=" + SECRET_LOC_QUERY,
+          } });
+        }
+        return mock.fetchImpl(url, init);
+      };
+      const result = await runCollectCiRun({
+        worktreeRoot: root, requestId: TEST_REQUEST_ID, approvedPlanSha256: planSha256,
+        env: { SQF_GITHUB_TOKEN: SECRET_TOKEN }, target, expected, fetchImpl, clock: makeClock(),
+      });
+      const allowed = host === pilotHost;
+      assert.equal(result.status, allowed ? "consistent" : "invalid");
+      assert.equal(result.post_count, 1);
+      assert.equal(storage.length, allowed ? 2 : 0);
+      for (const call of storage) {
+        assert.deepEqual(call, { host: pilotHost, method: "GET", headers: {}, redirect: "manual" });
+      }
+      const replay = replayCollectionPackage(planDir);
+      assert.equal(replay.result, result.status);
+      if (!allowed) {
+        assert.equal(replay.checks.find(c => c.id === "archive_digests").reason, "redirect_host_not_allowed");
+      }
+      scanDirForSecrets(planDir);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

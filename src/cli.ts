@@ -33,6 +33,8 @@ import {
 import { ReconcileDecodeError, decodeReconcileInputBytes } from "./reconcile/decode.js";
 import { reconcile } from "./reconcile/reconcile.js";
 import { formatReconcileReportJson } from "./reconcile/report.js";
+import { isCollectionPackageDir, replayCollectionPackage } from "./collect-ci/replay.js";
+import { formatCollectionReportJson } from "./collect-ci/report.js";
 import { replayCiPackage } from "./replay-ci/replay.js";
 import { formatReplayCiReportJson } from "./replay-ci/report.js";
 import { EXIT_CODE_BY_STATUS } from "./replay-ci/types.js";
@@ -404,9 +406,15 @@ async function runReplayCi(args: readonly string[]): Promise<number> {
   let output: string;
   let exitCode: number;
   try {
-    const report = replayCiPackage(dirPath);
-    output = formatReplayCiReportJson(report);
-    exitCode = EXIT_CODE_BY_STATUS[report.result];
+    if (isCollectionPackageDir(dirPath)) {
+      const colReport = replayCollectionPackage(dirPath);
+      output = formatCollectionReportJson(colReport);
+      exitCode = EXIT_CODE_BY_STATUS[colReport.result];
+    } else {
+      const report = replayCiPackage(dirPath);
+      output = formatReplayCiReportJson(report);
+      exitCode = EXIT_CODE_BY_STATUS[report.result];
+    }
   } catch (err: unknown) {
     const detail = err instanceof Error ? err.message : String(err);
     writeStderr(`internal replay-ci error: ${detail}`);

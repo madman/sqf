@@ -38,3 +38,15 @@ export const PILOT_RUN_TARGET: TargetBinding = Object.freeze({
   ...B13_74_TARGET,
   allowed_storage_hosts: Object.freeze(["productionresultssa6.blob.core.windows.net"]),
 });
+
+// B13.109: exact hosts approved for recovery GET-only reads of the pinned probe target.
+// Does NOT expand the policy for collect-ci plan or collect-ci run.
+export const RECOVERY_ALLOWED_STORAGE_HOSTS: readonly string[] = Object.freeze([
+  "productionresultssa6.blob.core.windows.net",
+  "productionresultssa12.blob.core.windows.net",
+]);
+
+export const RECOVERY_RUN_TARGET: TargetBinding = Object.freeze({
+  ...B13_74_TARGET,
+  allowed_storage_hosts: RECOVERY_ALLOWED_STORAGE_HOSTS,
+});

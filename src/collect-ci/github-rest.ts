@@ -937,3 +937,373 @@ export function createGitHubRestExecutionTransport(
     },
   };
 }
+
+export interface GitHubRestRecoveryTransportOptions {
+  readonly token: string;
+  readonly target: TargetBinding;
+  readonly runId: bigint;
+  readonly fetchImpl?: typeof fetch;
+  readonly clock?: CiClock;
+  readonly timeoutMs?: number;
+  readonly deadlineMs?: number;
+  readonly maxJsonBytes?: number;
+  readonly maxZipBytes?: number;
+}
+
+export type GitHubRestRecoveryTransport = CiTransport & {
+  readonly getCount: number;
+  readonly postCount: number;
+  readonly stopped: boolean;
+};
+
+/**
+ * Dedicated GET-only GitHub REST transport for `sqf collect-ci recover`.
+ * Completely separate from dispatch execution and planning transports.
+ * Never permits POST, never follows redirects automatically, allows at most
+ * one validated 302 per artifact ZIP to target.allowed_storage_hosts, forbids
+ * second redirects, and isolates credentials strictly to api.github.com.
+ */
+export function createGitHubRestRecoveryTransport(
+  opts: GitHubRestRecoveryTransportOptions,
+): GitHubRestRecoveryTransport {
+  const { target, runId } = opts;
+  const token = opts.token;
+  const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+  const clock = opts.clock ?? defaultMonoClock();
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  const deadlineMs = opts.deadlineMs ?? DEFAULT_DEADLINE_MS;
+  const maxJsonBytes = opts.maxJsonBytes ?? MAX_JSON_BYTES;
+  const maxZipBytes = opts.maxZipBytes ?? MAX_ZIP_BYTES;
+
+  if (typeof token !== "string" || token.length === 0) {
+    throw new GitHubRestTransportError("missing_token");
+  }
+  if (TOKEN_FORBIDDEN_CHAR_RE.test(token)) {
+    throw new GitHubRestTransportError("invalid_token");
+  }
+  if (!areAllowedStorageHostsValid(target.allowed_storage_hosts)) {
+    throw new GitHubRestTransportError("storage_policy_unconfigured");
+  }
+  if (typeof runId !== "bigint" || runId <= 0n) {
+    throw new GitHubRestTransportError("invalid_config");
+  }
+  if (typeof fetchImpl !== "function") {
+    throw new GitHubRestTransportError("invalid_config");
+  }
+  if (
+    !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 ||
+    !Number.isSafeInteger(deadlineMs) || deadlineMs <= 0 ||
+    !Number.isSafeInteger(maxJsonBytes) || maxJsonBytes <= 0 ||
+    !Number.isSafeInteger(maxZipBytes) || maxZipBytes <= 0
+  ) {
+    throw new GitHubRestTransportError("invalid_config");
+  }
+
+  const runIdStr = runId.toString(10);
+  const runPath = `/repos/${target.repository}/actions/runs/${runIdStr}`;
+  const jobsPath = `${runPath}/attempts/1/jobs`;
+  const artsPath = `${runPath}/artifacts`;
+  const dlPrefix = `/repos/${target.repository}/actions/artifacts/`;
+  const dlSuffix = "/zip";
+
+  const deadlineStart = clock.monotonicMs();
+  let getCount = 0;
+  let stopped = false;
+  let pendingBlobUrl: string | null = null;
+  const allowedArtifactIds = new Set<string>();
+  const usedArtifactIds = new Set<string>();
+
+  const fail = (code: GitHubRestTransportErrorCode): never => {
+    stopped = true;
+    throw new GitHubRestTransportError(code);
+  };
+
+  const remainingBudgetMs = (): number => {
+    const elapsed = Math.max(0, clock.monotonicMs() - deadlineStart);
+    return deadlineMs - elapsed;
+  };
+
+  const executeGet = async (
+    url: string,
+    headers: Record<string, string>,
+    maxBytes: number,
+    effectiveTimeoutMs: number,
+    onResponseHeaders?: (res: Response) => Readonly<Record<string, string>>,
+    allow302 = false,
+    rejectAnyRedirect = false,
+  ): Promise<CiTransportResponse> => {
+    const controller = new AbortController();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const abortPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        reject(new GitHubRestTransportError("transport_error"));
+      }, effectiveTimeoutMs);
+    });
+    abortPromise.catch(() => {});
+
+    try {
+      const fetchPromise = fetchImpl(url, {
+        method: "GET",
+        headers,
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      const response = await Promise.race([fetchPromise, abortPromise]);
+      const rawStatus = response.type === "opaqueredirect" && response.status === 0 ? 302 : response.status;
+
+      if (rawStatus === 403 || rawStatus === 429) {
+        stopped = true;
+        if (response.body !== null) {
+          void response.body.cancel().catch(() => {});
+        }
+        return { status: rawStatus, headers: {}, body: new Uint8Array(0) };
+      }
+
+      if (rejectAnyRedirect && rawStatus >= 300 && rawStatus < 400) {
+        stopped = true;
+        if (response.body !== null) {
+          void response.body.cancel().catch(() => {});
+        }
+        return {
+          status: rawStatus,
+          headers: {},
+          body: new Uint8Array(0),
+          redirectError: "second_redirect_forbidden",
+        };
+      }
+
+      if (allow302 && rawStatus === 302) {
+        if (response.body !== null) {
+          void response.body.cancel().catch(() => {});
+        }
+        const safeHeaders = onResponseHeaders ? onResponseHeaders(response) : {};
+        return { status: 302, headers: safeHeaders, body: new Uint8Array(0) };
+      }
+
+      if (rawStatus !== 200) {
+        stopped = true;
+        if (response.body !== null) {
+          void response.body.cancel().catch(() => {});
+        }
+        return { status: rawStatus, headers: {}, body: new Uint8Array(0) };
+      }
+
+      const respBody = await readStreamWithLimit(response, maxBytes, abortPromise);
+      const safeHeaders = onResponseHeaders ? onResponseHeaders(response) : {};
+      return { status: 200, headers: safeHeaders, body: respBody };
+    } catch (err) {
+      stopped = true;
+      if (timedOut) {
+        return { status: 0, headers: {}, body: new Uint8Array(0), timeout: true };
+      }
+      if (err instanceof GitHubRestTransportError) {
+        throw err;
+      }
+      throw new GitHubRestTransportError("transport_error");
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+  };
+
+  return {
+    kind: "live",
+    get getCount() { return getCount; },
+    get postCount() { return 0; },
+    get stopped() { return stopped; },
+    async request(req: CiTransportRequest): Promise<CiTransportResponse> {
+      if (stopped) {
+        throw new GitHubRestTransportError("transport_stopped");
+      }
+      // Strictly GET-only: POST and any other method are unconditionally forbidden.
+      if (req.method !== "GET") {
+        fail("unexpected_method");
+      }
+
+      const remMs = remainingBudgetMs();
+      if (remMs <= 0) {
+        fail("deadline_exceeded");
+      }
+      const effectiveTimeoutMs = Math.max(1, Math.min(timeoutMs, remMs));
+
+      // Storage blob GET immediately following one validated 302.
+      if (pendingBlobUrl !== null) {
+        const expectedBlobUrl = pendingBlobUrl;
+        pendingBlobUrl = null;
+        if (req.url !== expectedBlobUrl) {
+          fail("forbidden_host");
+        }
+        if (req.sendCredentials !== false || req.body !== undefined || !validateEmptyHeaders(req.headers)) {
+          fail("unexpected_request_shape");
+        }
+        const blobCheck = validateRedirectUrl(expectedBlobUrl, target.allowed_storage_hosts, "live");
+        if (!blobCheck.ok) {
+          fail("forbidden_host");
+        }
+        getCount += 1;
+        // Zero credentials, zero cookies, zero GitHub headers, forbid any second redirect.
+        return executeGet(
+          expectedBlobUrl,
+          {},
+          maxZipBytes,
+          effectiveTimeoutMs,
+          undefined,
+          false,
+          true,
+        );
+      }
+
+      // GitHub API GETs strictly for the pinned runId and verified eligible artifact IDs.
+      let parsed: URL;
+      try {
+        parsed = new URL(req.url);
+      } catch {
+        stopped = true;
+        throw new GitHubRestTransportError("invalid_url");
+      }
+      if (!isAllowedApiHostUrl(parsed)) fail("forbidden_host");
+      if (!validateAndNormalizeHeaders(req.headers, GITHUB_JSON_ACCEPT, target.api_version)) {
+        fail("unexpected_header");
+      }
+      if (req.sendCredentials !== true || req.body !== undefined) {
+        fail("unexpected_request_shape");
+      }
+
+      // GET /runs/{run_id} (initial or final run)
+      if (parsed.pathname === runPath && parsed.search === "") {
+        getCount += 1;
+        return executeGet(
+          req.url,
+          {
+            accept: GITHUB_JSON_ACCEPT,
+            "x-github-api-version": target.api_version,
+            authorization: `Bearer ${token}`,
+            "user-agent": GITHUB_PLAN_USER_AGENT,
+          },
+          maxJsonBytes,
+          effectiveTimeoutMs,
+          undefined,
+          false,
+          false,
+        );
+      }
+
+      // GET /runs/{run_id}/attempts/1/jobs
+      if (parsed.pathname === jobsPath && isValidPaginationQuery(parsed.searchParams)) {
+        getCount += 1;
+        return executeGet(
+          req.url,
+          {
+            accept: GITHUB_JSON_ACCEPT,
+            "x-github-api-version": target.api_version,
+            authorization: `Bearer ${token}`,
+            "user-agent": GITHUB_PLAN_USER_AGENT,
+          },
+          maxJsonBytes,
+          effectiveTimeoutMs,
+          (res) => {
+            const link = res.headers.get("link");
+            return link !== null ? { link } : {};
+          },
+          false,
+          false,
+        );
+      }
+
+      // GET /runs/{run_id}/artifacts
+      if (parsed.pathname === artsPath && isValidPaginationQuery(parsed.searchParams)) {
+        getCount += 1;
+        const res = await executeGet(
+          req.url,
+          {
+            accept: GITHUB_JSON_ACCEPT,
+            "x-github-api-version": target.api_version,
+            authorization: `Bearer ${token}`,
+            "user-agent": GITHUB_PLAN_USER_AGENT,
+          },
+          maxJsonBytes,
+          effectiveTimeoutMs,
+          (r) => {
+            const link = r.headers.get("link");
+            return link !== null ? { link } : {};
+          },
+          false,
+          false,
+        );
+        if (res.status === 200) {
+          try {
+            const page = normalizeArtifactsPageResponse(res.body);
+            const expectedBuild = `sqf-build-${runIdStr}-1`;
+            const expectedRaw = `sqf-raw-${runIdStr}-1`;
+            for (const art of page.artifacts) {
+              if (
+                !art.expired &&
+                art.run_id === runId &&
+                art.repository_id === target.repository_id &&
+                art.head_sha === target.head_sha &&
+                (art.name === expectedBuild || art.name === expectedRaw)
+              ) {
+                allowedArtifactIds.add(art.id.toString(10));
+              }
+            }
+          } catch {
+            // Handled by caller.
+          }
+        }
+        return res;
+      }
+
+      // GET /artifacts/{verified_id}/zip
+      if (
+        parsed.search === "" &&
+        parsed.pathname.startsWith(dlPrefix) &&
+        parsed.pathname.endsWith(dlSuffix)
+      ) {
+        const idStr = parsed.pathname.slice(dlPrefix.length, parsed.pathname.length - dlSuffix.length);
+        if (!DECIMAL_INT_RE.test(idStr) || !allowedArtifactIds.has(idStr) || usedArtifactIds.has(idStr)) {
+          fail("unexpected_path");
+        }
+        usedArtifactIds.add(idStr);
+        getCount += 1;
+        let redirectError: RedirectRejectionReason | undefined;
+        const dlRes = await executeGet(
+          req.url,
+          {
+            accept: GITHUB_JSON_ACCEPT,
+            "x-github-api-version": target.api_version,
+            authorization: `Bearer ${token}`,
+            "user-agent": GITHUB_PLAN_USER_AGENT,
+          },
+          maxZipBytes,
+          effectiveTimeoutMs,
+          (r) => {
+            if (r.status === 302) {
+              const loc = getHeaderInsensitive(
+                Object.fromEntries(r.headers.entries()),
+                "location",
+              );
+              const validated = validateRedirectUrl(loc, target.allowed_storage_hosts, "live");
+              if (validated.ok) {
+                pendingBlobUrl = validated.url.toString();
+                return { location: validated.url.toString() };
+              }
+              redirectError = validated.reason as RedirectRejectionReason;
+              return {};
+            }
+            return {};
+          },
+          true,
+          false,
+        );
+        return redirectError !== undefined ? { ...dlRes, redirectError } : dlRes;
+      }
+
+      stopped = true;
+      throw new GitHubRestTransportError("unexpected_path");
+    },
+  };
+}

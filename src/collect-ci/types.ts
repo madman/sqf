@@ -10,6 +10,30 @@ export const COLLECTION_INTENT_SCHEMA = "sqf-ci-intent/1";
 export const COLLECTION_RUN_SCHEMA = "sqf-ci-run/1";
 export const COLLECTION_SUBJECT_SCHEMA = "sqf-ci-subject/1";
 export const DOWNLOAD_REJECTION_SCHEMA = "sqf-ci-download-rejection/1";
+export const RECOVERY_SUPPLEMENT_SCHEMA = "sqf-ci-recovery-supplement/1";
+export const PILOT_SUPPLEMENT_SCHEMA = "sqf-b13.105-supplement/1";
+export const RECOVERY_REPORT_SCHEMA = "sqf-ci-recovery-report/1";
+
+export const RECOVERY_REQUIRED_DATA_FILES = [
+  "run.json",
+  "jobs.json",
+  "artifacts.json",
+  "build.zip",
+  "raw.zip",
+  "final.json",
+  "observation.json",
+] as const;
+
+export const RECOVERY_SUPPLEMENT_FILES = [
+  "run.json",
+  "jobs.json",
+  "artifacts.json",
+  "build.zip",
+  "raw.zip",
+  "final.json",
+  "observation.json",
+  "complete.json",
+] as const;
 
 export const REDIRECT_REJECTION_REASONS = [
   "redirect_location_missing",
@@ -323,3 +347,107 @@ export interface ArtifactDownloadInfo {
 }
 
 export type NormalizedRun = ReplayRun;
+
+export type RecoverySupplementSchema =
+  | typeof RECOVERY_SUPPLEMENT_SCHEMA
+  | typeof PILOT_SUPPLEMENT_SCHEMA;
+
+export interface RecoveryCallRecord {
+  readonly seq: number;
+  readonly phase: string;
+  readonly method: "GET";
+  readonly host: string;
+  readonly path: string;
+  readonly status: number;
+  readonly timed_out: boolean;
+  readonly response_file: string | null;
+  readonly response_sha256: string | null;
+}
+
+export interface RecoveryObservation {
+  readonly schema: RecoverySupplementSchema;
+  readonly request_id: string;
+  readonly run_id: string;
+  readonly source_complete_sha256: string;
+  readonly plan_sha256: string;
+  readonly job_id: string;
+  readonly build_artifact_id: string;
+  readonly raw_artifact_id: string;
+  readonly build_size_bytes: bigint;
+  readonly raw_size_bytes: bigint;
+  readonly build_sha256: string;
+  readonly raw_sha256: string;
+  readonly get_count: number;
+  readonly post_count: number;
+  readonly calls: readonly RecoveryCallRecord[];
+}
+
+export interface RecoverySupplementComplete {
+  readonly schema: RecoverySupplementSchema;
+  readonly request_id: string;
+  readonly run_id: string;
+  readonly source_complete_sha256: string;
+  readonly plan_sha256: string;
+  readonly result: ReplayStatus;
+  readonly original_result: "incomplete";
+  readonly history_gap: true;
+  readonly job_upload_binding: "unverified";
+  readonly independent_witness: false;
+  readonly trusted_time: false;
+  readonly decision: null;
+  readonly files: readonly CompleteFileEntry[];
+}
+
+export interface PilotCallRecord {
+  readonly phase: string;
+  readonly started_at: string;
+  readonly status: number;
+}
+
+export interface PilotObservation {
+  readonly request_id: string;
+  readonly run_id: string;
+  readonly plan_sha256: string;
+  readonly source_complete_sha256: string;
+  readonly method: "later_get_only";
+  readonly history_gap: true;
+  readonly calls: readonly PilotCallRecord[];
+  readonly finished_at: string;
+}
+
+export interface PilotManifestFileEntry {
+  readonly name: string;
+  readonly size: number;
+  readonly sha256: string;
+}
+
+export interface PilotSupplementComplete {
+  readonly schema: typeof PILOT_SUPPLEMENT_SCHEMA;
+  readonly request_id: string;
+  readonly run_id: string;
+  readonly plan_sha256: string;
+  readonly source_complete_sha256: string;
+  readonly files: readonly PilotManifestFileEntry[];
+}
+
+export interface RecoveryReplayReport {
+  readonly schema: typeof RECOVERY_REPORT_SCHEMA;
+  readonly supplement_schema: RecoverySupplementSchema | null;
+  readonly result: ReplayStatus;
+  readonly method: "offline_replay";
+  readonly request_id: string | null;
+  readonly run_id: string | null;
+  readonly source_complete_sha256: string | null;
+  readonly plan_sha256: string | null;
+  readonly supplement_sha256: string | null;
+  readonly verified_zips: number;
+  readonly original_result: "incomplete";
+  readonly history_gap: true;
+  readonly job_upload_binding: "unverified";
+  readonly independent_witness: false;
+  readonly trusted_time: false;
+  readonly decision: null;
+  readonly get_count: 0;
+  readonly post_count: 0;
+  readonly checks: readonly ReplayCheck[];
+}

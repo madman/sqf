@@ -39,6 +39,14 @@ import {
   parseCollectCiRunArgs,
   runCollectCiRun,
 } from "./collect-ci/cli-run.js";
+import {
+  formatRecoverCliResultJson,
+  formatRecoveryReplayReportJson,
+  isRecoverySupplementDir,
+  parseCollectCiRecoverArgs,
+  replayRecoverySupplement,
+  runCollectCiRecover,
+} from "./collect-ci/recover.js";
 import { isCollectionPackageDir, replayCollectionPackage } from "./collect-ci/replay.js";
 import { formatCollectionReportJson } from "./collect-ci/report.js";
 import { replayCiPackage } from "./replay-ci/replay.js";
@@ -412,7 +420,11 @@ async function runReplayCi(args: readonly string[]): Promise<number> {
   let output: string;
   let exitCode: number;
   try {
-    if (isCollectionPackageDir(dirPath)) {
+    if (isRecoverySupplementDir(dirPath)) {
+      const recReport = replayRecoverySupplement(dirPath);
+      output = formatRecoveryReplayReportJson(recReport);
+      exitCode = EXIT_CODE_BY_STATUS[recReport.result];
+    } else if (isCollectionPackageDir(dirPath)) {
       const colReport = replayCollectionPackage(dirPath);
       output = formatCollectionReportJson(colReport);
       exitCode = EXIT_CODE_BY_STATUS[colReport.result];
@@ -464,7 +476,7 @@ async function runCollectCi(args: readonly string[]): Promise<number> {
   if (args[1] === "run") {
     const parsed = parseCollectCiRunArgs(args);
     if (parsed === null) {
-      writeStderr("usage: sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256");
+      writeStderr("usage: sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256 | sqf collect-ci recover REQUEST_ID --source-sha256 SOURCE_COMPLETE_SHA256");
       return 2;
     }
 
@@ -491,7 +503,37 @@ async function runCollectCi(args: readonly string[]): Promise<number> {
     return result.exit_code;
   }
 
-  writeStderr("usage: sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256");
+  if (args[1] === "recover") {
+    const parsed = parseCollectCiRecoverArgs(args);
+    if (parsed === null) {
+      writeStderr("usage: sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256 | sqf collect-ci recover REQUEST_ID --source-sha256 SOURCE_COMPLETE_SHA256");
+      return 2;
+    }
+
+    let result;
+    try {
+      result = await runCollectCiRecover({
+        worktreeRoot: process.cwd(),
+        requestId: parsed.requestId,
+        sourceCompleteSha256: parsed.sourceCompleteSha256,
+        env: process.env,
+      });
+    } catch {
+      writeStderr("internal collect-ci error");
+      return 1;
+    }
+
+    try {
+      await writeStdoutAll(formatRecoverCliResultJson(result));
+    } catch {
+      writeStderr("cannot write output");
+      return 3;
+    }
+
+    return result.exit_code;
+  }
+
+  writeStderr("usage: sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256 | sqf collect-ci recover REQUEST_ID --source-sha256 SOURCE_COMPLETE_SHA256");
   return 2;
 }
 
@@ -521,7 +563,7 @@ async function main(): Promise<number> {
     filePath.length === 0
   ) {
     writeStderr(
-      "usage: sqf <demo|reconcile|route> FILE | sqf import-ci --control CONTROL.json --case CASE.json | sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR | sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report REPORT.json --evidence DIR | sqf replay-ci DIR | sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256",
+      "usage: sqf <demo|reconcile|route> FILE | sqf import-ci --control CONTROL.json --case CASE.json | sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR | sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report REPORT.json --evidence DIR | sqf replay-ci DIR | sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256 | sqf collect-ci recover REQUEST_ID --source-sha256 SOURCE_COMPLETE_SHA256",
     );
     return 2;
   }

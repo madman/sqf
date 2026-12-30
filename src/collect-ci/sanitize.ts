@@ -12,6 +12,8 @@ import {
   type CollectionRunState,
   type CollectionSubject,
   type CompleteFileEntry,
+  type PaginationPageRecord,
+  type PaginationStreamRecord,
   type PlanV2,
   type ProjectionEntry,
   type RestArtifact,
@@ -565,7 +567,27 @@ export function decodeCompleteBytes(bytes: Uint8Array): CollectionComplete {
 
 export function decodeEvidenceBytes(bytes: Uint8Array): CollectionEvidence {
   const obj = parseRootJsonObject(bytes, "evidence");
-  assertExactKeys(obj, ["schema", "origin", "mode", "request_id", "plan_sha256", "run_id", "projections", "calls"], "evidence");
+  const allowedKeys = new Set([
+    "schema",
+    "origin",
+    "mode",
+    "request_id",
+    "plan_sha256",
+    "run_id",
+    "projections",
+    "calls",
+    "pagination",
+  ]);
+  for (const key of obj.keys()) {
+    if (!allowedKeys.has(key)) {
+      throw new CollectDecodeError(`evidence: unknown field '${key}'`);
+    }
+  }
+  for (const req of ["schema", "origin", "mode", "request_id", "plan_sha256", "run_id", "projections", "calls"]) {
+    if (!obj.has(req)) {
+      throw new CollectDecodeError(`evidence: missing required field '${req}'`);
+    }
+  }
   const projectionsRaw = reqArray(obj, "projections", "evidence");
   const projections: ProjectionEntry[] = [];
   for (let i = 0; i < projectionsRaw.length; i += 1) {
@@ -613,6 +635,40 @@ export function decodeEvidenceBytes(bytes: Uint8Array): CollectionEvidence {
   if (mode !== "simulation" && mode !== "live") {
     throw new CollectDecodeError("evidence.mode: invalid mode");
   }
+  let pagination: PaginationStreamRecord[] | undefined;
+  if (obj.has("pagination")) {
+    const pgRaw = reqArray(obj, "pagination", "evidence");
+    pagination = [];
+    for (let i = 0; i < pgRaw.length; i += 1) {
+      const sCtx = `evidence.pagination[${i}]`;
+      const sObj = asObject(pgRaw[i]!, sCtx);
+      assertExactKeys(sObj, ["stream", "pages", "complete"], sCtx);
+      const stream = reqString(sObj, "stream", sCtx);
+      if (stream !== "jobs" && stream !== "artifacts") {
+        throw new CollectDecodeError(`${sCtx}.stream: expected 'jobs' or 'artifacts'`);
+      }
+      const pagesRaw = reqArray(sObj, "pages", sCtx);
+      const pages: PaginationPageRecord[] = [];
+      for (let j = 0; j < pagesRaw.length; j += 1) {
+        const pCtx = `${sCtx}.pages[${j}]`;
+        const pObj = asObject(pagesRaw[j]!, pCtx);
+        assertExactKeys(pObj, ["seq", "has_next", "status", "projection_id"], pCtx);
+        const stRaw = pObj.get("status");
+        const status = stRaw === null ? null : Number(reqNonNegativeInt64(pObj, "status", pCtx));
+        pages.push({
+          seq: Number(reqPositiveInt64(pObj, "seq", pCtx)),
+          has_next: reqBoolean(pObj, "has_next", pCtx),
+          status,
+          projection_id: reqNullableString(pObj, "projection_id", pCtx),
+        });
+      }
+      pagination.push({
+        stream,
+        pages,
+        complete: reqBoolean(sObj, "complete", sCtx),
+      });
+    }
+  }
   return {
     schema: reqString(obj, "schema", "evidence") as CollectionEvidence["schema"],
     origin,
@@ -622,6 +678,7 @@ export function decodeEvidenceBytes(bytes: Uint8Array): CollectionEvidence {
     run_id: reqNullableString(obj, "run_id", "evidence"),
     projections,
     calls,
+    ...(pagination !== undefined ? { pagination } : {}),
   };
 }
 

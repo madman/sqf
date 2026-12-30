@@ -130,6 +130,19 @@ export interface ProjectionEntry {
   readonly transform: "allowlist_projection" | "raw_zip_stream" | "plan_file" | "intent_file";
 }
 
+export interface PaginationPageRecord {
+  readonly seq: number;
+  readonly has_next: boolean;
+  readonly status: number | null;
+  readonly projection_id: string | null;
+}
+
+export interface PaginationStreamRecord {
+  readonly stream: "jobs" | "artifacts";
+  readonly pages: readonly PaginationPageRecord[];
+  readonly complete: boolean;
+}
+
 export interface CollectionEvidence {
   readonly schema: typeof COLLECTION_EVIDENCE_SCHEMA;
   readonly origin: SourceOrigin;
@@ -139,6 +152,7 @@ export interface CollectionEvidence {
   readonly run_id: string | null;
   readonly projections: readonly ProjectionEntry[];
   readonly calls: readonly SanitizedCallRecord[];
+  readonly pagination?: readonly PaginationStreamRecord[];
 }
 
 export interface CompleteFileEntry {

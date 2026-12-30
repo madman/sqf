@@ -22,6 +22,7 @@ import type {
   ReplayRun,
   ReplayStatus,
 } from "../replay-ci/types.js";
+import { pickWorstCheck } from "./pagination.js";
 import { formatCollectionReportJson, formatCollectionReportMd } from "./report.js";
 import {
   CollectDecodeError,
@@ -66,6 +67,8 @@ import {
   type CollectionRunState,
   type ExecuteCiOptions,
   type ExecuteCiResult,
+  type PaginationPageRecord,
+  type PaginationStreamRecord,
   type PlanV2,
   type ProjectionEntry,
   type RestArtifact,
@@ -159,6 +162,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
 
   const calls: SanitizedCallRecord[] = [];
   const projections: ProjectionEntry[] = [];
+  const paginationStreams: PaginationStreamRecord[] = [];
   let seq = 0;
   let postCount = 0;
 
@@ -417,6 +421,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       run_id: runIdStr,
       projections,
       calls,
+      ...(paginationStreams.length > 0 ? { pagination: paginationStreams } : {}),
     };
     writeFileAtomic(join(planDir, "evidence.json"), encodeExactJsonBytes(evidence));
     writeFileAtomic(join(planDir, "report.json"), new TextEncoder().encode(formatCollectionReportJson(report)));
@@ -653,8 +658,10 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
   let jobsComplete = true;
   let jobsPageNum = 0;
   let jobsErrorReason: string | null = null;
+  let jobsTotalChanged = false;
   let jobsHardStop = false;
   const jobsSources: CheckSource[] = [];
+  const jobsPagesMeta: PaginationPageRecord[] = [];
 
   while (nextJobsUrl !== null) {
     if (isDeadlineExceeded()) {
@@ -672,24 +679,28 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     seenJobsUrls.add(nextJobsUrl);
     const jRes = await doGetRaw(`jobs_page_${jobsPageNum}`, nextJobsUrl, true);
     if (isDeadlineExceeded()) {
+      jobsPagesMeta.push({ seq: jobsPageNum, has_next: false, status: jRes.ok ? jRes.status : null, projection_id: null });
       jobsComplete = false;
       jobsErrorReason = "deadline_exceeded";
       jobsHardStop = true;
       break;
     }
     if (!jRes.ok) {
+      jobsPagesMeta.push({ seq: jobsPageNum, has_next: false, status: null, projection_id: null });
       jobsComplete = false;
       jobsErrorReason = jRes.reason;
       jobsHardStop = true;
       break;
     }
     if (jRes.status === 403 || jRes.status === 429) {
+      jobsPagesMeta.push({ seq: jobsPageNum, has_next: false, status: jRes.status, projection_id: null });
       jobsComplete = false;
       jobsErrorReason = `jobs_http_${jRes.status}`;
       jobsHardStop = true;
       break;
     }
     if (jRes.status !== 200) {
+      jobsPagesMeta.push({ seq: jobsPageNum, has_next: false, status: jRes.status, projection_id: null });
       jobsComplete = false;
       jobsErrorReason = `jobs_http_${jRes.status}`;
       break;
@@ -698,12 +709,14 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     try {
       jPage = normalizeJobsPageResponse(jRes.body);
     } catch {
+      jobsPagesMeta.push({ seq: jobsPageNum, has_next: false, status: jRes.status, projection_id: null });
       jobsComplete = false;
       jobsErrorReason = "jobs_page_invalid";
       break;
     }
     const jFile = `jobs-page-${jobsPageNum}.json`;
-    const jSha = writeProjection(jFile, `jobs_page_${jobsPageNum}`, encodeExactJsonBytes(jPage));
+    const jProjId = `jobs_page_${jobsPageNum}`;
+    const jSha = writeProjection(jFile, jProjId, encodeExactJsonBytes(jPage));
     const lastCall = calls[calls.length - 1]!;
     calls[calls.length - 1] = { ...lastCall, response_file: `attempts/1/${jFile}`, response_sha256: jSha };
     jobsSources.push({ file: `attempts/1/${jFile}`, sha256: jSha });
@@ -712,19 +725,27 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       jobsTotal = jPage.total_count;
     } else if (jPage.total_count !== jobsTotal) {
       jobsComplete = false;
-      jobsErrorReason = "pagination_total_count_changed";
+      jobsTotalChanged = true;
     }
     allJobs.push(...jPage.jobs);
 
     const linkHeader = getHeaderInsensitive(jRes.headers, "link");
     const linkRes = parseNextLinkUrl(linkHeader, jobsBasePath, seenJobsUrls);
     if (!linkRes.ok) {
+      jobsPagesMeta.push({ seq: jobsPageNum, has_next: true, status: jRes.status, projection_id: jProjId });
       jobsComplete = false;
       jobsErrorReason = linkRes.reason;
       break;
     }
+    jobsPagesMeta.push({ seq: jobsPageNum, has_next: linkRes.nextUrl !== null, status: jRes.status, projection_id: jProjId });
     nextJobsUrl = linkRes.nextUrl;
   }
+
+  paginationStreams.push({
+    stream: "jobs",
+    pages: jobsPagesMeta,
+    complete: jobsComplete && jobsErrorReason === null && nextJobsUrl === null,
+  });
 
   if (isLinkSecurityError(jobsErrorReason)) {
     checks.push({ id: "capture_jobs", status: "invalid", reason: jobsErrorReason!, sources: jobsSources });
@@ -734,10 +755,13 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     checks.push({ id: "capture_jobs", status: "incomplete", reason: jobsErrorReason!, sources: jobsSources });
     return finalize(runId, checks, jobsErrorReason!, "incomplete");
   }
-  if (jobsErrorReason === "pagination_total_count_changed") {
-    checks.push({ id: "capture_jobs", status: "incomplete", reason: jobsErrorReason, sources: jobsSources });
-  } else {
-    checks.push(checkJobsRecords("capture_jobs", allJobs, jobsTotal ?? 0n, jobsComplete, runId, jobsSources));
+  {
+    const jobCandidates: ReplayCheck[] = [];
+    if (jobsTotalChanged) {
+      jobCandidates.push({ id: "capture_jobs", status: "incomplete", reason: "pagination_total_count_changed", sources: jobsSources });
+    }
+    jobCandidates.push(checkJobsRecords("capture_jobs", allJobs, jobsTotal ?? 0n, jobsComplete && jobsErrorReason === null, runId, jobsSources));
+    checks.push(pickWorstCheck(jobCandidates));
   }
 
   // 8. Collect all pages of artifacts (stop immediately on 403/429 or deadline exceeded!)
@@ -749,8 +773,10 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
   let artsComplete = true;
   let artsPageNum = 0;
   let artsErrorReason: string | null = null;
+  let artsTotalChanged = false;
   let artsHardStop = false;
   const artsSources: CheckSource[] = [];
+  const artsPagesMeta: PaginationPageRecord[] = [];
 
   while (nextArtsUrl !== null) {
     if (isDeadlineExceeded()) {
@@ -768,24 +794,28 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     seenArtsUrls.add(nextArtsUrl);
     const aRes = await doGetRaw(`artifacts_page_${artsPageNum}`, nextArtsUrl, true);
     if (isDeadlineExceeded()) {
+      artsPagesMeta.push({ seq: artsPageNum, has_next: false, status: aRes.ok ? aRes.status : null, projection_id: null });
       artsComplete = false;
       artsErrorReason = "deadline_exceeded";
       artsHardStop = true;
       break;
     }
     if (!aRes.ok) {
+      artsPagesMeta.push({ seq: artsPageNum, has_next: false, status: null, projection_id: null });
       artsComplete = false;
       artsErrorReason = aRes.reason;
       artsHardStop = true;
       break;
     }
     if (aRes.status === 403 || aRes.status === 429) {
+      artsPagesMeta.push({ seq: artsPageNum, has_next: false, status: aRes.status, projection_id: null });
       artsComplete = false;
       artsErrorReason = `artifacts_http_${aRes.status}`;
       artsHardStop = true;
       break;
     }
     if (aRes.status !== 200) {
+      artsPagesMeta.push({ seq: artsPageNum, has_next: false, status: aRes.status, projection_id: null });
       artsComplete = false;
       artsErrorReason = `artifacts_http_${aRes.status}`;
       break;
@@ -794,12 +824,14 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     try {
       aPage = normalizeArtifactsPageResponse(aRes.body);
     } catch {
+      artsPagesMeta.push({ seq: artsPageNum, has_next: false, status: aRes.status, projection_id: null });
       artsComplete = false;
       artsErrorReason = "artifacts_page_invalid";
       break;
     }
     const aFile = `artifacts-page-${artsPageNum}.json`;
-    const aSha = writeProjection(aFile, `artifacts_page_${artsPageNum}`, encodeExactJsonBytes(aPage));
+    const aProjId = `artifacts_page_${artsPageNum}`;
+    const aSha = writeProjection(aFile, aProjId, encodeExactJsonBytes(aPage));
     const lastCall = calls[calls.length - 1]!;
     calls[calls.length - 1] = { ...lastCall, response_file: `attempts/1/${aFile}`, response_sha256: aSha };
     artsSources.push({ file: `attempts/1/${aFile}`, sha256: aSha });
@@ -808,19 +840,27 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       artsTotal = aPage.total_count;
     } else if (aPage.total_count !== artsTotal) {
       artsComplete = false;
-      artsErrorReason = "pagination_total_count_changed";
+      artsTotalChanged = true;
     }
     allArtifacts.push(...aPage.artifacts);
 
     const linkHeader = getHeaderInsensitive(aRes.headers, "link");
     const linkRes = parseNextLinkUrl(linkHeader, artsBasePath, seenArtsUrls);
     if (!linkRes.ok) {
+      artsPagesMeta.push({ seq: artsPageNum, has_next: true, status: aRes.status, projection_id: aProjId });
       artsComplete = false;
       artsErrorReason = linkRes.reason;
       break;
     }
+    artsPagesMeta.push({ seq: artsPageNum, has_next: linkRes.nextUrl !== null, status: aRes.status, projection_id: aProjId });
     nextArtsUrl = linkRes.nextUrl;
   }
+
+  paginationStreams.push({
+    stream: "artifacts",
+    pages: artsPagesMeta,
+    complete: artsComplete && artsErrorReason === null && nextArtsUrl === null,
+  });
 
   if (isLinkSecurityError(artsErrorReason)) {
     checks.push({ id: "capture_artifacts", status: "invalid", reason: artsErrorReason!, sources: artsSources });
@@ -831,34 +871,26 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     return finalize(runId, checks, artsErrorReason!, "incomplete");
   }
 
-  // Shared binding check for workflow_run.repository_id & head_sha
+  // Finding 3: Merge binding check, artifact record check, and total_count drift using
+  // invalid > mismatch > incomplete > consistent priority!
   const bindingRes = checkRestArtifactsBinding(allArtifacts, plan.repository_id, plan.head_sha);
-
   const artCheckRes = checkArtifactsRecords(
     "capture_artifacts",
     allArtifacts.map(toReplayArtifact),
     artsTotal ?? 0n,
-    artsComplete,
+    artsComplete && artsErrorReason === null,
     runId,
     artsSources,
   );
-  if (!bindingRes.ok) {
-    checks.push({
-      id: "capture_artifacts",
-      status: "mismatch",
-      reason: bindingRes.reason,
-      sources: artsSources,
-    });
-  } else if (artsErrorReason === "pagination_total_count_changed") {
-    checks.push({
-      id: "capture_artifacts",
-      status: "incomplete",
-      reason: artsErrorReason,
-      sources: artsSources,
-    });
-  } else {
-    checks.push(artCheckRes.check);
+  const artCandidates: ReplayCheck[] = [];
+  if (artsTotalChanged) {
+    artCandidates.push({ id: "capture_artifacts", status: "incomplete", reason: "pagination_total_count_changed", sources: artsSources });
   }
+  artCandidates.push(artCheckRes.check);
+  if (!bindingRes.ok) {
+    artCandidates.push({ id: "capture_artifacts", status: "mismatch", reason: bindingRes.reason, sources: artsSources });
+  }
+  checks.push(pickWorstCheck(artCandidates));
 
   // Map full RestArtifact by role for downloading
   const restByRole: Partial<Record<ArtifactRole, RestArtifact>> = {};
@@ -963,6 +995,12 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       if (!secondRes.ok) {
         recordDigestProblem({ id: "archive_digests", status: "incomplete", reason: secondRes.reason, sources: artsSources });
         continue;
+      }
+      // Finding 2: Unified hard stop on 403/429 for redirect blob GET (0 subsequent calls!).
+      if (secondRes.status === 403 || secondRes.status === 429) {
+        hardStopReason = `download_http_${secondRes.status}`;
+        recordDigestProblem({ id: "archive_digests", status: "incomplete", reason: hardStopReason, sources: artsSources });
+        break;
       }
       if (secondRes.status === 301 || secondRes.status === 302 || secondRes.status === 303 || secondRes.status === 307 || secondRes.status === 308) {
         recordDigestProblem({

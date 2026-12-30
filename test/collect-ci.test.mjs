@@ -1636,3 +1636,144 @@ test("B13.76-5: existing .sqf and tracked .sqf/config.yaml work with zero visibl
     });
   }
 });
+
+// --- B13.77 Regression Tests (3 findings) ---
+
+test("B13.77-1: jobsNext404/Bad, artNext404/Bad replay incomplete; jobsNextOk stays consistent", async () => {
+  for (const variant of ["jobsNext404", "jobsNextBad", "jobsNextOk", "artNext404", "artNextBad"]) {
+    await withTempGitRepo(async (repo) => {
+      const { planRes, clock } = await planInRepo(repo);
+      const x = makeArtObj(101n, `sqf-build-${RUN_ID_STR}-1`, `sha256:${BUILD_ZIP_SHA}`, BUILD_ZIP.byteLength);
+      const y = makeArtObj(102n, `sqf-raw-${RUN_ID_STR}-1`, `sha256:${RAW_ZIP_SHA}`, RAW_ZIP.byteLength);
+      const jobsPages = variant.startsWith("jobsNext")
+        ? [
+            { link: `<https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID_STR}/attempts/1/jobs?page=2>; rel="next"`, body: { total_count: 1n, jobs: [makeJobObj()] } },
+            variant === "jobsNextOk" ? { body: { total_count: 1n, jobs: [] } } : { status: variant === "jobsNext404" ? 404 : 200, body: {} },
+          ]
+        : [{ body: { total_count: 1n, jobs: [makeJobObj()] } }];
+      const artifactsPages = variant.startsWith("artNext")
+        ? [
+            { link: `<https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID_STR}/artifacts?page=2>; rel="next"`, body: { total_count: 2n, artifacts: [x] } },
+            { link: `<https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID_STR}/artifacts?page=3>; rel="next"`, body: { total_count: 2n, artifacts: [y] } },
+            { status: variant === "artNext404" ? 404 : 200, body: {} },
+          ]
+        : [{ body: { total_count: 2n, artifacts: [x, y] } }];
+      const transport = createFakeTransport({
+        target: TARGET,
+        actorId: ACTOR_ID,
+        workflowYamlBytes: WF_YAML_BYTES,
+        dispatchHandler: () => ({ status: 200, headers: {}, body: jsonBytes({ workflow_run_id: RUN_ID }) }),
+        pollResponses: [makeRunObj(planRes.planSha256)],
+        jobsPages,
+        artifactsPages,
+        artifactZips: makeDefaultZips(),
+      });
+      const res = await executeCiCollection({
+        worktreeRoot: repo,
+        target: TARGET,
+        planDir: planRes.planDir,
+        approvedPlanSha256: planRes.planSha256,
+        transport,
+        clock,
+      });
+      const expected = variant === "jobsNextOk" ? "consistent" : "incomplete";
+      assert.equal(res.outcome, expected, variant);
+      const cli = spawnSync(process.execPath, [CLI, "replay-ci", planRes.planDir], { encoding: "utf8" });
+      const expectedExit = expected === "consistent" ? 0 : 2;
+      assert.equal(cli.status, expectedExit, variant);
+      assert.equal(JSON.parse(cli.stdout).result, expected, variant);
+    });
+  }
+});
+
+test("B13.77-2: blob403 and blob429 after approved 302 stop with zero subsequent calls", async () => {
+  for (const code of [403, 429]) {
+    await withTempGitRepo(async (repo) => {
+      const { planRes, clock } = await planInRepo(repo);
+      const transport = createFakeTransport({
+        target: TARGET,
+        actorId: ACTOR_ID,
+        workflowYamlBytes: WF_YAML_BYTES,
+        redirectMode: "approved302",
+        dispatchHandler: () => ({ status: 200, headers: {}, body: jsonBytes({ workflow_run_id: RUN_ID }) }),
+        pollResponses: [makeRunObj(planRes.planSha256)],
+        jobsPages: [{ body: { total_count: 1n, jobs: [makeJobObj()] } }],
+        artifactsPages: [
+          {
+            body: {
+              total_count: 2n,
+              artifacts: [
+                makeArtObj(101n, `sqf-build-${RUN_ID_STR}-1`, `sha256:${BUILD_ZIP_SHA}`, BUILD_ZIP.byteLength),
+                makeArtObj(102n, `sqf-raw-${RUN_ID_STR}-1`, `sha256:${RAW_ZIP_SHA}`, RAW_ZIP.byteLength),
+              ],
+            },
+          },
+        ],
+        artifactZips: makeDefaultZips(),
+      });
+      const oldReq = transport.request.bind(transport);
+      let stopped = false;
+      let afterStop = 0;
+      const wrapped = {
+        kind: transport.kind,
+        async request(req) {
+          if (stopped) afterStop += 1;
+          if (req.url.includes(DEFAULT_ALLOWED_STORAGE_HOST)) {
+            stopped = true;
+            return { status: code, headers: {}, body: utf8("") };
+          }
+          return oldReq(req);
+        },
+      };
+      const res = await executeCiCollection({
+        worktreeRoot: repo,
+        target: TARGET,
+        planDir: planRes.planDir,
+        approvedPlanSha256: planRes.planSha256,
+        transport: wrapped,
+        clock,
+      });
+      assert.equal(res.outcome, "incomplete");
+      assert.equal(afterStop, 0, `blob${code} must have 0 calls after stop`);
+      assert.equal(replayCollectionPackage(planRes.planDir).result, "incomplete");
+    });
+  }
+});
+
+test("B13.77-3: changedTotalForeign returns mismatch (exit 1) while changedTotalOk stays incomplete (exit 2)", async () => {
+  for (const foreign of [true, false]) {
+    await withTempGitRepo(async (repo) => {
+      const { planRes, clock } = await planInRepo(repo);
+      const x = makeArtObj(101n, `sqf-build-${RUN_ID_STR}-1`, `sha256:${BUILD_ZIP_SHA}`, BUILD_ZIP.byteLength);
+      const y = makeArtObj(102n, `sqf-raw-${RUN_ID_STR}-1`, `sha256:${RAW_ZIP_SHA}`, RAW_ZIP.byteLength);
+      if (foreign) y.workflow_run.id = 42n;
+      const transport = createFakeTransport({
+        target: TARGET,
+        actorId: ACTOR_ID,
+        workflowYamlBytes: WF_YAML_BYTES,
+        dispatchHandler: () => ({ status: 200, headers: {}, body: jsonBytes({ workflow_run_id: RUN_ID }) }),
+        pollResponses: [makeRunObj(planRes.planSha256)],
+        jobsPages: [{ body: { total_count: 1n, jobs: [makeJobObj()] } }],
+        artifactsPages: [
+          { link: `<https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID_STR}/artifacts?page=2>; rel="next"`, body: { total_count: 2n, artifacts: [x] } },
+          { body: { total_count: 3n, artifacts: [y] } },
+        ],
+        artifactZips: makeDefaultZips(),
+      });
+      const res = await executeCiCollection({
+        worktreeRoot: repo,
+        target: TARGET,
+        planDir: planRes.planDir,
+        approvedPlanSha256: planRes.planSha256,
+        transport,
+        clock,
+      });
+      const expected = foreign ? "mismatch" : "incomplete";
+      assert.equal(res.outcome, expected);
+      assert.equal(res.report.data_complete, false);
+      const cli = spawnSync(process.execPath, [CLI, "replay-ci", planRes.planDir], { encoding: "utf8" });
+      assert.equal(cli.status, foreign ? 1 : 2);
+      assert.equal(JSON.parse(cli.stdout).result, expected);
+    });
+  }
+});

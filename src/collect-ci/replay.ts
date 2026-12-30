@@ -23,6 +23,7 @@ import type {
   ReplayRun,
   ReplayStatus,
 } from "../replay-ci/types.js";
+import { pickWorstCheck, verifyPaginationStream } from "./pagination.js";
 import {
   CollectDecodeError,
   decodeArtifactsProjection,
@@ -654,11 +655,13 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
     checks.push(pollCheck ?? { id: "poll_run", status: "incomplete", reason: "run_not_completed", sources: [] });
   }
 
-  // Jobs pages (NEVER skipped when missing — Finding 1!)
+  // Jobs pages (NEVER skipped when missing — Findings 1 & 3!)
   const jobFiles = attemptList.entries
     .filter((e) => e.isFile && /^jobs-page-\d+\.json$/.test(e.name))
     .map((e) => e.name)
     .sort((a, b) => Number(a.match(/\d+/)![0]) - Number(b.match(/\d+/)![0]));
+  const jobsStreamMeta = evidence?.pagination?.find((s) => s.stream === "jobs");
+  const jobsPgRes = verifyPaginationStream("jobs", jobsStreamMeta, jobFiles.length, evidence?.calls ?? []);
   if (jobFiles.length > 0) {
     const allJobs: ReplayJob[] = [];
     let jobsTotal: bigint | null = null;
@@ -689,21 +692,27 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
       }
     }
     if (jobsOk) {
+      const jobCandidates: ReplayCheck[] = [];
       if (jobsTotalChanged) {
-        checks.push({ id: "capture_jobs", status: "incomplete", reason: "pagination_total_count_changed", sources: jSources });
-      } else {
-        checks.push(checkJobsRecords("capture_jobs", allJobs, jobsTotal ?? 0n, true, runIdBig, jSources));
+        jobCandidates.push({ id: "capture_jobs", status: "incomplete", reason: "pagination_total_count_changed", sources: jSources });
       }
+      if (!jobsPgRes.ok) {
+        jobCandidates.push({ id: "capture_jobs", status: "incomplete", reason: jobsPgRes.reason, sources: jSources });
+      }
+      jobCandidates.push(checkJobsRecords("capture_jobs", allJobs, jobsTotal ?? 0n, jobsPgRes.ok, runIdBig, jSources));
+      checks.push(pickWorstCheck(jobCandidates));
     }
   } else {
     checks.push({ id: "capture_jobs", status: "incomplete", reason: "jobs_pages_missing", sources: [] });
   }
 
-  // Artifacts pages (NEVER skipped when missing — Finding 1!)
+  // Artifacts pages (NEVER skipped when missing — Findings 1 & 3!)
   const artFiles = attemptList.entries
     .filter((e) => e.isFile && /^artifacts-page-\d+\.json$/.test(e.name))
     .map((e) => e.name)
     .sort((a, b) => Number(a.match(/\d+/)![0]) - Number(b.match(/\d+/)![0]));
+  const artsStreamMeta = evidence?.pagination?.find((s) => s.stream === "artifacts");
+  const artsPgRes = verifyPaginationStream("artifacts", artsStreamMeta, artFiles.length, evidence?.calls ?? []);
   const restByRole: Partial<Record<ArtifactRole, RestArtifact>> = {};
   const aSources: CheckSource[] = [];
   if (artFiles.length > 0) {
@@ -735,23 +744,29 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
       }
     }
     if (artsOk) {
-      // Shared binding check for workflow_run.repository_id & head_sha (identical to execute.ts!)
+      // Merge binding check, artifact record check, pagination continuity, and total_count drift
+      // using invalid > mismatch > incomplete > consistent priority!
       const bindingRes = checkRestArtifactsBinding(allArts, plan.repository_id, plan.head_sha);
       const artRes = checkArtifactsRecords(
         "capture_artifacts",
         allArts.map(toReplayArtifact),
         artsTotal ?? 0n,
-        true,
+        artsPgRes.ok,
         runIdBig,
         aSources,
       );
-      if (!bindingRes.ok) {
-        checks.push({ id: "capture_artifacts", status: "mismatch", reason: bindingRes.reason, sources: aSources });
-      } else if (artsTotalChanged) {
-        checks.push({ id: "capture_artifacts", status: "incomplete", reason: "pagination_total_count_changed", sources: aSources });
-      } else {
-        checks.push(artRes.check);
+      const artCandidates: ReplayCheck[] = [];
+      if (artsTotalChanged) {
+        artCandidates.push({ id: "capture_artifacts", status: "incomplete", reason: "pagination_total_count_changed", sources: aSources });
       }
+      if (!artsPgRes.ok) {
+        artCandidates.push({ id: "capture_artifacts", status: "incomplete", reason: artsPgRes.reason, sources: aSources });
+      }
+      artCandidates.push(artRes.check);
+      if (!bindingRes.ok) {
+        artCandidates.push({ id: "capture_artifacts", status: "mismatch", reason: bindingRes.reason, sources: aSources });
+      }
+      checks.push(pickWorstCheck(artCandidates));
       if (artRes.matched !== null) {
         for (const art of allArts) {
           if (art.id === artRes.matched.byRole.build?.id) restByRole.build = art;

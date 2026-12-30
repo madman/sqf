@@ -224,7 +224,7 @@ function createSyntheticQueuedSource(opts = {}) {
     collection_schema: COLLECTION_SCHEMA,
     request_id: TEST_REQUEST_ID,
     run_id: TEST_RUN_ID.toString(10),
-    state: "incomplete",
+    state: opts.legacy ? "completed" : "incomplete",
     origin: "github_rest",
     mode: "live",
     method: "live_collection",
@@ -256,7 +256,21 @@ function createSyntheticQueuedSource(opts = {}) {
   };
   const pollBytes = encodeExactJsonBytes(pollRun);
 
-  const reportBytes = encodeExactJsonBytes({ ok: false, result: "incomplete" });
+  const reportBytes = encodeExactJsonBytes(opts.legacy ? {
+    schema: COLLECTION_SCHEMA, report_schema: "sqf-ci-report/1", result: "mismatch",
+    origin: "github_rest", mode: "live", method: "live_collection",
+    request_id: TEST_REQUEST_ID, run_id: TEST_RUN_ID.toString(), plan_sha256: planSha256,
+    record_complete: true, data_complete: false,
+    checks: [
+      ["plan_file", "plan.json", planBytes], ["intent_file", "intent.json", intentBytes],
+      ["dispatch_response", "attempts/1/dispatch.json", dispatchBytes],
+      ["poll_run", "attempts/1/poll-1.json", pollBytes],
+    ].map(([id, file, bytes]) => ({
+      id, status: id === "poll_run" ? "mismatch" : "consistent",
+      reason: id === "poll_run" ? (opts.oldReason ?? "display_title_mismatch") : "ok",
+      sources: [{ file, sha256: id === "poll_run" && opts.badRef ? "0".repeat(64) : sha256(bytes) }],
+    })),
+  } : { ok: false, result: "incomplete" });
   const reportMdBytes = Buffer.from("# Incomplete\n", "utf8");
 
   const evidenceBytes = encodeExactJsonBytes({
@@ -300,7 +314,7 @@ function createSyntheticQueuedSource(opts = {}) {
     origin: "github_rest",
     mode: "live",
     request_id: TEST_REQUEST_ID,
-    result: "incomplete",
+    result: opts.legacy ? "mismatch" : "incomplete",
     files: completeFiles,
   });
   writeFileSync(join(sourceDir, "complete.json"), completeBytes);
@@ -877,15 +891,13 @@ test("B13.109: replay recognizes pilot schema marker sqf-b13.105-supplement/1", 
 });
 
 test("B13.110 #1: CLI dist/cli.js replays both new and pilot B13.106 formats offline", async () => {
-  const buildBytes = Buffer.from("a".repeat(Number(B13_74_EXPECTED[0].size)), "utf8");
-  const rawBytes = Buffer.from("b".repeat(Number(B13_74_EXPECTED[1].size)), "utf8");
-  const expected = [
-    { role: "build", path: "build.json", size: BigInt(buildBytes.byteLength), sha256: sha256(buildBytes) },
-    { role: "raw", path: "rows.txt", size: BigInt(rawBytes.byteLength), sha256: sha256(rawBytes) },
-  ];
-  const ctx = createSyntheticQueuedSource({ expected });
+  // Exercise the actual CLI defaults with a pre-PR22 source and the probe payloads.
+  const buildBytes = Buffer.from('{\n  "image": "6f252e1d85c9df6308cbb574aa764fcb8d35d477e9cca0adfa6257617f1fffd7"\n}\n');
+  const rawBytes = Buffer.from("synthetic row A\n");
+  const expected = B13_74_EXPECTED;
+  const ctx = createSyntheticQueuedSource({ expected, legacy: true });
   try {
-    // Re-hash test: verify with matching B13_74_EXPECTED? Keep custom content and verify CLI rejects mismatched expected cleanly.
+    const original = snapshotDir(ctx.sourceDir);
     const { fetchImpl } = makeMockFetch(ctx, {
       buildHost: HOST_SA6,
       rawHost: HOST_SA12,
@@ -923,7 +935,14 @@ test("B13.110 #1: CLI dist/cli.js replays both new and pilot B13.106 formats off
       assert.equal(badReport.post_count, 0);
     }
 
-    // Restore valid new manifest and verify pilot format via CLI (reaches archive_build mismatch only if expected differs from B13_74_EXPECTED, never complete_manifest_invalid!).
+    put("complete.json", origComplete);
+    const nativeCli = spawnSync(process.execPath, ["--import", blocker, CLI, "replay-ci", ctx.supplementDir], {
+      env: { PATH: process.env.PATH ?? "" }, encoding: "utf8",
+    });
+    assert.equal(nativeCli.status, 0, nativeCli.stdout);
+    assert.equal(JSON.parse(nativeCli.stdout).verified_zips, 2);
+
+    // Verify the original pilot layout against the same historical source.
     const calls = ["run", "jobs", "artifacts", "build_redirect", "build_blob", "raw_redirect", "raw_blob", "final_run"]
       .map((phase, i) => ({
         phase,
@@ -954,6 +973,12 @@ test("B13.110 #1: CLI dist/cli.js replays both new and pilot B13.106 formats off
       encoding: "utf8",
     });
     const pilotReport = JSON.parse(pilotCli.stdout);
+    assert.equal(pilotCli.status, 0, pilotCli.stdout);
+    assert.equal(pilotReport.result, "consistent");
+    assert.equal(pilotReport.verified_zips, 2);
+    assert.equal(pilotReport.original_result, "incomplete");
+    assert.equal(pilotReport.history_gap, true);
+    assert.deepEqual(snapshotDir(ctx.sourceDir), original);
     assert.equal(pilotReport.supplement_schema, PILOT_SUPPLEMENT_SCHEMA);
     assert.equal(pilotReport.supplement_sha256, sha256(read("complete.json")));
     assert.equal(pilotReport.checks.find((c) => c.id === "complete_manifest")?.status, "consistent");
@@ -1080,6 +1105,38 @@ for (const variant of ["ignored", "directory", "one-file", "changed"]) {
       assert.equal(existsSync(ctx.supplementDir), variant === "ignored");
       if (variant !== "ignored") assert.equal(res.reason, "storage_not_git_ignored");
       assert.equal(mock.calls.length, ["ignored", "changed"].includes(variant) ? 8 : 0);
+    } finally {
+      rmSync(ctx.worktree, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const [name, opts, allowed] of [
+  ["queued static title", {}, true],
+  ["other original error", { oldReason: "actor_id_mismatch" }, false],
+  ["different poll reference", { badRef: true }, false],
+  ["other title", { pollDisplayTitle: "not the probe" }, false],
+  ["different attempt", { pollAttempt: 2n }, false],
+]) {
+  test("B13.115 historical mismatch: " + name, async () => {
+    const ctx = createSyntheticQueuedSource({ ...opts, legacy: true });
+    try {
+      const before = snapshotDir(ctx.sourceDir);
+      const { fetchImpl, calls } = makeMockFetch(ctx);
+      const res = await runCollectCiRecover({
+        worktreeRoot: ctx.worktree, requestId: TEST_REQUEST_ID,
+        sourceCompleteSha256: ctx.sourceCompleteSha256, env: { SQF_GITHUB_TOKEN: SECRET_TOKEN },
+        expected: ctx.expected, fetchImpl,
+      });
+      assert.equal(res.ok, allowed, res.reason);
+      assert.equal(calls.length, allowed ? 8 : 0);
+      if (allowed) {
+        const replay = replayRecoverySupplement(ctx.supplementDir, RECOVERY_RUN_TARGET, ctx.expected);
+        assert.equal(replay.result, "consistent");
+        assert.equal(replay.original_result, "incomplete");
+        assert.equal(replay.verified_zips, 2);
+      }
+      assert.deepEqual(snapshotDir(ctx.sourceDir), before);
     } finally {
       rmSync(ctx.worktree, { recursive: true, force: true });
     }

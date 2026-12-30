@@ -55,6 +55,8 @@ import {
 } from "./storage.js";
 import { B13_74_EXPECTED, RECOVERY_RUN_TARGET } from "./target.js";
 import {
+  COLLECTION_SCHEMA,
+  COLLECTION_REPORT_SCHEMA,
   DEFAULT_DEADLINE_MS,
   DEFAULT_HTTP_TIMEOUT_MS,
   GITHUB_API_HOST,
@@ -360,7 +362,7 @@ export function validateRecoverySource(
     complete.origin !== "github_rest" ||
     complete.mode !== "live" ||
     complete.request_id !== expectedRequestId ||
-    complete.result !== "incomplete"
+    (complete.result !== "incomplete" && complete.result !== "mismatch")
   ) {
     return { ok: false, reason: "source_complete_state_not_recoverable" };
   }
@@ -469,6 +471,43 @@ export function validateRecoverySource(
   if (pollFiles.length === 0) {
     return { ok: false, reason: "source_poll_missing" };
   }
+  // Pre-PR22 collectors stopped at the first static queued title. Only accept
+  // that historical mismatch after the modern source replay passed above.
+  const legacy = complete.result === "mismatch";
+  if (legacy) {
+    const report = readBoundedFileNoFollow(join(sourceDir, "report.json"), MAX_JSON_BYTES, "source_report");
+    const bound = complete.files.find(f => f.path === "report.json");
+    const reject = { ok: false, reason: "source_complete_state_not_recoverable" } as const;
+    if (!report.ok || !bound || sha256Hex(report.bytes) !== bound.sha256 ||
+        pollFiles.length !== 1 || pollFiles[0] !== "poll-1.json") return reject;
+    try {
+      const r = parseRootJsonObject(report.bytes, "source_report");
+      if (r.get("schema") !== COLLECTION_SCHEMA || r.get("report_schema") !== COLLECTION_REPORT_SCHEMA ||
+          r.get("origin") !== "github_rest" || r.get("mode") !== "live" || r.get("method") !== "live_collection" ||
+          r.get("result") !== "mismatch" || r.get("request_id") !== expectedRequestId ||
+          r.get("run_id") !== runId.toString(10) || r.get("plan_sha256") !== planSha256 ||
+          r.get("record_complete") !== true || r.get("data_complete") !== false) return reject;
+      const history = r.get("checks");
+      const expectedHistory = [
+        ["plan_file", "plan.json"], ["intent_file", "intent.json"],
+        ["dispatch_response", "attempts/1/dispatch.json"], ["poll_run", "attempts/1/poll-1.json"],
+      ] as const;
+      if (!Array.isArray(history) || history.length !== expectedHistory.length) return reject;
+      for (const [i, [id, path]] of expectedHistory.entries()) {
+        const item = history[i];
+        const poll = id === "poll_run";
+        if (!(item instanceof Map) || item.get("id") !== id ||
+            item.get("status") !== (poll ? "mismatch" : "consistent") ||
+            item.get("reason") !== (poll ? "display_title_mismatch" : "ok")) return reject;
+        const refs = item.get("sources");
+        const entry = complete.files.find(f => f.path === path);
+        if (!entry || !Array.isArray(refs) || refs.length !== 1 || !(refs[0] instanceof Map) ||
+            refs[0].get("file") !== path || refs[0].get("sha256") !== entry.sha256) return reject;
+      }
+    } catch {
+      return reject;
+    }
+  }
   let titleSeen = false;
   for (const pf of pollFiles) {
     const pRead = readBoundedFileNoFollow(join(attemptDir, pf), MAX_JSON_BYTES, pf);
@@ -483,6 +522,7 @@ export function validateRecoverySource(
       return { ok: false, reason: "source_poll_not_queued_attempt_1" };
     }
     const idCheck = checkPollIdentity(pollRun, plan, runId, planSha256, titleSeen);
+    if (legacy && idCheck.status !== "pending") return { ok: false, reason: "source_complete_state_not_recoverable" };
     if (idCheck.status === "pending") {
       continue;
     }

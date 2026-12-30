@@ -266,3 +266,75 @@ export function checkArtifactsRecords<T extends ReplayArtifact>(
     matched: { byRole: { build: buildArt, raw: rawArt } },
   };
 }
+
+export interface BoundRestArtifact {
+  readonly repository_id: bigint;
+  readonly head_sha: string;
+}
+
+/**
+ * Shared binding check for REST artifacts (workflow_run.repository_id & head_sha).
+ * Used identically by both live collector and offline replay.
+ */
+export function checkRestArtifactsBinding(
+  artifacts: readonly BoundRestArtifact[],
+  expectedRepoId: bigint,
+  expectedHeadSha: string,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  for (const art of artifacts) {
+    if (art.repository_id !== expectedRepoId) {
+      return { ok: false, reason: "artifact_repository_id_mismatch" };
+    }
+    if (art.head_sha !== expectedHeadSha) {
+      return { ok: false, reason: "artifact_head_sha_mismatch" };
+    }
+  }
+  return { ok: true };
+}
+
+export const REQUIRED_COLLECTION_CHECK_IDS = [
+  "plan_file",
+  "intent_file",
+  "dispatch_response",
+  "poll_run",
+  "capture_jobs",
+  "capture_artifacts",
+  "archive_digests",
+  "archive_contents",
+  "final_run",
+] as const;
+
+/**
+ * Compute data_complete independently from result: true only when EVERY required
+ * stage check is present and none of them are incomplete or skipped.
+ */
+export function computeDataComplete(checks: readonly ReplayCheck[]): boolean {
+  const byId = new Map<string, ReplayCheck>();
+  for (const c of checks) {
+    byId.set(c.id, c);
+  }
+  for (const id of REQUIRED_COLLECTION_CHECK_IDS) {
+    const c = byId.get(id);
+    if (c === undefined || c.status === "incomplete" || c.status === "skipped") {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Validate a relative POSIX path inside a bundle manifest (no absolute paths,
+ * no '..', no '.', no empty segments, no backslashes, no NUL).
+ */
+export function isSafeRelativeBundlePath(relPath: string): boolean {
+  if (relPath.length === 0 || relPath.startsWith("/") || relPath.includes("\\") || relPath.includes("\0")) {
+    return false;
+  }
+  const parts = relPath.split("/");
+  for (const p of parts) {
+    if (p.length === 0 || p === "." || p === "..") {
+      return false;
+    }
+  }
+  return true;
+}

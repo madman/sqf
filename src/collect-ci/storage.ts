@@ -77,12 +77,79 @@ export function checkNoSymlinkPath(targetPath: string): StorageCheckResult {
   return { ok: true };
 }
 
-export function checkNotGitTracked(worktreeRoot: string, relTarget: string): StorageCheckResult {
-  const gitRes = spawnSync("git", ["-C", worktreeRoot, "ls-files", "--", relTarget, ".sqf"], {
+function isInsideGitWorktree(worktreeRoot: string): boolean | null {
+  const res = spawnSync("git", ["-C", worktreeRoot, "rev-parse", "--is-inside-work-tree"], {
     encoding: "utf8",
   });
-  if (gitRes.status === 0 && gitRes.stdout.trim().length > 0) {
+  if (res.status === 0) {
+    return res.stdout.trim() === "true";
+  }
+  if (res.status === 128 && res.stderr.includes("not a git repository")) {
+    return false;
+  }
+  return null;
+}
+
+/**
+ * E-04.2: check tracking ONLY for the specific service path under .sqf/runs/,
+ * allowing user-versioned .sqf/config.yaml, .sqf/lock.json, .sqf/baselines/, .sqf/exports/.
+ */
+export function checkNotGitTracked(worktreeRoot: string, relTarget: string): StorageCheckResult {
+  const inRepo = isInsideGitWorktree(worktreeRoot);
+  if (inRepo === false) return { ok: true };
+  if (inRepo === null) return { ok: false, reason: "storage_git_state_unknown" };
+
+  const normalized = relTarget.replace(/\\/g, "/").replace(/^\/+/, "");
+  const gitRes = spawnSync("git", ["-C", worktreeRoot, "ls-files", "--", normalized, ".sqf/runs"], {
+    encoding: "utf8",
+  });
+  if (gitRes.status !== 0) {
+    return { ok: false, reason: "storage_git_state_unknown" };
+  }
+  if (gitRes.stdout.trim().length > 0) {
     return { ok: false, reason: "storage_git_tracked" };
+  }
+  return { ok: true };
+}
+
+function isRunsPathGitIgnored(worktreeRoot: string): boolean | null {
+  const res = spawnSync("git", ["-C", worktreeRoot, "check-ignore", "-q", "--no-index", ".sqf/runs/.sqf-ignore-probe"], {
+    encoding: "utf8",
+  });
+  if (res.status === 0) return true;
+  if (res.status === 1) return false;
+  return null;
+}
+
+export function ensureRunsGitIgnored(worktreeRoot: string): StorageCheckResult {
+  const inRepo = isInsideGitWorktree(worktreeRoot);
+  if (inRepo === false) return { ok: true };
+  if (inRepo === null) return { ok: false, reason: "storage_git_state_unknown" };
+
+  const alreadyIgnored = isRunsPathGitIgnored(worktreeRoot);
+  if (alreadyIgnored === true) return { ok: true };
+  if (alreadyIgnored === null) return { ok: false, reason: "storage_git_state_unknown" };
+
+  const sqfDir = join(resolve(worktreeRoot), ".sqf");
+  const localIgnorePath = join(sqfDir, ".gitignore");
+
+  // Never overwrite an existing user .sqf/.gitignore!
+  try {
+    lstatSync(localIgnorePath);
+    return { ok: false, reason: "storage_not_git_ignored" };
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      return { ok: false, reason: "storage_unreadable" };
+    }
+  }
+
+  // E-04.2: ignore runs/ and this local .gitignore, preserving user-versioned config.yaml, lock.json, baselines/, exports/.
+  writeFileAtomic(localIgnorePath, new TextEncoder().encode("runs/\n.gitignore\n"));
+
+  const verified = isRunsPathGitIgnored(worktreeRoot);
+  if (verified !== true) {
+    return { ok: false, reason: "storage_not_git_ignored" };
   }
   return { ok: true };
 }
@@ -108,8 +175,8 @@ export function prepareRunStorageDir(worktreeRoot: string, requestId: string): S
   const trackCheck = checkNotGitTracked(rootAbs, relRun);
   if (!trackCheck.ok) return trackCheck;
 
-  // Verify existing .sqf / runs / runDir are directories, not files.
-  for (const p of [sqfDir, runsDir, runDir]) {
+  // Verify existing .sqf / runs are directories, not symlinks or regular files.
+  for (const p of [sqfDir, runsDir]) {
     try {
       const st = lstatSync(p);
       if (st.isSymbolicLink()) return { ok: false, reason: "storage_symlink_forbidden" };
@@ -120,20 +187,25 @@ export function prepareRunStorageDir(worktreeRoot: string, requestId: string): S
     }
   }
 
-  // E-04.2: create local .sqf/.gitignore without touching root .gitignore or Git index.
-  let sqfExisted = false;
-  try {
-    lstatSync(sqfDir);
-    sqfExisted = true;
-  } catch {
-    sqfExisted = false;
-  }
+  // Ensure .sqf/ exists and .sqf/runs/ is effectively ignored BEFORE creating runDir.
+  mkdirSync(sqfDir, { recursive: true, mode: 0o700 });
+  const ignoreCheck = ensureRunsGitIgnored(rootAbs);
+  if (!ignoreCheck.ok) return ignoreCheck;
 
-  mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  if (!sqfExisted) {
-    const localIgnorePath = join(sqfDir, ".gitignore");
-    writeFileAtomic(localIgnorePath, new TextEncoder().encode("*\n"));
+  // Create only parent .sqf/runs/ recursively.
+  mkdirSync(runsDir, { recursive: true, mode: 0o700 });
+
+  // Finding 4: Create final <request_id> directory EXCLUSIVELY (never overwrite existing plan/run!).
+  try {
+    mkdirSync(runDir, { mode: 0o700 });
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "EEXIST") {
+      return { ok: false, reason: "run_directory_already_exists" };
+    }
+    return { ok: false, reason: "storage_create_failed" };
   }
+  fsyncDir(runsDir);
   return { ok: true, runDir };
 }
 
@@ -192,7 +264,7 @@ export function createIntentExclusive(filePath: string, bytes: Uint8Array): bool
   return true;
 }
 
-function collectFilesRecursive(rootDir: string, currentRel: string, out: CompleteFileEntry[]): void {
+export function collectFilesRecursive(rootDir: string, currentRel: string, out: CompleteFileEntry[]): void {
   const fullDir = currentRel === "" ? rootDir : join(rootDir, currentRel);
   const names = readdirSync(fullDir).sort();
   for (const name of names) {

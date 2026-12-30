@@ -5,7 +5,9 @@ import {
   aggregateStatus,
   checkArtifactsRecords,
   checkJobsRecords,
+  checkRestArtifactsBinding,
   checkRunIdentity,
+  computeDataComplete,
   runsEqual,
   sha256Hex,
   statusPriority,
@@ -42,6 +44,7 @@ import {
   checkNoSymlinkPath,
   checkNotGitTracked,
   createIntentExclusive,
+  ensureRunsGitIgnored,
   publishCompleteJson,
   writeFileAtomic,
 } from "./storage.js";
@@ -101,7 +104,7 @@ function makeReport(
     run_id: runIdStr,
     plan_sha256: planSha,
     record_complete: recordComplete,
-    data_complete: result === "consistent" || result === "mismatch",
+    data_complete: computeDataComplete(checks),
     history: "visible_only",
     independent_witness: false,
     trusted_time: false,
@@ -126,6 +129,17 @@ function toReplayArtifact(a: RestArtifact): ReplayArtifact {
     expired: a.expired,
     digest: a.digest,
   };
+}
+
+function isLinkSecurityError(r: string | null): boolean {
+  return (
+    r !== null &&
+    (r === "pagination_cycle_detected" ||
+      r === "invalid_link_page_param" ||
+      r === "duplicate_next_link" ||
+      r === "invalid_next_link_url" ||
+      r.startsWith("foreign_link"))
+  );
 }
 
 export async function executeCiCollection(opts: ExecuteCiOptions): Promise<ExecuteCiResult> {
@@ -175,6 +189,9 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
   const trackCheck = checkNotGitTracked(worktreeRoot, relPlan);
   if (!trackCheck.ok) return stopBeforePost(trackCheck.reason);
 
+  const ignoreCheck = ensureRunsGitIgnored(worktreeRoot);
+  if (!ignoreCheck.ok) return stopBeforePost(ignoreCheck.reason);
+
   // 2. Read & verify plan.json against approvedPlanSha256
   if (!isSha256Hex(approvedPlanSha256)) {
     return stopBeforePost("invalid_approved_plan_sha256");
@@ -203,7 +220,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     return stopBeforePost("synthetic_plan_rejected_for_live");
   }
 
-  // Check plan expiry
+  // Check plan expiry before preflight
   const expiresMs = Date.parse(plan.expires_at);
   if (!Number.isFinite(expiresMs) || clock.nowMs() > expiresMs) {
     return stopBeforePost("plan_expired");
@@ -213,7 +230,10 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     phase: string,
     urlStr: string,
     sendCredentials: boolean,
-  ): Promise<{ ok: true; status: number; headers: Readonly<Record<string, string>>; body: Uint8Array; parsedUrl: URL } | { ok: false; status: number | null; timedOut: boolean; reason: string; parsedUrl: URL }> => {
+  ): Promise<
+    | { ok: true; status: number; headers: Readonly<Record<string, string>>; body: Uint8Array; parsedUrl: URL }
+    | { ok: false; status: number | null; timedOut: boolean; reason: string; parsedUrl: URL }
+  > => {
     const parsedUrl = new URL(urlStr);
     seq += 1;
     const startedAt = clock.nowMs();
@@ -304,6 +324,11 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
   if (!yamlRes.ok || yamlRes.status !== 200) return stopBeforePost("preflight_workflow_yaml_failed");
   if (sha256Hex(yamlRes.body) !== plan.workflow_sha256 || sha256Hex(yamlRes.body) !== target.workflow_sha256) {
     return stopBeforePost("workflow_yaml_changed_after_plan");
+  }
+
+  // Finding 3: Re-check plan expiry immediately AFTER preflight and BEFORE irreversible intent/POST!
+  if (clock.nowMs() > expiresMs) {
+    return stopBeforePost("plan_expired");
   }
 
   // 4. Exclusive intent.json creation (O_CREAT | O_EXCL + fsync). Only the winner may POST!
@@ -446,6 +471,8 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
   const dispatchBodyBytes = encodeExactJsonBytes(dispatchBodyObj);
   const dispatchStartMs = clock.nowMs();
   const dispatchMonoStart = clock.monotonicMs();
+  const isDeadlineExceeded = (): boolean => clock.monotonicMs() - dispatchMonoStart >= deadlineMs;
+
   postCount += 1;
   seq += 1;
   const dispatchRes = await transport.request({
@@ -544,67 +571,38 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
   let pollIndex = 0;
 
   while (true) {
-    if (clock.monotonicMs() - dispatchMonoStart >= deadlineMs) {
-      checks.push({
-        id: "poll_run",
-        status: "incomplete",
-        reason: "poll_deadline_exceeded",
-        sources: [],
-      });
+    if (isDeadlineExceeded()) {
+      checks.push({ id: "poll_run", status: "incomplete", reason: "poll_deadline_exceeded", sources: [] });
       return finalize(runId, checks, "poll_deadline_exceeded", "incomplete");
     }
     if (pollIndex > 0) {
       await clock.sleep(pollIntervalMs);
-      if (clock.monotonicMs() - dispatchMonoStart >= deadlineMs) {
-        checks.push({
-          id: "poll_run",
-          status: "incomplete",
-          reason: "poll_deadline_exceeded",
-          sources: [],
-        });
+      if (isDeadlineExceeded()) {
+        checks.push({ id: "poll_run", status: "incomplete", reason: "poll_deadline_exceeded", sources: [] });
         return finalize(runId, checks, "poll_deadline_exceeded", "incomplete");
       }
     }
     pollIndex += 1;
     const pollRes = await doGetRaw(`poll_run_${pollIndex}`, runUrl, true);
+    if (isDeadlineExceeded()) {
+      checks.push({ id: "poll_run", status: "incomplete", reason: "deadline_exceeded", sources: [] });
+      return finalize(runId, checks, "deadline_exceeded", "incomplete");
+    }
     if (!pollRes.ok) {
-      checks.push({
-        id: "poll_run",
-        status: "incomplete",
-        reason: pollRes.reason,
-        sources: [],
-      });
+      checks.push({ id: "poll_run", status: "incomplete", reason: pollRes.reason, sources: [] });
       return finalize(runId, checks, pollRes.reason, "incomplete");
     }
-    if (pollRes.status === 403 || pollRes.status === 429) {
-      checks.push({
-        id: "poll_run",
-        status: "incomplete",
-        reason: `poll_http_${pollRes.status}`,
-        sources: [],
-      });
-      return finalize(runId, checks, `poll_http_${pollRes.status}`, "incomplete");
-    }
-    if (pollRes.status !== 200) {
-      checks.push({
-        id: "poll_run",
-        status: "incomplete",
-        reason: `poll_http_${pollRes.status}`,
-        sources: [],
-      });
-      return finalize(runId, checks, `poll_http_${pollRes.status}`, "incomplete");
+    if (pollRes.status === 403 || pollRes.status === 429 || pollRes.status !== 200) {
+      const reason = `poll_http_${pollRes.status}`;
+      checks.push({ id: "poll_run", status: "incomplete", reason, sources: [] });
+      return finalize(runId, checks, reason, "incomplete");
     }
 
     let run: ReplayRun;
     try {
       run = normalizeRunResponse(pollRes.body);
     } catch {
-      checks.push({
-        id: "poll_run",
-        status: "invalid",
-        reason: "poll_run_invalid",
-        sources: [],
-      });
+      checks.push({ id: "poll_run", status: "invalid", reason: "poll_run_invalid", sources: [] });
       return finalize(runId, checks, "poll_run_invalid", "incomplete");
     }
 
@@ -646,18 +644,25 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     }
   }
 
-  // 7. Collect all pages of jobs
+  // 7. Collect all pages of jobs (stop immediately on 403/429 or deadline exceeded!)
   const jobsBasePath = `/repos/${plan.repository}/actions/runs/${runId.toString(10)}/attempts/1/jobs`;
   let nextJobsUrl: string | null = `https://${GITHUB_API_HOST}${jobsBasePath}`;
   const seenJobsUrls = new Set<string>();
   const allJobs: ReplayJob[] = [];
-  let jobsTotal = 0n;
+  let jobsTotal: bigint | null = null;
   let jobsComplete = true;
   let jobsPageNum = 0;
   let jobsErrorReason: string | null = null;
+  let jobsHardStop = false;
   const jobsSources: CheckSource[] = [];
 
   while (nextJobsUrl !== null) {
+    if (isDeadlineExceeded()) {
+      jobsComplete = false;
+      jobsErrorReason = "deadline_exceeded";
+      jobsHardStop = true;
+      break;
+    }
     jobsPageNum += 1;
     if (jobsPageNum > maxPages) {
       jobsComplete = false;
@@ -666,9 +671,27 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     }
     seenJobsUrls.add(nextJobsUrl);
     const jRes = await doGetRaw(`jobs_page_${jobsPageNum}`, nextJobsUrl, true);
-    if (!jRes.ok || jRes.status !== 200) {
+    if (isDeadlineExceeded()) {
       jobsComplete = false;
-      jobsErrorReason = !jRes.ok ? jRes.reason : `jobs_http_${jRes.status}`;
+      jobsErrorReason = "deadline_exceeded";
+      jobsHardStop = true;
+      break;
+    }
+    if (!jRes.ok) {
+      jobsComplete = false;
+      jobsErrorReason = jRes.reason;
+      jobsHardStop = true;
+      break;
+    }
+    if (jRes.status === 403 || jRes.status === 429) {
+      jobsComplete = false;
+      jobsErrorReason = `jobs_http_${jRes.status}`;
+      jobsHardStop = true;
+      break;
+    }
+    if (jRes.status !== 200) {
+      jobsComplete = false;
+      jobsErrorReason = `jobs_http_${jRes.status}`;
       break;
     }
     let jPage;
@@ -685,7 +708,12 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     calls[calls.length - 1] = { ...lastCall, response_file: `attempts/1/${jFile}`, response_sha256: jSha };
     jobsSources.push({ file: `attempts/1/${jFile}`, sha256: jSha });
 
-    if (jobsPageNum === 1) jobsTotal = jPage.total_count;
+    if (jobsTotal === null) {
+      jobsTotal = jPage.total_count;
+    } else if (jPage.total_count !== jobsTotal) {
+      jobsComplete = false;
+      jobsErrorReason = "pagination_total_count_changed";
+    }
     allJobs.push(...jPage.jobs);
 
     const linkHeader = getHeaderInsensitive(jRes.headers, "link");
@@ -698,37 +726,39 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     nextJobsUrl = linkRes.nextUrl;
   }
 
-  const isLinkSecurityError = (r: string | null): boolean =>
-    r !== null &&
-    (r === "pagination_cycle_detected" ||
-      r === "invalid_link_page_param" ||
-      r === "duplicate_next_link" ||
-      r === "invalid_next_link_url" ||
-      r.startsWith("foreign_link"));
-
   if (isLinkSecurityError(jobsErrorReason)) {
-    checks.push({
-      id: "capture_jobs",
-      status: "invalid",
-      reason: jobsErrorReason!,
-      sources: jobsSources,
-    });
+    checks.push({ id: "capture_jobs", status: "invalid", reason: jobsErrorReason!, sources: jobsSources });
     return finalize(runId, checks, jobsErrorReason!, "incomplete");
   }
-  checks.push(checkJobsRecords("capture_jobs", allJobs, jobsTotal, jobsComplete, runId, jobsSources));
+  if (jobsHardStop) {
+    checks.push({ id: "capture_jobs", status: "incomplete", reason: jobsErrorReason!, sources: jobsSources });
+    return finalize(runId, checks, jobsErrorReason!, "incomplete");
+  }
+  if (jobsErrorReason === "pagination_total_count_changed") {
+    checks.push({ id: "capture_jobs", status: "incomplete", reason: jobsErrorReason, sources: jobsSources });
+  } else {
+    checks.push(checkJobsRecords("capture_jobs", allJobs, jobsTotal ?? 0n, jobsComplete, runId, jobsSources));
+  }
 
-  // 8. Collect all pages of artifacts
+  // 8. Collect all pages of artifacts (stop immediately on 403/429 or deadline exceeded!)
   const artsBasePath = `/repos/${plan.repository}/actions/runs/${runId.toString(10)}/artifacts`;
   let nextArtsUrl: string | null = `https://${GITHUB_API_HOST}${artsBasePath}`;
   const seenArtsUrls = new Set<string>();
   const allArtifacts: RestArtifact[] = [];
-  let artsTotal = 0n;
+  let artsTotal: bigint | null = null;
   let artsComplete = true;
   let artsPageNum = 0;
   let artsErrorReason: string | null = null;
+  let artsHardStop = false;
   const artsSources: CheckSource[] = [];
 
   while (nextArtsUrl !== null) {
+    if (isDeadlineExceeded()) {
+      artsComplete = false;
+      artsErrorReason = "deadline_exceeded";
+      artsHardStop = true;
+      break;
+    }
     artsPageNum += 1;
     if (artsPageNum > maxPages) {
       artsComplete = false;
@@ -737,9 +767,27 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     }
     seenArtsUrls.add(nextArtsUrl);
     const aRes = await doGetRaw(`artifacts_page_${artsPageNum}`, nextArtsUrl, true);
-    if (!aRes.ok || aRes.status !== 200) {
+    if (isDeadlineExceeded()) {
       artsComplete = false;
-      artsErrorReason = !aRes.ok ? aRes.reason : `artifacts_http_${aRes.status}`;
+      artsErrorReason = "deadline_exceeded";
+      artsHardStop = true;
+      break;
+    }
+    if (!aRes.ok) {
+      artsComplete = false;
+      artsErrorReason = aRes.reason;
+      artsHardStop = true;
+      break;
+    }
+    if (aRes.status === 403 || aRes.status === 429) {
+      artsComplete = false;
+      artsErrorReason = `artifacts_http_${aRes.status}`;
+      artsHardStop = true;
+      break;
+    }
+    if (aRes.status !== 200) {
+      artsComplete = false;
+      artsErrorReason = `artifacts_http_${aRes.status}`;
       break;
     }
     let aPage;
@@ -756,7 +804,12 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     calls[calls.length - 1] = { ...lastCall, response_file: `attempts/1/${aFile}`, response_sha256: aSha };
     artsSources.push({ file: `attempts/1/${aFile}`, sha256: aSha });
 
-    if (artsPageNum === 1) artsTotal = aPage.total_count;
+    if (artsTotal === null) {
+      artsTotal = aPage.total_count;
+    } else if (aPage.total_count !== artsTotal) {
+      artsComplete = false;
+      artsErrorReason = "pagination_total_count_changed";
+    }
     allArtifacts.push(...aPage.artifacts);
 
     const linkHeader = getHeaderInsensitive(aRes.headers, "link");
@@ -770,41 +823,37 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
   }
 
   if (isLinkSecurityError(artsErrorReason)) {
-    checks.push({
-      id: "capture_artifacts",
-      status: "invalid",
-      reason: artsErrorReason!,
-      sources: artsSources,
-    });
+    checks.push({ id: "capture_artifacts", status: "invalid", reason: artsErrorReason!, sources: artsSources });
+    return finalize(runId, checks, artsErrorReason!, "incomplete");
+  }
+  if (artsHardStop) {
+    checks.push({ id: "capture_artifacts", status: "incomplete", reason: artsErrorReason!, sources: artsSources });
     return finalize(runId, checks, artsErrorReason!, "incomplete");
   }
 
-  // Verify workflow_run.repository_id and head_sha on present REST artifacts
-  let restBindingMismatch: string | null = null;
-  for (const art of allArtifacts) {
-    if (art.repository_id !== plan.repository_id) {
-      restBindingMismatch = "artifact_repository_id_mismatch";
-      break;
-    }
-    if (art.head_sha !== plan.head_sha) {
-      restBindingMismatch = "artifact_head_sha_mismatch";
-      break;
-    }
-  }
+  // Shared binding check for workflow_run.repository_id & head_sha
+  const bindingRes = checkRestArtifactsBinding(allArtifacts, plan.repository_id, plan.head_sha);
 
   const artCheckRes = checkArtifactsRecords(
     "capture_artifacts",
     allArtifacts.map(toReplayArtifact),
-    artsTotal,
+    artsTotal ?? 0n,
     artsComplete,
     runId,
     artsSources,
   );
-  if (restBindingMismatch !== null) {
+  if (!bindingRes.ok) {
     checks.push({
       id: "capture_artifacts",
       status: "mismatch",
-      reason: restBindingMismatch,
+      reason: bindingRes.reason,
+      sources: artsSources,
+    });
+  } else if (artsErrorReason === "pagination_total_count_changed") {
+    checks.push({
+      id: "capture_artifacts",
+      status: "incomplete",
+      reason: artsErrorReason,
       sources: artsSources,
     });
   } else {
@@ -824,6 +873,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
   const rolesOrdered: readonly ArtifactRole[] = ["build", "raw"];
   const downloadedZips = new Map<ArtifactRole, { bytes: Uint8Array; relPath: string; sha256: string }>();
   let digestProblem: ReplayCheck | null = null;
+  let hardStopReason: string | null = null;
   const recordDigestProblem = (check: ReplayCheck): void => {
     if (digestProblem === null || statusPriority(check.status as ReplayStatus) > statusPriority(digestProblem.status as ReplayStatus)) {
       digestProblem = check;
@@ -831,6 +881,11 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
   };
 
   for (const role of rolesOrdered) {
+    if (isDeadlineExceeded()) {
+      hardStopReason = "deadline_exceeded";
+      recordDigestProblem({ id: "archive_digests", status: "incomplete", reason: "deadline_exceeded", sources: artsSources });
+      break;
+    }
     const art = restByRole[role];
     if (art === undefined) {
       recordDigestProblem({
@@ -871,9 +926,19 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
 
     const dlUrl = `https://${GITHUB_API_HOST}/repos/${plan.repository}/actions/artifacts/${art.id.toString(10)}/zip`;
     const firstRes = await doGetRaw(`download_${role}_init`, dlUrl, true);
+    if (isDeadlineExceeded()) {
+      hardStopReason = "deadline_exceeded";
+      recordDigestProblem({ id: "archive_digests", status: "incomplete", reason: "deadline_exceeded", sources: artsSources });
+      break;
+    }
     if (!firstRes.ok) {
       recordDigestProblem({ id: "archive_digests", status: "incomplete", reason: firstRes.reason, sources: artsSources });
       continue;
+    }
+    if (firstRes.status === 403 || firstRes.status === 429) {
+      hardStopReason = `download_http_${firstRes.status}`;
+      recordDigestProblem({ id: "archive_digests", status: "incomplete", reason: hardStopReason, sources: artsSources });
+      break;
     }
     let zipBody: Uint8Array;
     if (firstRes.status === 302) {
@@ -890,6 +955,11 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       }
       // Follow redirect WITHOUT Authorization, Cookie, or GitHub headers!
       const secondRes = await doGetRaw(`download_${role}_blob`, validated.url.toString(), false);
+      if (isDeadlineExceeded()) {
+        hardStopReason = "deadline_exceeded";
+        recordDigestProblem({ id: "archive_digests", status: "incomplete", reason: "deadline_exceeded", sources: artsSources });
+        break;
+      }
       if (!secondRes.ok) {
         recordDigestProblem({ id: "archive_digests", status: "incomplete", reason: secondRes.reason, sources: artsSources });
         continue;
@@ -961,6 +1031,9 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
   if (digestProblem !== null) {
     checks.push(digestProblem);
     checks.push(skipped("archive_contents", "archive_digests_not_consistent"));
+    if (hardStopReason !== null) {
+      return finalize(runId, checks, hardStopReason, "incomplete");
+    }
   } else {
     checks.push({
       id: "archive_digests",
@@ -1056,8 +1129,16 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     }
   }
 
-  // 10. Final GET /runs/{id} after downloads
+  // 10. Final GET /runs/{id} after downloads (with deadline check before & after)
+  if (isDeadlineExceeded()) {
+    checks.push({ id: "final_run", status: "incomplete", reason: "deadline_exceeded", sources: [] });
+    return finalize(runId, checks, "deadline_exceeded", "incomplete");
+  }
   const finalRes = await doGetRaw("final_run", runUrl, true);
+  if (isDeadlineExceeded()) {
+    checks.push({ id: "final_run", status: "incomplete", reason: "deadline_exceeded", sources: [] });
+    return finalize(runId, checks, "deadline_exceeded", "incomplete");
+  }
   if (!finalRes.ok || finalRes.status !== 200) {
     checks.push({
       id: "final_run",

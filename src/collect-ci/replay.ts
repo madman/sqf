@@ -4,7 +4,10 @@ import {
   aggregateStatus,
   checkArtifactsRecords,
   checkJobsRecords,
+  checkRestArtifactsBinding,
   checkRunIdentity,
+  computeDataComplete,
+  isSafeRelativeBundlePath,
   runsEqual,
   sha256Hex,
   statusPriority,
@@ -33,6 +36,7 @@ import {
   decodeSubjectBytes,
   parseRootJsonObject,
 } from "./sanitize.js";
+import { collectFilesRecursive } from "./storage.js";
 import {
   COLLECTION_SCHEMA,
   MAX_ENTRY_BYTES,
@@ -43,9 +47,20 @@ import {
   type CollectionIntent,
   type CollectionReport,
   type CollectionRunState,
+  type CompleteFileEntry,
   type PlanV2,
   type RestArtifact,
 } from "./types.js";
+
+const REQUIRED_MANIFEST_FILES = [
+  "plan.json",
+  "subject.json",
+  "run.json",
+  "intent.json",
+  "evidence.json",
+  "report.json",
+  "report.md",
+] as const;
 
 function skipped(id: string, reason: string): ReplayCheck {
   return { id, status: "skipped", reason, sources: [] };
@@ -74,7 +89,7 @@ function makeOfflineReport(
     run_id: runIdStr,
     plan_sha256: planSha,
     record_complete: recordComplete,
-    data_complete: result === "consistent" || result === "mismatch",
+    data_complete: computeDataComplete(checks),
     history: "visible_only",
     independent_witness: false,
     trusted_time: false,
@@ -111,6 +126,16 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
     return makeOfflineReport(null, null, null, checks, false);
   }
   checks.push({ id: "package_root", status: "consistent", reason: "ok", sources: [] });
+
+  // List actual regular files on disk once for bidirectional manifest validation.
+  const actualDiskFiles: CompleteFileEntry[] = [];
+  let diskListOk = true;
+  try {
+    collectFilesRecursive(dirPath, "", actualDiskFiles);
+  } catch {
+    diskListOk = false;
+  }
+  const actualPathSet = new Set(actualDiskFiles.map((f) => f.path));
 
   // 1. plan.json (strictly sqf-ci-plan/2 — no fallback to legacy)
   let plan: PlanV2 | null = null;
@@ -285,7 +310,7 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
     }
   }
 
-  // 5. complete.json (separates record completeness from data completeness!)
+  // 5. complete.json — strict bidirectional validation (Finding 2)
   let complete: CollectionComplete | null = null;
   let recordComplete = false;
   const completeRead = readSafeRegularFile(join(dirPath, "complete.json"), MAX_JSON_BYTES, "complete");
@@ -307,24 +332,79 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
           reason: "unsupported_collection_schema",
           sources: [{ file: "complete.json", sha256: cSha }],
         });
+      } else if (
+        plan !== null &&
+        (complete.request_id !== plan.request_id || complete.origin !== plan.origin || complete.mode !== plan.mode)
+      ) {
+        checks.push({
+          id: "complete_manifest",
+          status: "mismatch",
+          reason: "manifest_plan_mismatch",
+          sources: [{ file: "complete.json", sha256: cSha }],
+        });
+      } else if (complete.files.length === 0) {
+        checks.push({
+          id: "complete_manifest",
+          status: "invalid",
+          reason: "manifest_empty",
+          sources: [{ file: "complete.json", sha256: cSha }],
+        });
+      } else if (!diskListOk) {
+        checks.push({
+          id: "complete_manifest",
+          status: "invalid",
+          reason: "manifest_disk_scan_failed",
+          sources: [{ file: "complete.json", sha256: cSha }],
+        });
       } else {
-        let manifestMismatch: string | null = null;
+        const listedPaths = new Set<string>();
+        let manifestProblem: { status: "invalid" | "mismatch"; reason: string } | null = null;
+
         for (const entry of complete.files) {
+          if (!isSafeRelativeBundlePath(entry.path) || entry.path === "complete.json") {
+            manifestProblem = { status: "invalid", reason: `manifest_unsafe_path:${entry.path}` };
+            break;
+          }
+          if (listedPaths.has(entry.path)) {
+            manifestProblem = { status: "invalid", reason: `manifest_duplicate_path:${entry.path}` };
+            break;
+          }
+          listedPaths.add(entry.path);
           const fRead = readSafeRegularFile(join(dirPath, entry.path), Math.max(MAX_JSON_BYTES, MAX_ZIP_BYTES), entry.path);
           if (!fRead.ok) {
-            manifestMismatch = `manifest_file_missing:${entry.path}`;
+            manifestProblem = { status: "mismatch", reason: `manifest_file_missing:${entry.path}` };
             break;
           }
           if (fRead.bytes.byteLength !== entry.size || sha256Hex(fRead.bytes) !== entry.sha256) {
-            manifestMismatch = `manifest_file_hash_mismatch:${entry.path}`;
+            manifestProblem = { status: "mismatch", reason: `manifest_file_hash_mismatch:${entry.path}` };
             break;
           }
         }
-        if (manifestMismatch !== null) {
+
+        if (manifestProblem === null) {
+          for (const reqFile of REQUIRED_MANIFEST_FILES) {
+            if (!listedPaths.has(reqFile)) {
+              manifestProblem = { status: "mismatch", reason: `manifest_missing_required:${reqFile}` };
+              break;
+            }
+          }
+        }
+
+        if (manifestProblem === null) {
+          // Bidirectional: reject any unlisted file present on disk.
+          for (const diskPath of actualPathSet) {
+            if (!listedPaths.has(diskPath)) {
+              manifestProblem = { status: "mismatch", reason: `manifest_unexpected_disk_file:${diskPath}` };
+              break;
+            }
+          }
+        }
+
+        if (manifestProblem !== null) {
           checks.push({
             id: "complete_manifest",
-            status: "mismatch",
-            reason: manifestMismatch,
+            status: manifestProblem.status,
+            reason: manifestProblem.reason,
             sources: [{ file: "complete.json", sha256: cSha }],
           });
         } else {
@@ -347,7 +427,7 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
     }
   }
 
-  // 6. evidence.json & projection digest verification (catches case 27: tampered projection!)
+  // 6. evidence.json & projection completeness + digest verification (Finding 2)
   let evidence: CollectionEvidence | null = null;
   const evidenceRead = readSafeRegularFile(join(dirPath, "evidence.json"), MAX_JSON_BYTES, "evidence");
   if (!evidenceRead.ok) {
@@ -361,32 +441,90 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
     const eSha = sha256Hex(evidenceRead.bytes);
     try {
       evidence = decodeEvidenceBytes(evidenceRead.bytes);
-      let projErr: string | null = null;
-      for (const proj of evidence.projections) {
-        const pRead = readSafeRegularFile(join(dirPath, proj.source), Math.max(MAX_JSON_BYTES, MAX_ZIP_BYTES), proj.source);
-        if (!pRead.ok) {
-          projErr = `projection_missing:${proj.id}`;
-          break;
-        }
-        if (sha256Hex(pRead.bytes) !== proj.sha256) {
-          projErr = `projection_hash_mismatch:${proj.id}`;
-          break;
-        }
-      }
-      if (projErr !== null) {
+      if (
+        plan !== null &&
+        (evidence.request_id !== plan.request_id ||
+          evidence.origin !== plan.origin ||
+          evidence.mode !== plan.mode ||
+          (planSha !== null && evidence.plan_sha256 !== planSha))
+      ) {
         checks.push({
           id: "evidence_projections",
           status: "mismatch",
-          reason: projErr,
+          reason: "evidence_plan_mismatch",
           sources: [{ file: "evidence.json", sha256: eSha }],
         });
-      } else {
+      } else if (evidence.projections.length === 0) {
         checks.push({
           id: "evidence_projections",
-          status: "consistent",
-          reason: "ok",
+          status: "invalid",
+          reason: "evidence_projections_empty",
           sources: [{ file: "evidence.json", sha256: eSha }],
         });
+        recordComplete = false;
+      } else {
+        let projProblem: { status: "invalid" | "mismatch"; reason: string } | null = null;
+        const projSources = new Set<string>();
+        const projIds = new Set<string>();
+
+        for (const proj of evidence.projections) {
+          if (!isSafeRelativeBundlePath(proj.source)) {
+            projProblem = { status: "invalid", reason: `projection_unsafe_path:${proj.id}` };
+            break;
+          }
+          if (projIds.has(proj.id)) {
+            projProblem = { status: "invalid", reason: `projection_duplicate_id:${proj.id}` };
+            break;
+          }
+          projIds.add(proj.id);
+          projSources.add(proj.source);
+
+          const pRead = readSafeRegularFile(join(dirPath, proj.source), Math.max(MAX_JSON_BYTES, MAX_ZIP_BYTES), proj.source);
+          if (!pRead.ok) {
+            projProblem = { status: "mismatch", reason: `projection_missing:${proj.id}` };
+            break;
+          }
+          if (sha256Hex(pRead.bytes) !== proj.sha256) {
+            projProblem = { status: "mismatch", reason: `projection_hash_mismatch:${proj.id}` };
+            break;
+          }
+        }
+
+        if (projProblem === null) {
+          for (const requiredProj of ["plan_file", "intent_file", "dispatch_response"]) {
+            if (!projIds.has(requiredProj)) {
+              projProblem = { status: "mismatch", reason: `projection_missing_required:${requiredProj}` };
+              break;
+            }
+          }
+        }
+
+        if (projProblem === null) {
+          // Ensure every file under attempts/1/ on disk is indexed in evidence.projections.
+          for (const diskPath of actualPathSet) {
+            if (diskPath.startsWith("attempts/1/") && !projSources.has(diskPath)) {
+              projProblem = { status: "mismatch", reason: `projection_unindexed_file:${diskPath}` };
+              break;
+            }
+          }
+        }
+
+        if (projProblem !== null) {
+          checks.push({
+            id: "evidence_projections",
+            status: projProblem.status,
+            reason: projProblem.reason,
+            sources: [{ file: "evidence.json", sha256: eSha }],
+          });
+          recordComplete = false;
+        } else {
+          checks.push({
+            id: "evidence_projections",
+            status: "consistent",
+            reason: "ok",
+            sources: [{ file: "evidence.json", sha256: eSha }],
+          });
+        }
       }
     } catch {
       checks.push({
@@ -475,12 +613,7 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
   // List files in attempts/1/
   const attemptList = listSafeDirectory(attemptDir, "attempt_dir");
   if (!attemptList.ok) {
-    checks.push({
-      id: "poll_run",
-      status: "incomplete",
-      reason: attemptList.reason,
-      sources: [],
-    });
+    checks.push({ id: "poll_run", status: "incomplete", reason: attemptList.reason, sources: [] });
     return makeOfflineReport(plan, planSha, runIdStr, checks, recordComplete);
   }
 
@@ -521,27 +654,33 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
     checks.push(pollCheck ?? { id: "poll_run", status: "incomplete", reason: "run_not_completed", sources: [] });
   }
 
-  // Jobs pages
+  // Jobs pages (NEVER skipped when missing — Finding 1!)
   const jobFiles = attemptList.entries
     .filter((e) => e.isFile && /^jobs-page-\d+\.json$/.test(e.name))
     .map((e) => e.name)
     .sort((a, b) => Number(a.match(/\d+/)![0]) - Number(b.match(/\d+/)![0]));
   if (jobFiles.length > 0) {
     const allJobs: ReplayJob[] = [];
-    let jobsTotal = 0n;
+    let jobsTotal: bigint | null = null;
     let jobsOk = true;
+    let jobsTotalChanged = false;
     const jSources: CheckSource[] = [];
     for (let i = 0; i < jobFiles.length; i += 1) {
       const jf = jobFiles[i]!;
       const jRead = readSafeRegularFile(join(attemptDir, jf), MAX_JSON_BYTES, jf);
       if (!jRead.ok) {
         jobsOk = false;
+        checks.push({ id: "capture_jobs", status: "invalid", reason: jRead.reason, sources: jSources });
         break;
       }
       jSources.push({ file: `attempts/1/${jf}`, sha256: sha256Hex(jRead.bytes) });
       try {
         const jPage = decodeJobsProjection(jRead.bytes);
-        if (i === 0) jobsTotal = jPage.total_count;
+        if (jobsTotal === null) {
+          jobsTotal = jPage.total_count;
+        } else if (jPage.total_count !== jobsTotal) {
+          jobsTotalChanged = true;
+        }
         allJobs.push(...jPage.jobs);
       } catch {
         jobsOk = false;
@@ -550,13 +689,17 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
       }
     }
     if (jobsOk) {
-      checks.push(checkJobsRecords("capture_jobs", allJobs, jobsTotal, true, runIdBig, jSources));
+      if (jobsTotalChanged) {
+        checks.push({ id: "capture_jobs", status: "incomplete", reason: "pagination_total_count_changed", sources: jSources });
+      } else {
+        checks.push(checkJobsRecords("capture_jobs", allJobs, jobsTotal ?? 0n, true, runIdBig, jSources));
+      }
     }
   } else {
-    checks.push(skipped("capture_jobs", "jobs_pages_missing"));
+    checks.push({ id: "capture_jobs", status: "incomplete", reason: "jobs_pages_missing", sources: [] });
   }
 
-  // Artifacts pages
+  // Artifacts pages (NEVER skipped when missing — Finding 1!)
   const artFiles = attemptList.entries
     .filter((e) => e.isFile && /^artifacts-page-\d+\.json$/.test(e.name))
     .map((e) => e.name)
@@ -565,19 +708,25 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
   const aSources: CheckSource[] = [];
   if (artFiles.length > 0) {
     const allArts: RestArtifact[] = [];
-    let artsTotal = 0n;
+    let artsTotal: bigint | null = null;
     let artsOk = true;
+    let artsTotalChanged = false;
     for (let i = 0; i < artFiles.length; i += 1) {
       const af = artFiles[i]!;
       const aRead = readSafeRegularFile(join(attemptDir, af), MAX_JSON_BYTES, af);
       if (!aRead.ok) {
         artsOk = false;
+        checks.push({ id: "capture_artifacts", status: "invalid", reason: aRead.reason, sources: aSources });
         break;
       }
       aSources.push({ file: `attempts/1/${af}`, sha256: sha256Hex(aRead.bytes) });
       try {
         const aPage = decodeArtifactsProjection(aRead.bytes);
-        if (i === 0) artsTotal = aPage.total_count;
+        if (artsTotal === null) {
+          artsTotal = aPage.total_count;
+        } else if (aPage.total_count !== artsTotal) {
+          artsTotalChanged = true;
+        }
         allArts.push(...aPage.artifacts);
       } catch {
         artsOk = false;
@@ -586,15 +735,23 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
       }
     }
     if (artsOk) {
+      // Shared binding check for workflow_run.repository_id & head_sha (identical to execute.ts!)
+      const bindingRes = checkRestArtifactsBinding(allArts, plan.repository_id, plan.head_sha);
       const artRes = checkArtifactsRecords(
         "capture_artifacts",
         allArts.map(toReplayArtifact),
-        artsTotal,
+        artsTotal ?? 0n,
         true,
         runIdBig,
         aSources,
       );
-      checks.push(artRes.check);
+      if (!bindingRes.ok) {
+        checks.push({ id: "capture_artifacts", status: "mismatch", reason: bindingRes.reason, sources: aSources });
+      } else if (artsTotalChanged) {
+        checks.push({ id: "capture_artifacts", status: "incomplete", reason: "pagination_total_count_changed", sources: aSources });
+      } else {
+        checks.push(artRes.check);
+      }
       if (artRes.matched !== null) {
         for (const art of allArts) {
           if (art.id === artRes.matched.byRole.build?.id) restByRole.build = art;
@@ -603,7 +760,7 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
       }
     }
   } else {
-    checks.push(skipped("capture_artifacts", "artifacts_pages_missing"));
+    checks.push({ id: "capture_artifacts", status: "incomplete", reason: "artifacts_pages_missing", sources: [] });
   }
 
   // Archives digests & contents
@@ -622,8 +779,16 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
         recordDigest({ id: "archive_digests", status: "incomplete", reason: "artifact_record_missing", sources: aSources });
         continue;
       }
+      if (art.expired) {
+        recordDigest({ id: "archive_digests", status: "incomplete", reason: "artifact_expired", sources: aSources });
+        continue;
+      }
       if (art.digest === null) {
         recordDigest({ id: "archive_digests", status: "incomplete", reason: "artifact_digest_missing", sources: aSources });
+        continue;
+      }
+      if (art.repository_id !== plan.repository_id || art.head_sha !== plan.head_sha || art.run_id !== runIdBig) {
+        recordDigest({ id: "archive_digests", status: "mismatch", reason: "artifact_binding_mismatch_no_download", sources: aSources });
         continue;
       }
       const relZip = `attempts/1/archives/${art.id.toString(10)}.zip`;
@@ -702,16 +867,19 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
       checks.push(contentProblem ?? { id: "archive_contents", status: "consistent", reason: "ok", sources: contentSources });
     }
   } else {
-    checks.push(skipped("archive_digests", "artifacts_unavailable"));
+    checks.push({ id: "archive_digests", status: "incomplete", reason: "artifacts_unavailable", sources: [] });
     checks.push(skipped("archive_contents", "artifacts_unavailable"));
   }
 
-  // Final run comparison
+  // Final run comparison (NEVER skipped when missing — Finding 1!)
   const finalRead = readSafeRegularFile(join(attemptDir, "final-run.json"), MAX_JSON_BYTES, "final_run");
   if (!finalRead.ok) {
-    if (completedRun !== null) {
-      checks.push({ id: "final_run", status: "incomplete", reason: finalRead.reason, sources: [{ file: "attempts/1/final-run.json" }] });
-    }
+    checks.push({
+      id: "final_run",
+      status: finalRead.kind === "missing" ? "incomplete" : "invalid",
+      reason: finalRead.reason,
+      sources: [{ file: "attempts/1/final-run.json" }],
+    });
   } else {
     const fSha = sha256Hex(finalRead.bytes);
     try {

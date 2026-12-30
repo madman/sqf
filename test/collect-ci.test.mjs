@@ -1299,3 +1299,340 @@ test("B13.75 case 30: poll incomplete at 429, 403, or deadline", async () => {
     });
   }
 });
+
+// --- B13.76 Regression Tests (all 5 findings) ---
+
+test("B13.76-1: jobs403, jobs429, artifacts403 stop immediately and replay incomplete", async () => {
+  for (const variant of ["jobs403", "jobs429", "artifacts403"]) {
+    await withTempGitRepo(async (repo) => {
+      const { planRes, clock } = await planInRepo(repo);
+      const x = makeArtObj(101n, `sqf-build-${RUN_ID_STR}-1`, `sha256:${BUILD_ZIP_SHA}`, BUILD_ZIP.byteLength);
+      const y = makeArtObj(102n, `sqf-raw-${RUN_ID_STR}-1`, `sha256:${RAW_ZIP_SHA}`, RAW_ZIP.byteLength);
+      const pages = [{ body: { total_count: 2n, artifacts: [x, y] }, status: variant === "artifacts403" ? 403 : 200 }];
+      let downloads = 0;
+      const transport = createFakeTransport({
+        target: TARGET,
+        actorId: ACTOR_ID,
+        workflowYamlBytes: WF_YAML_BYTES,
+        dispatchHandler: () => ({ status: 200, headers: {}, body: jsonBytes({ workflow_run_id: RUN_ID }) }),
+        pollResponses: [makeRunObj(planRes.planSha256)],
+        jobsPages: [{ status: variant === "jobs403" ? 403 : variant === "jobs429" ? 429 : 200, body: { total_count: 1n, jobs: [makeJobObj()] } }],
+        artifactsPages: pages,
+        artifactZips: makeDefaultZips(),
+      });
+      const oldReq = transport.request.bind(transport);
+      const wrapped = {
+        kind: transport.kind,
+        async request(req) {
+          if (req.url.includes("/zip")) downloads += 1;
+          return oldReq(req);
+        },
+      };
+      const res = await executeCiCollection({
+        worktreeRoot: repo,
+        target: TARGET,
+        planDir: planRes.planDir,
+        approvedPlanSha256: planRes.planSha256,
+        transport: wrapped,
+        clock,
+      });
+      assert.equal(res.outcome, "incomplete", variant);
+      assert.equal(res.report.data_complete, false, variant);
+      assert.equal(downloads, 0, `${variant} must not download ZIPs after 403/429`);
+      const replay = replayCollectionPackage(planRes.planDir);
+      assert.equal(replay.result, "incomplete", variant);
+      assert.equal(replay.data_complete, false, variant);
+      assert.equal(replay.record_complete, true, variant);
+    });
+  }
+});
+
+test("B13.76-1: foreignRepo and foreignSha match between collect and replay with data_complete=false", async () => {
+  for (const variant of ["foreignRepo", "foreignSha"]) {
+    await withTempGitRepo(async (repo) => {
+      const { planRes, clock } = await planInRepo(repo);
+      const x = makeArtObj(101n, `sqf-build-${RUN_ID_STR}-1`, `sha256:${BUILD_ZIP_SHA}`, BUILD_ZIP.byteLength);
+      const y = makeArtObj(102n, `sqf-raw-${RUN_ID_STR}-1`, `sha256:${RAW_ZIP_SHA}`, RAW_ZIP.byteLength);
+      if (variant === "foreignRepo") x.workflow_run.repository_id = 123n;
+      if (variant === "foreignSha") x.workflow_run.head_sha = OTHER_SHA;
+      const transport = createFakeTransport({
+        target: TARGET,
+        actorId: ACTOR_ID,
+        workflowYamlBytes: WF_YAML_BYTES,
+        dispatchHandler: () => ({ status: 200, headers: {}, body: jsonBytes({ workflow_run_id: RUN_ID }) }),
+        pollResponses: [makeRunObj(planRes.planSha256)],
+        jobsPages: [{ body: { total_count: 1n, jobs: [makeJobObj()] } }],
+        artifactsPages: [{ body: { total_count: 2n, artifacts: [x, y] } }],
+        artifactZips: makeDefaultZips(),
+      });
+      const res = await executeCiCollection({
+        worktreeRoot: repo,
+        target: TARGET,
+        planDir: planRes.planDir,
+        approvedPlanSha256: planRes.planSha256,
+        transport,
+        clock,
+      });
+      assert.equal(res.outcome, "mismatch", variant);
+      assert.equal(res.report.data_complete, false, variant);
+      const replay = replayCollectionPackage(planRes.planDir);
+      assert.equal(replay.result, "mismatch", variant);
+      assert.equal(replay.data_complete, false, variant);
+      const expectedReason = variant === "foreignRepo" ? "artifact_repository_id_mismatch" : "artifact_head_sha_mismatch";
+      assert.equal(replay.checks.some((c) => c.reason === expectedReason), true, variant);
+    });
+  }
+});
+
+test("B13.76-1: changed total_count across pagination pages is incomplete", async () => {
+  await withTempGitRepo(async (repo) => {
+    const { planRes, clock } = await planInRepo(repo);
+    const x = makeArtObj(101n, `sqf-build-${RUN_ID_STR}-1`, `sha256:${BUILD_ZIP_SHA}`, BUILD_ZIP.byteLength);
+    const y = makeArtObj(102n, `sqf-raw-${RUN_ID_STR}-1`, `sha256:${RAW_ZIP_SHA}`, RAW_ZIP.byteLength);
+    const transport = createFakeTransport({
+      target: TARGET,
+      actorId: ACTOR_ID,
+      workflowYamlBytes: WF_YAML_BYTES,
+      dispatchHandler: () => ({ status: 200, headers: {}, body: jsonBytes({ workflow_run_id: RUN_ID }) }),
+      pollResponses: [makeRunObj(planRes.planSha256)],
+      jobsPages: [{ body: { total_count: 1n, jobs: [makeJobObj()] } }],
+      artifactsPages: [
+        { link: `<https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID_STR}/artifacts?page=2>; rel="next"`, body: { total_count: 2n, artifacts: [x] } },
+        { body: { total_count: 3n, artifacts: [y] } },
+      ],
+      artifactZips: makeDefaultZips(),
+    });
+    const res = await executeCiCollection({
+      worktreeRoot: repo,
+      target: TARGET,
+      planDir: planRes.planDir,
+      approvedPlanSha256: planRes.planSha256,
+      transport,
+      clock,
+    });
+    assert.equal(res.outcome, "incomplete");
+    assert.equal(res.report.data_complete, false);
+    const replay = replayCollectionPackage(planRes.planDir);
+    assert.equal(replay.result, "incomplete");
+    assert.equal(replay.checks.some((c) => c.reason === "pagination_total_count_changed"), true);
+  });
+});
+
+test("B13.76-2: emptyManifest and missingJobs fail replay with record_complete=false", async () => {
+  for (const variant of ["emptyManifest", "missingJobs"]) {
+    await withTempGitRepo(async (repo) => {
+      const { planRes, clock } = await planInRepo(repo);
+      const transport = createFakeTransport({
+        target: TARGET,
+        actorId: ACTOR_ID,
+        workflowYamlBytes: WF_YAML_BYTES,
+        dispatchHandler: () => ({ status: 200, headers: {}, body: jsonBytes({ workflow_run_id: RUN_ID }) }),
+        pollResponses: [makeRunObj(planRes.planSha256)],
+        jobsPages: [{ body: { total_count: 1n, jobs: [makeJobObj()] } }],
+        artifactsPages: [
+          {
+            body: {
+              total_count: 2n,
+              artifacts: [
+                makeArtObj(101n, `sqf-build-${RUN_ID_STR}-1`, `sha256:${BUILD_ZIP_SHA}`, BUILD_ZIP.byteLength),
+                makeArtObj(102n, `sqf-raw-${RUN_ID_STR}-1`, `sha256:${RAW_ZIP_SHA}`, RAW_ZIP.byteLength),
+              ],
+            },
+          },
+        ],
+        artifactZips: makeDefaultZips(),
+      });
+      await executeCiCollection({
+        worktreeRoot: repo,
+        target: TARGET,
+        planDir: planRes.planDir,
+        approvedPlanSha256: planRes.planSha256,
+        transport,
+        clock,
+      });
+      const completePath = join(planRes.planDir, "complete.json");
+      const m = JSON.parse(readFileSync(completePath, "utf8"));
+      m.files = [];
+      if (variant === "missingJobs") {
+        unlinkSync(join(planRes.planDir, "attempts/1/jobs-page-1.json"));
+        const ep = join(planRes.planDir, "evidence.json");
+        writeFileSync(ep, readFileSync(ep, "utf8").replace(/"projections":\s*\[.*?\](?=\s*[,}])/s, '"projections":[]'));
+      }
+      writeFileSync(completePath, JSON.stringify(m));
+      const replay = replayCollectionPackage(planRes.planDir);
+      assert.equal(replay.result, "invalid", variant);
+      assert.equal(replay.record_complete, false, variant);
+    });
+  }
+});
+
+test("B13.76-3: expiredPlan after preflight has 0 POST; lateResponse stops before ZIPs", async () => {
+  await withTempGitRepo(async (repo) => {
+    const { planRes, clock } = await planInRepo(repo);
+    const transport = createFakeTransport({
+      target: TARGET,
+      actorId: ACTOR_ID,
+      workflowYamlBytes: WF_YAML_BYTES,
+      dispatchHandler: () => {
+        throw new Error("must not POST after TTL expiry");
+      },
+    });
+    const oldReq = transport.request.bind(transport);
+    const wrapped = {
+      kind: transport.kind,
+      async request(req) {
+        const r = await oldReq(req);
+        if (req.url.includes("/contents/")) clock.advance(3600000);
+        return r;
+      },
+    };
+    const res = await executeCiCollection({
+      worktreeRoot: repo,
+      target: TARGET,
+      planDir: planRes.planDir,
+      approvedPlanSha256: planRes.planSha256,
+      transport: wrapped,
+      clock,
+    });
+    assert.equal(res.outcome, "stop");
+    assert.equal(res.reason, "plan_expired");
+    assert.equal(res.postCount, 0);
+  });
+
+  await withTempGitRepo(async (repo) => {
+    const { planRes, clock } = await planInRepo(repo);
+    let downloads = 0;
+    const transport = createFakeTransport({
+      target: TARGET,
+      actorId: ACTOR_ID,
+      workflowYamlBytes: WF_YAML_BYTES,
+      dispatchHandler: () => ({ status: 200, headers: {}, body: jsonBytes({ workflow_run_id: RUN_ID }) }),
+      pollResponses: [makeRunObj(planRes.planSha256)],
+      jobsPages: [{ body: { total_count: 1n, jobs: [makeJobObj()] } }],
+      artifactsPages: [
+        {
+          body: {
+            total_count: 2n,
+            artifacts: [
+              makeArtObj(101n, `sqf-build-${RUN_ID_STR}-1`, `sha256:${BUILD_ZIP_SHA}`, BUILD_ZIP.byteLength),
+              makeArtObj(102n, `sqf-raw-${RUN_ID_STR}-1`, `sha256:${RAW_ZIP_SHA}`, RAW_ZIP.byteLength),
+            ],
+          },
+        },
+      ],
+      artifactZips: makeDefaultZips(),
+    });
+    const oldReq = transport.request.bind(transport);
+    const wrapped = {
+      kind: transport.kind,
+      async request(req) {
+        const r = await oldReq(req);
+        if (req.url.endsWith("/jobs")) clock.advance(3600000);
+        if (req.url.includes("/zip")) downloads += 1;
+        return r;
+      },
+    };
+    const res = await executeCiCollection({
+      worktreeRoot: repo,
+      target: TARGET,
+      planDir: planRes.planDir,
+      approvedPlanSha256: planRes.planSha256,
+      transport: wrapped,
+      clock,
+    });
+    assert.equal(res.outcome, "incomplete");
+    assert.equal(downloads, 0);
+    assert.equal(replayCollectionPackage(planRes.planDir).result, "incomplete");
+  });
+});
+
+test("B13.76-4: re-planning with same UUID (sequential and concurrent) preserves original plan", async () => {
+  await withTempGitRepo(async (repo) => {
+    const { planRes, clock } = await planInRepo(repo);
+    const originalPlanBytes = readFileSync(join(planRes.planDir, "plan.json"));
+    clock.advance(10000);
+    const transport = createFakeTransport({
+      target: TARGET,
+      actorId: ACTOR_ID,
+      workflowYamlBytes: WF_YAML_BYTES,
+      dispatchHandler: () => {
+        throw new Error("must not POST");
+      },
+    });
+    const retry = await planCiCollection({
+      worktreeRoot: repo,
+      target: TARGET,
+      expected: EXPECTED,
+      transport,
+      clock,
+      uuid: () => REQUEST_ID,
+    });
+    assert.equal(retry.ok, false);
+    assert.equal(retry.reason, "run_directory_already_exists");
+    assert.deepEqual(readFileSync(join(planRes.planDir, "plan.json")), originalPlanBytes);
+  });
+
+  await withTempGitRepo(async (repo) => {
+    const clock = createFakeClock();
+    const mk = () =>
+      createFakeTransport({
+        target: TARGET,
+        actorId: ACTOR_ID,
+        workflowYamlBytes: WF_YAML_BYTES,
+        dispatchHandler: () => {
+          throw new Error("must not POST");
+        },
+      });
+    const [a, b] = await Promise.all([
+      planCiCollection({ worktreeRoot: repo, target: TARGET, expected: EXPECTED, transport: mk(), clock, uuid: () => REQUEST_ID }),
+      planCiCollection({ worktreeRoot: repo, target: TARGET, expected: EXPECTED, transport: mk(), clock, uuid: () => REQUEST_ID }),
+    ]);
+    assert.equal([a.ok, b.ok].filter(Boolean).length, 1);
+    assert.equal([a.reason, b.reason].includes("run_directory_already_exists"), true);
+  });
+});
+
+test("B13.76-5: existing .sqf and tracked .sqf/config.yaml work with zero visible runs/ files", async () => {
+  for (const trackConfig of [false, true]) {
+    await withTempGitRepo(async (repo) => {
+      mkdirSync(join(repo, ".sqf"), { recursive: true });
+      writeFileSync(join(repo, ".sqf/config.yaml"), "{}\n");
+      if (trackConfig) {
+        spawnSync("git", ["-C", repo, "add", ".sqf/config.yaml"]);
+      }
+      const { planRes, clock } = await planInRepo(repo);
+      const visible = spawnSync("git", ["-C", repo, "ls-files", "--others", "--exclude-standard", ".sqf/runs"], { encoding: "utf8" });
+      assert.equal(visible.stdout.trim(), "", "no runs/ files may appear untracked in git");
+      const transport = createFakeTransport({
+        target: TARGET,
+        actorId: ACTOR_ID,
+        workflowYamlBytes: WF_YAML_BYTES,
+        dispatchHandler: () => ({ status: 200, headers: {}, body: jsonBytes({ workflow_run_id: RUN_ID }) }),
+        pollResponses: [makeRunObj(planRes.planSha256)],
+        jobsPages: [{ body: { total_count: 1n, jobs: [makeJobObj()] } }],
+        artifactsPages: [
+          {
+            body: {
+              total_count: 2n,
+              artifacts: [
+                makeArtObj(101n, `sqf-build-${RUN_ID_STR}-1`, `sha256:${BUILD_ZIP_SHA}`, BUILD_ZIP.byteLength),
+                makeArtObj(102n, `sqf-raw-${RUN_ID_STR}-1`, `sha256:${RAW_ZIP_SHA}`, RAW_ZIP.byteLength),
+              ],
+            },
+          },
+        ],
+        artifactZips: makeDefaultZips(),
+      });
+      const res = await executeCiCollection({
+        worktreeRoot: repo,
+        target: TARGET,
+        planDir: planRes.planDir,
+        approvedPlanSha256: planRes.planSha256,
+        transport,
+        clock,
+      });
+      assert.equal(res.outcome, "consistent");
+      assert.equal(replayCollectionPackage(planRes.planDir).result, "consistent");
+    });
+  }
+});

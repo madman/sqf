@@ -1,3 +1,4 @@
+import { checkPollIdentity } from "./poll-identity.js";
 import { join } from "node:path";
 import { extractZipBuffer, ZipExtractError } from "../prepare-ci/zip.js";
 import {
@@ -624,6 +625,7 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
     .map((e) => e.name)
     .sort((a, b) => Number(a.match(/\d+/)![0]) - Number(b.match(/\d+/)![0]));
 
+  let titleSeen = false;
   let completedRun: ReplayRun | null = null;
   if (pollFiles.length === 0) {
     checks.push({ id: "poll_run", status: "incomplete", reason: "poll_missing", sources: [] });
@@ -639,7 +641,12 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
       try {
         const run = decodeReplayRunProjection(pRead.bytes);
         const isLast = pf === pollFiles[pollFiles.length - 1];
-        const res = checkRunIdentity(run, plan, runIdBig, planSha, isLast && run.status === "completed");
+        const identity = checkPollIdentity(run, plan, runIdBig, planSha, titleSeen);
+        if (identity.status === "pending") continue;
+        titleSeen = true;
+        const res = isLast && run.status === "completed"
+          ? checkRunIdentity(run, plan, runIdBig, planSha, true)
+          : identity;
         if (res.status !== "consistent") {
           pollCheck = { id: "poll_run", status: res.status, reason: res.reason, sources: [{ file: `attempts/1/${pf}`, sha256: pSha }] };
           break;

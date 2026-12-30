@@ -1,3 +1,4 @@
+import { checkPollIdentity } from "./poll-identity.js";
 import { lstatSync, readdirSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { extractZipBuffer, ZipExtractError } from "../prepare-ci/zip.js";
@@ -912,6 +913,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
 
   // 6. Poll GET /runs/{id} until completed or deadline/403/429
   const runUrl = `https://${GITHUB_API_HOST}/repos/${plan.repository}/actions/runs/${runId.toString(10)}`;
+  let titleSeen = false;
   let completedRun: ReplayRun | null = null;
   let completedRunSha: string | null = null;
   let pollIndex = 0;
@@ -962,7 +964,9 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       response_sha256: pollSha,
     };
 
-    const identityCheck = checkRunIdentity(run, plan, runId, actualPlanSha, false);
+    const identityCheck = checkPollIdentity(run, plan, runId, actualPlanSha, titleSeen);
+    if (identityCheck.status === "pending") continue;
+    titleSeen = true;
     if (identityCheck.status !== "consistent") {
       checks.push({
         id: "poll_run",

@@ -1,0 +1,61 @@
+name: SQF synthetic CI probe
+run-name: 'sqf-probe ${{ inputs.request_id }} ${{ inputs.plan_sha256 }}'
+"on":
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Public request UUID v4
+        required: true
+        type: string
+      plan_sha256:
+        description: SHA-256 of the exact local plan bytes
+        required: true
+        type: string
+permissions: {}
+jobs:
+  measure:
+    name: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Validate context and create synthetic files
+        shell: python
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          PLAN_SHA256: ${{ inputs.plan_sha256 }}
+        run: |
+          import os, re
+          from pathlib import Path
+          def require(ok):
+              if not ok:
+                  raise SystemExit("Invalid probe context")
+          require(os.getenv("GITHUB_REPOSITORY") == "madman/sqf-probe")
+          require(os.getenv("GITHUB_REPOSITORY_ID") == "1515688789")
+          require(os.getenv("GITHUB_REF") == "refs/heads/main")
+          require(os.getenv("GITHUB_RUN_ATTEMPT") == "1")
+          require(os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch")
+          require(re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}", os.getenv("REQUEST_ID", "")))
+          require(re.fullmatch(r"[a-f0-9]{64}", os.getenv("PLAN_SHA256", "")))
+          with Path("build.json").open("xb") as out:
+              out.write(b'{\n  "image": "6f252e1d85c9df6308cbb574aa764fcb8d35d477e9cca0adfa6257617f1fffd7"\n}\n')
+          with Path("rows.txt").open("xb") as out:
+              out.write(b"synthetic row A\n")
+      - name: Upload build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sqf-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build.json
+          archive: true
+          overwrite: false
+          include-hidden-files: false
+          if-no-files-found: error
+      - name: Upload raw
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sqf-raw-${{ github.run_id }}-${{ github.run_attempt }}
+          path: rows.txt
+          archive: true
+          overwrite: false
+          include-hidden-files: false
+          if-no-files-found: error

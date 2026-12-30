@@ -1378,3 +1378,73 @@ for (const host of [pilotHost, "productionresultssa7.blob.core.windows.net",
     }
   });
 }
+
+// B13.100: the first GET of run 52834869752 returned the static workflow name.
+for (const scenario of ["ready", "twice", "timeout", "wrong", "attempt", "actor", "sha",
+  "active", "conclusion", "completed", "regression", "wrong-final", "other-yaml"]) {
+  test("B13.101 queued title: " + scenario, async () => {
+    const root = makeTempDir();
+    try {
+      initGitRepo(root);
+      const fixture = makeLiveTestFixture();
+      if (scenario !== "other-yaml") {
+        fixture.yamlBytes = readFileSync(new URL("../testdata/ci-probe-yaml.txt", import.meta.url));
+        assert.equal(sha256(fixture.yamlBytes), B13_74_TARGET.workflow_sha256);
+        fixture.target.workflow_sha256 = B13_74_TARGET.workflow_sha256;
+      }
+      const { target, expected } = fixture;
+      const { planDir, planSha256 } = seedPlanPackage(root, { target, expected });
+      const mock = makeMockFetch(fixture, planSha256);
+      const clock = makeClock();
+      let polls = 0;
+      let downstream = 0;
+      const fetchImpl = async (url, init) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith("/runs/" + LARGE_RUN_ID)) {
+          polls++;
+          if (polls === 1 || (polls === 2 && ["twice", "regression", "wrong-final"].includes(scenario))) {
+            const queued = {
+              status: "queued", conclusion: null, display_title: "SQF synthetic CI probe",
+            };
+            if (scenario === "wrong") queued.display_title = "unrelated";
+            if (scenario === "attempt") queued.run_attempt = 2n;
+            if (scenario === "actor") queued.actor = { id: TEST_ACTOR_ID + 1n };
+            if (scenario === "sha") queued.head_sha = "a".repeat(64);
+            if (scenario === "active") queued.status = "in_progress";
+            if (scenario === "conclusion") queued.conclusion = "success";
+            if (scenario === "completed" || (scenario === "wrong-final" && polls === 2)) {
+              queued.status = "completed";
+              queued.conclusion = "success";
+            }
+            if (scenario === "regression" && polls === 1) delete queued.display_title;
+            return makeMockFetch(fixture, planSha256, { runOverrides: queued }).fetchImpl(url, init);
+          }
+        } else if (polls > 0) {
+          downstream++;
+        }
+        return mock.fetchImpl(url, init);
+      };
+      const r = await runCollectCiRun({
+        worktreeRoot: root, requestId: TEST_REQUEST_ID, approvedPlanSha256: planSha256,
+        env: { SQF_GITHUB_TOKEN: SECRET_TOKEN }, target, expected, fetchImpl, clock,
+        deadlineMs: scenario === "timeout" ? 4000 : 1800000,
+      });
+      const success = ["ready", "twice"].includes(scenario);
+      const status = success ? "consistent" : scenario === "timeout" ? "incomplete" : "mismatch";
+      assert.equal(r.status, status);
+      assert.equal(r.post_count, 1);
+      assert.equal(r.record_complete, true);
+      assert.equal(polls, success ? (scenario === "ready" ? 3 : 4) :
+        ["regression", "wrong-final"].includes(scenario) ? 2 : 1);
+      if (!success) assert.equal(downstream, 0);
+      const first = JSON.parse(readFileSync(join(planDir, "attempts/1/poll-1.json"), "utf8"));
+      if (!["wrong", "regression"].includes(scenario)) assert.equal(first.display_title, "SQF synthetic CI probe");
+      const replay = replayCollectionPackage(planDir);
+      assert.equal(replay.result, status);
+      assert.equal(replay.checks.find(c => c.id === "poll_run").status, status);
+      scanDirForSecrets(planDir);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}

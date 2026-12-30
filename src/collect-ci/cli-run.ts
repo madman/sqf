@@ -212,10 +212,16 @@ export async function runCollectCiRun(opts: RunCollectCiRunOptions): Promise<Run
     };
   }
 
+  // B13.88 #5: Never report ok=true or exit 0 when record_complete is false.
+  const effectiveStatus: ReplayStatus =
+    !res.recordComplete && res.report.result === "consistent"
+      ? "incomplete"
+      : res.report.result;
+
   return {
-    ok: res.report.result === "consistent",
-    status: res.report.result,
-    reason: res.reason,
+    ok: res.recordComplete && res.report.result === "consistent",
+    status: effectiveStatus,
+    reason: !res.recordComplete && res.reason === "ok" ? "record_incomplete" : res.reason,
     request_id: res.requestId ?? opts.requestId,
     run_id: res.runId,
     dispatch_state: dispatchState,
@@ -224,6 +230,6 @@ export async function runCollectCiRun(opts: RunCollectCiRunOptions): Promise<Run
     record_complete: res.recordComplete,
     data_complete: res.report.data_complete,
     package_path: planDir,
-    exit_code: EXIT_CODE_BY_STATUS[res.report.result],
+    exit_code: EXIT_CODE_BY_STATUS[effectiveStatus],
   };
 }

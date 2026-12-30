@@ -1,22 +1,26 @@
 import { JsonParseError, parseStrictJsonBytes, type JsonObject, type JsonValue } from "../json/parse.js";
 import type { ExpectedArtifact, ReplayJob, ReplayRun } from "../replay-ci/types.js";
 import {
+  DOWNLOAD_REJECTION_SCHEMA,
   GITHUB_API_HOST,
   GITHUB_JSON_ACCEPT,
   INT64_MAX,
   MAX_ENTRY_BYTES,
   PLAN_LIVE_PROFILE,
   PLAN_V2_SCHEMA,
+  REDIRECT_REJECTION_REASONS,
   type CollectionComplete,
   type CollectionEvidence,
   type CollectionIntent,
   type CollectionRunState,
   type CollectionSubject,
   type CompleteFileEntry,
+  type DownloadRejectionProjection,
   type PaginationPageRecord,
   type PaginationStreamRecord,
   type PlanV2,
   type ProjectionEntry,
+  type RedirectRejectionReason,
   type RestArtifact,
   type RestArtifactsPage,
   type RestJobsPage,
@@ -895,4 +899,54 @@ export function decodeArtifactsProjection(bytes: Uint8Array): {
     });
   }
   return { total_count: total, artifacts };
+}
+
+const REDIRECT_REJECTION_REASON_SET = new Set<string>(REDIRECT_REJECTION_REASONS);
+const DECIMAL_POSITIVE_INT_RE = /^[1-9][0-9]*$/;
+
+export function decodeDownloadRejectionBytes(bytes: Uint8Array): DownloadRejectionProjection {
+  const obj = parseRootJsonObject(bytes, "download_rejection");
+  assertExactKeys(
+    obj,
+    ["schema", "role", "artifact_id", "phase", "http_status", "reason"],
+    "download_rejection",
+  );
+  const schema = reqString(obj, "schema", "download_rejection");
+  if (schema !== DOWNLOAD_REJECTION_SCHEMA) {
+    throw new CollectDecodeError(`download_rejection.schema: unsupported '${schema}'`);
+  }
+  const role = reqString(obj, "role", "download_rejection");
+  if (role !== "build" && role !== "raw") {
+    throw new CollectDecodeError(`download_rejection.role: invalid '${role}'`);
+  }
+  const artifactId = reqString(obj, "artifact_id", "download_rejection");
+  if (!DECIMAL_POSITIVE_INT_RE.test(artifactId)) {
+    throw new CollectDecodeError("download_rejection.artifact_id: expected positive decimal string");
+  }
+  const phase = reqString(obj, "phase", "download_rejection");
+  if (phase !== `download_${role}_init` && phase !== `download_${role}_blob`) {
+    throw new CollectDecodeError(`download_rejection.phase: unexpected '${phase}'`);
+  }
+  const httpStatus = reqPositiveInt64(obj, "http_status", "download_rejection");
+  if (
+    httpStatus !== 301n &&
+    httpStatus !== 302n &&
+    httpStatus !== 303n &&
+    httpStatus !== 307n &&
+    httpStatus !== 308n
+  ) {
+    throw new CollectDecodeError("download_rejection.http_status: expected 3xx redirect status");
+  }
+  const reason = reqString(obj, "reason", "download_rejection");
+  if (!REDIRECT_REJECTION_REASON_SET.has(reason)) {
+    throw new CollectDecodeError(`download_rejection.reason: invalid '${reason}'`);
+  }
+  return {
+    schema: DOWNLOAD_REJECTION_SCHEMA,
+    role,
+    artifact_id: artifactId,
+    phase,
+    http_status: Number(httpStatus),
+    reason: reason as RedirectRejectionReason,
+  };
 }

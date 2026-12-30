@@ -1161,3 +1161,74 @@ test("transport counts thrown fetch exceptions (B13.82) and stops cleanly", asyn
   assert.equal(t.getCount, 1);
   assert.equal(t.stopped, true);
 });
+
+for (const mode of [
+  "baseline", "report.json", "complete.json", "attempts", "changeSubject", "changeRun",
+  "missingLocation", "untrusted", "double", "broken", "oversize", "interrupt",
+]) {
+  test("B13.87 " + mode, async () => {
+    const root = makeTempDir();
+    try {
+      initGitRepo(root);
+      const fixture = makeLiveTestFixture();
+      const { target, expected } = fixture;
+      const { planDir, planSha256 } = seedPlanPackage(root, { target, expected });
+      const mock = makeMockFetch(fixture, planSha256);
+      const collision = ["report.json", "complete.json", "attempts"].includes(mode);
+      if (collision) writeFileSync(join(planDir, mode), "existing");
+      const methods = [];
+      const fetchImpl = async (url, init) => {
+        methods.push(init.method);
+        const path = new URL(url).pathname;
+        if (path.includes("/contents/") && mode.startsWith("change")) {
+          writeFileSync(join(planDir, mode === "changeSubject" ? "subject.json" : "run.json"), "{}");
+        }
+        if (path.endsWith("/" + BUILD_ART_ID + "/zip")) {
+          if (mode === "missingLocation") return new Response(null, { status: 302 });
+          if (mode === "untrusted") return new Response(null, {
+            status: 302, headers: { location: "https://other.invalid/x" },
+          });
+        }
+        if (new URL(url).hostname === "storage.invalid" && path.includes("/build/")) {
+          if (mode === "double") return new Response(null, {
+            status: 302, headers: { location: "https://storage.invalid/2" },
+          });
+          if (mode === "broken") throw Error("offline");
+          if (mode === "oversize") return new Response(new Uint8Array(65537));
+        }
+        return mock.fetchImpl(url, init);
+      };
+      const result = await runCollectCiRun({
+        worktreeRoot: root, requestId: TEST_REQUEST_ID, approvedPlanSha256: planSha256,
+        env: { SQF_GITHUB_TOKEN: SECRET_TOKEN }, target, expected, fetchImpl,
+        clock: makeClock(BASE_NOW_MS), interruptBeforeComplete: mode === "interrupt",
+      });
+      if (collision || mode.startsWith("change")) {
+        assert.equal(methods.includes("POST"), false, "must stop before dispatch");
+        assert.equal(existsSync(join(planDir, "intent.json")), false);
+        if (collision) {
+          assert.equal(methods.length, 0);
+          assert.equal(readFileSync(join(planDir, mode), "utf8"), "existing");
+        }
+        return;
+      }
+      if (mode === "interrupt") {
+        assert.equal(result.record_complete, false);
+        assert.notEqual(result.exit_code, 0, "unfinished package must not signal success");
+        return;
+      }
+      assert.equal(result.record_complete, true);
+      const evidence = JSON.parse(readFileSync(join(planDir, "evidence.json"), "utf8"));
+      assert.deepEqual(evidence.calls.map(c => c.method), methods, "record only attempted HTTP calls");
+      const replay = replayCollectionPackage(planDir);
+      if (mode === "baseline") assert.equal(result.status, "consistent");
+      if (["missingLocation", "untrusted", "double"].includes(mode)) {
+        assert.equal(result.status, "invalid");
+      }
+      assert.equal(replay.result, result.status);
+      scanDirForSecrets(planDir);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}

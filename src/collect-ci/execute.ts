@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { extractZipBuffer, ZipExtractError } from "../prepare-ci/zip.js";
 import {
@@ -66,6 +66,7 @@ import {
   DEFAULT_MAX_PAGES,
   DEFAULT_PLAN_TTL_MS,
   DEFAULT_POLL_INTERVAL_MS,
+  DOWNLOAD_REJECTION_SCHEMA,
   GITHUB_API_HOST,
   GITHUB_JSON_ACCEPT,
   GITHUB_RAW_ACCEPT,
@@ -77,12 +78,14 @@ import {
   type CollectionIntent,
   type CollectionReport,
   type CollectionRunState,
+  type DownloadRejectionProjection,
   type ExecuteCiOptions,
   type ExecuteCiResult,
   type PaginationPageRecord,
   type PaginationStreamRecord,
   type PlanV2,
   type ProjectionEntry,
+  type RedirectRejectionReason,
   type RestArtifact,
   type SanitizedCallRecord,
 } from "./types.js";
@@ -148,6 +151,33 @@ function isLinkSecurityError(r: string | null): boolean {
       r === "invalid_next_link_url" ||
       r.startsWith("foreign_link"))
   );
+}
+
+function verifyPlannedDirectoryClean(planDirAbs: string): { ok: true } | { ok: false; reason: string } {
+  let names: string[];
+  try {
+    names = readdirSync(planDirAbs).sort();
+  } catch {
+    return { ok: false, reason: "storage_unreadable" };
+  }
+  const expected = ["plan.json", "run.json", "subject.json"];
+  if (names.length !== expected.length || names.some((n, i) => n !== expected[i])) {
+    if (names.includes("intent.json")) {
+      return { ok: false, reason: "intent_already_exists" };
+    }
+    return { ok: false, reason: "plan_directory_unexpected_entries" };
+  }
+  for (const name of names) {
+    let st;
+    try {
+      st = lstatSync(join(planDirAbs, name));
+    } catch {
+      return { ok: false, reason: "storage_unreadable" };
+    }
+    if (st.isSymbolicLink()) return { ok: false, reason: "storage_symlink_forbidden" };
+    if (!st.isFile()) return { ok: false, reason: "plan_directory_unexpected_entries" };
+  }
+  return { ok: true };
 }
 
 export async function executeCiCollection(opts: ExecuteCiOptions): Promise<ExecuteCiResult> {
@@ -222,6 +252,12 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       if (code === "ENOENT") return stopBeforePost("plan_directory_missing");
       return stopBeforePost("storage_unreadable");
     }
+    // B13.88 #1: Verify ONLY exact planned entries exist (plan.json, run.json, subject.json).
+    // Rejects pre-existing report.json, complete.json, attempts, symlinks, or extra files before any HTTP.
+    const cleanDir = verifyPlannedDirectoryClean(planDirAbs);
+    if (!cleanDir.ok) {
+      return stopBeforePost(cleanDir.reason);
+    }
   }
 
   const ignoreCheck = ensureRunsGitIgnored(worktreeAbs);
@@ -267,6 +303,8 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
   }
 
   // In live mode, verify directory basename, run.json, subject.json, target bindings, and expected artifacts.
+  let initialSubjectSha: string | null = null;
+  let initialRunStateSha: string | null = null;
   if (isLive) {
     if (plan.request_id !== basename(planDirAbs)) {
       return stopBeforePost("request_id_directory_mismatch");
@@ -276,6 +314,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     if (!runRead.ok) {
       return stopBeforePost(runRead.reason);
     }
+    initialRunStateSha = sha256Hex(runRead.bytes);
     let runState;
     try {
       runState = decodeRunStateBytes(runRead.bytes);
@@ -299,6 +338,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     if (!subjectRead.ok) {
       return stopBeforePost(subjectRead.reason);
     }
+    initialSubjectSha = sha256Hex(subjectRead.bytes);
     let subject;
     try {
       subject = decodeSubjectBytes(subjectRead.bytes);
@@ -376,6 +416,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     return stopBeforePost("plan_expired");
   }
 
+  const isTransportStopped = (): boolean => transport.stopped === true;
   const doGetRaw = async (
     phase: string,
     urlStr: string,
@@ -383,12 +424,15 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     accept: string = GITHUB_JSON_ACCEPT,
   ): Promise<
     | { ok: true; status: number; headers: Readonly<Record<string, string>>; body: Uint8Array; parsedUrl: URL }
-    | { ok: false; status: number | null; timedOut: boolean; reason: string; parsedUrl: URL }
+    | { ok: false; status: number | null; timedOut: boolean; reason: string; parsedUrl: URL; transportStopped: boolean }
   > => {
     const parsedUrl = new URL(urlStr);
+    // B13.88 #4: Do not record or attempt calls once transport has entered terminal stopped state.
+    if (isTransportStopped()) {
+      return { ok: false, status: null, timedOut: false, reason: `${phase}_transport_stopped`, parsedUrl, transportStopped: true };
+    }
     const isBlobDownload = phase.endsWith("_blob");
     const loggedPath = isBlobDownload ? REDACTED_STORAGE_PATH : parsedUrl.pathname;
-    seq += 1;
     const startedAt = clock.nowMs();
     const monoStart = clock.monotonicMs();
     let res;
@@ -399,23 +443,45 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
         headers: sendCredentials ? makeGitHubApiHeaders(target.api_version, accept) : {},
         sendCredentials,
       });
-    } catch {
-      const elapsed = Math.max(0, clock.monotonicMs() - monoStart);
-      calls.push({
-        seq,
-        phase,
-        method: "GET",
-        host: parsedUrl.hostname.toLowerCase(),
-        path: loggedPath,
+    } catch (err) {
+      const code = err instanceof Error ? err.message : "";
+      const isPreFetchRejection =
+        code === "transport_stopped" ||
+        code === "unexpected_method" ||
+        code === "unexpected_order" ||
+        code === "invalid_url" ||
+        code === "forbidden_host" ||
+        code === "unexpected_path" ||
+        code === "unexpected_header" ||
+        code === "unexpected_request_shape" ||
+        code === "deadline_exceeded";
+      if (!isPreFetchRejection) {
+        seq += 1;
+        const elapsed = Math.max(0, clock.monotonicMs() - monoStart);
+        calls.push({
+          seq,
+          phase,
+          method: "GET",
+          host: parsedUrl.hostname.toLowerCase(),
+          path: loggedPath,
+          status: null,
+          timed_out: false,
+          started_at: isoUtc(startedAt),
+          elapsed_ms: elapsed,
+          response_file: null,
+          response_sha256: null,
+        });
+      }
+      return {
+        ok: false,
         status: null,
-        timed_out: false,
-        started_at: isoUtc(startedAt),
-        elapsed_ms: elapsed,
-        response_file: null,
-        response_sha256: null,
-      });
-      return { ok: false, status: null, timedOut: false, reason: `${phase}_transport_error`, parsedUrl };
+        timedOut: false,
+        reason: `${phase}_transport_error`,
+        parsedUrl,
+        transportStopped: isTransportStopped() || isPreFetchRejection,
+      };
     }
+    seq += 1;
     const elapsed = Math.max(0, clock.monotonicMs() - monoStart);
     // Never record signed URL paths or query strings!
     calls.push({
@@ -432,7 +498,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       response_sha256: null,
     });
     if (res.timeout) {
-      return { ok: false, status: null, timedOut: true, reason: `${phase}_timeout`, parsedUrl };
+      return { ok: false, status: null, timedOut: true, reason: `${phase}_timeout`, parsedUrl, transportStopped: isTransportStopped() };
     }
     return { ok: true, status: res.status, headers: res.headers, body: res.body, parsedUrl };
   };
@@ -499,13 +565,36 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     return stopBeforePost("workflow_yaml_changed_after_plan");
   }
 
-  // Finding 3: Re-read plan.json bytes and verify digest + expiry AFTER preflight and BEFORE irreversible intent/POST!
+  // Finding 3 + B13.88 #2: Re-verify full initial local state (directory cleanliness, plan.json,
+  // subject.json, run.json) and expiry AFTER preflight and BEFORE irreversible intent/POST!
+  if (isLive) {
+    const cleanAfter = verifyPlannedDirectoryClean(planDirAbs);
+    if (!cleanAfter.ok) {
+      return stopBeforePost(cleanAfter.reason);
+    }
+  }
   const planReRead = readBoundedFileNoFollow(planFilePath, MAX_JSON_BYTES, "plan_file");
   if (!planReRead.ok) {
     return stopBeforePost(planReRead.reason);
   }
   if (sha256Hex(planReRead.bytes) !== approvedPlanSha256) {
     return stopBeforePost("plan_changed_during_preflight");
+  }
+  if (isLive) {
+    const subjectReRead = readBoundedFileNoFollow(join(planDirAbs, "subject.json"), MAX_JSON_BYTES, "subject_file");
+    if (!subjectReRead.ok) {
+      return stopBeforePost(subjectReRead.reason);
+    }
+    if (sha256Hex(subjectReRead.bytes) !== initialSubjectSha) {
+      return stopBeforePost("subject_changed_during_preflight");
+    }
+    const runReRead = readBoundedFileNoFollow(join(planDirAbs, "run.json"), MAX_JSON_BYTES, "run_file");
+    if (!runReRead.ok) {
+      return stopBeforePost(runReRead.reason);
+    }
+    if (sha256Hex(runReRead.bytes) !== initialRunStateSha) {
+      return stopBeforePost("run_state_changed_during_preflight");
+    }
   }
   if (!isPlanWindowValid(clock.nowMs())) {
     return stopBeforePost("plan_expired");
@@ -1186,6 +1275,32 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       continue;
     }
 
+    const recordRedirectRejection = (
+      phase: string,
+      httpStatus: number,
+      reason: RedirectRejectionReason,
+    ): CheckSource => {
+      const relReject = `archives/${art.id.toString(10)}-rejected.json`;
+      const payload: DownloadRejectionProjection = {
+        schema: DOWNLOAD_REJECTION_SCHEMA,
+        role,
+        artifact_id: art.id.toString(10),
+        phase,
+        http_status: httpStatus,
+        reason,
+      };
+      const rSha = writeProjection(relReject, `download_rejection_${role}`, encodeExactJsonBytes(payload));
+      const lastCall = calls[calls.length - 1];
+      if (lastCall !== undefined && lastCall.phase === phase) {
+        calls[calls.length - 1] = {
+          ...lastCall,
+          response_file: `attempts/1/${relReject}`,
+          response_sha256: rSha,
+        };
+      }
+      return { file: `attempts/1/${relReject}`, sha256: rSha };
+    };
+
     const dlUrl = `https://${GITHUB_API_HOST}/repos/${plan.repository}/actions/artifacts/${art.id.toString(10)}/zip`;
     const firstRes = await doGetRaw(`download_${role}_init`, dlUrl, true);
     if (isDeadlineExceeded()) {
@@ -1195,6 +1310,10 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     }
     if (!firstRes.ok) {
       recordDigestProblem({ id: "archive_digests", status: "incomplete", reason: firstRes.reason, sources: artsSources });
+      if (firstRes.transportStopped) {
+        hardStopReason = firstRes.reason;
+        break;
+      }
       continue;
     }
     if (firstRes.status === 403 || firstRes.status === 429) {
@@ -1207,11 +1326,16 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       const location = getHeaderInsensitive(firstRes.headers, "location");
       const validated = validateRedirectUrl(location, target.allowed_storage_hosts, plan.mode);
       if (!validated.ok) {
+        const rejectSrc = recordRedirectRejection(
+          `download_${role}_init`,
+          firstRes.status,
+          validated.reason as RedirectRejectionReason,
+        );
         recordDigestProblem({
           id: "archive_digests",
           status: "invalid",
           reason: validated.reason,
-          sources: artsSources,
+          sources: [...artsSources, rejectSrc],
         });
         continue;
       }
@@ -1224,6 +1348,10 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       }
       if (!secondRes.ok) {
         recordDigestProblem({ id: "archive_digests", status: "incomplete", reason: secondRes.reason, sources: artsSources });
+        if (secondRes.transportStopped) {
+          hardStopReason = secondRes.reason;
+          break;
+        }
         continue;
       }
       // Finding 2: Unified hard stop on 403/429 for redirect blob GET (0 subsequent calls!).
@@ -1233,11 +1361,16 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
         break;
       }
       if (secondRes.status === 301 || secondRes.status === 302 || secondRes.status === 303 || secondRes.status === 307 || secondRes.status === 308) {
+        const rejectSrc = recordRedirectRejection(
+          `download_${role}_blob`,
+          secondRes.status,
+          "second_redirect_forbidden",
+        );
         recordDigestProblem({
           id: "archive_digests",
           status: "invalid",
           reason: "second_redirect_forbidden",
-          sources: artsSources,
+          sources: [...artsSources, rejectSrc],
         });
         continue;
       }

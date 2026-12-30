@@ -9,6 +9,31 @@ export const COLLECTION_COMPLETE_SCHEMA = "sqf-ci-complete/1";
 export const COLLECTION_INTENT_SCHEMA = "sqf-ci-intent/1";
 export const COLLECTION_RUN_SCHEMA = "sqf-ci-run/1";
 export const COLLECTION_SUBJECT_SCHEMA = "sqf-ci-subject/1";
+export const DOWNLOAD_REJECTION_SCHEMA = "sqf-ci-download-rejection/1";
+
+export const REDIRECT_REJECTION_REASONS = [
+  "redirect_location_missing",
+  "redirect_location_invalid",
+  "redirect_protocol_not_https",
+  "redirect_userinfo_forbidden",
+  "redirect_port_forbidden",
+  "redirect_fragment_forbidden",
+  "redirect_host_not_allowed",
+  "simulation_redirect_must_use_invalid_host",
+  "storage_policy_unconfigured",
+  "second_redirect_forbidden",
+] as const;
+
+export type RedirectRejectionReason = (typeof REDIRECT_REJECTION_REASONS)[number];
+
+export interface DownloadRejectionProjection {
+  readonly schema: typeof DOWNLOAD_REJECTION_SCHEMA;
+  readonly role: ArtifactRole;
+  readonly artifact_id: string;
+  readonly phase: string;
+  readonly http_status: number;
+  readonly reason: RedirectRejectionReason;
+}
 
 export const GITHUB_API_HOST = "api.github.com";
 export const GITHUB_API_VERSION = "2026-03-10";
@@ -48,6 +73,7 @@ export interface CiTransportResponse {
 
 export interface CiTransport {
   readonly kind: TransportKind;
+  readonly stopped?: boolean;
   request(req: CiTransportRequest): Promise<CiTransportResponse>;
 }
 

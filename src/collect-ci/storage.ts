@@ -199,6 +199,23 @@ export function checkNotGitTracked(worktreeRoot: string, relTarget: string): Sto
   return { ok: true };
 }
 
+/** Check every planned output, including exceptions to the parent's ignore rule. */
+export function checkRecoveryOutputs(root: string, dir: string, names: readonly string[]): StorageCheckResult {
+  const tracked = checkNotGitTracked(root, dir);
+  if (!tracked.ok) return tracked;
+  const inside = isInsideGitWorktree(root);
+  if (inside === false) return { ok: true };
+  if (inside === null) return { ok: false, reason: "storage_git_state_unknown" };
+  const paths = names.map(name => dir.replace(/\\/g, "/") + "/" + name);
+  const input = paths.join("\0") + "\0";
+  const res = spawnSync("git", ["-C", root, "check-ignore", "--no-index", "-z", "--stdin"], {
+    env: gitEnvironment(), encoding: "utf8", input,
+  });
+  if (res.status !== 0 && res.status !== 1) return { ok: false, reason: "storage_git_state_unknown" };
+  if (res.status !== 0 || res.stdout !== input) return { ok: false, reason: "storage_not_git_ignored" };
+  return { ok: true };
+}
+
 function isRunsPathGitIgnored(worktreeRoot: string): boolean | null {
   const res = spawnSync("git", ["-C", worktreeRoot, "check-ignore", "-q", "--no-index", ".sqf/runs/.sqf-ignore-probe"], {
     env: gitEnvironment(),

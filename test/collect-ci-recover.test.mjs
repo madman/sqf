@@ -1057,3 +1057,31 @@ test("B13.110 #4: corrupted second ZIP causes zero extractions in recover and re
     rmSync(ctx.worktree, { recursive: true, force: true });
   }
 });
+
+for (const variant of ["ignored", "directory", "one-file", "changed"]) {
+  test("B13.112: actual recovery paths in Git: " + variant, async () => {
+    const ctx = createSyntheticQueuedSource();
+    try {
+      assert.equal(spawnSync("git", ["init", "-q", ctx.worktree]).status, 0);
+      const ignore = join(ctx.worktree, ".sqf", ".gitignore");
+      const exception = "runs/*\n!runs/recovery-*/\n";
+      if (variant === "directory") writeFileSync(ignore, exception);
+      if (variant === "one-file") writeFileSync(ignore, exception + "runs/recovery-*/*\n!runs/recovery-*/raw.zip\n");
+      const mock = makeMockFetch(ctx);
+      const res = await runCollectCiRecover({
+        worktreeRoot: ctx.worktree, requestId: TEST_REQUEST_ID, sourceCompleteSha256: ctx.sourceCompleteSha256,
+        env: { SQF_GITHUB_TOKEN: SECRET_TOKEN }, expected: ctx.expected,
+        fetchImpl: async (...args) => {
+          if (variant === "changed") writeFileSync(ignore, exception);
+          return mock.fetchImpl(...args);
+        },
+      });
+      assert.equal(res.ok, variant === "ignored");
+      assert.equal(existsSync(ctx.supplementDir), variant === "ignored");
+      if (variant !== "ignored") assert.equal(res.reason, "storage_not_git_ignored");
+      assert.equal(mock.calls.length, ["ignored", "changed"].includes(variant) ? 8 : 0);
+    } finally {
+      rmSync(ctx.worktree, { recursive: true, force: true });
+    }
+  });
+}

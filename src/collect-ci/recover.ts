@@ -48,6 +48,7 @@ import {
 import {
   checkNoSymlinkPath,
   checkNotGitTracked,
+  checkRecoveryOutputs,
   ensureRunsGitIgnored,
   readBoundedFileNoFollow,
   writeFileExclusiveAtomic,
@@ -1544,6 +1545,8 @@ export async function runCollectCiRecover(opts: RunCollectCiRecoverOptions): Pro
 
   // Reject existing or partial supplement directory BEFORE any network call.
   const supplementDir = join(runsDir, `recovery-${runIdStr}`);
+  const preflightOutputs = checkRecoveryOutputs(worktreeAbs, relative(worktreeAbs, supplementDir), RECOVERY_SUPPLEMENT_FILES);
+  if (!preflightOutputs.ok) return stop(preflightOutputs.reason);
   const suppSym = checkNoSymlinkPath(supplementDir);
   if (!suppSym.ok) return stop(suppSym.reason);
   try {
@@ -1721,6 +1724,8 @@ export async function runCollectCiRecover(opts: RunCollectCiRecoverOptions): Pro
     // Re-verify storage safety & create supplement dir exclusively.
     const reIgnore = ensureRunsGitIgnored(worktreeAbs);
     if (!reIgnore.ok) return stop(reIgnore.reason);
+    const finalOutputs = checkRecoveryOutputs(worktreeAbs, relative(worktreeAbs, supplementDir), RECOVERY_SUPPLEMENT_FILES);
+    if (!finalOutputs.ok) return stop(finalOutputs.reason);
     const reSym = checkNoSymlinkPath(supplementDir);
     if (!reSym.ok) return stop(reSym.reason);
     try {

@@ -1777,3 +1777,77 @@ test("B13.77-3: changedTotalForeign returns mismatch (exit 1) while changedTotal
     });
   }
 });
+
+// --- B13.78 Regression Tests ---
+
+test("B13.78: gap, double page, missingNext, and projection ref tampering are rejected; ok and prev stay consistent", async () => {
+  for (const variant of ["ok", "gap", "double", "projection", "missingNext", "prev"]) {
+    await withTempGitRepo(async (repo) => {
+      const { planRes, clock } = await planInRepo(repo);
+      const dir = planRes.planDir;
+      const x = makeArtObj(101n, `sqf-build-${RUN_ID_STR}-1`, `sha256:${BUILD_ZIP_SHA}`, BUILD_ZIP.byteLength);
+      const y = makeArtObj(102n, `sqf-raw-${RUN_ID_STR}-1`, `sha256:${RAW_ZIP_SHA}`, RAW_ZIP.byteLength);
+      const pages = [
+        { link: `<https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID_STR}/artifacts?page=2>; rel="next"`, body: { total_count: 2n, artifacts: [x] } },
+        { body: { total_count: 2n, artifacts: [y] } },
+      ];
+      if (variant === "gap") {
+        pages[0].link = pages[0].link.replace("page=2", "page=3");
+        pages.splice(1, 0, { body: { total_count: 2n, artifacts: [] } });
+      }
+      if (variant === "double") {
+        pages[0].link = pages[0].link.replace("page=2", "page=2&page=3");
+      }
+      if (variant === "missingNext") {
+        pages[1].link = `${pages[0].link.replace("page=2", "page=3")}; type="application/json"`;
+      }
+      if (variant === "prev") {
+        pages[1].link = pages[0].link.replace("page=2", "page=1").replace("next", "prev");
+      }
+      const transport = createFakeTransport({
+        target: TARGET,
+        actorId: ACTOR_ID,
+        workflowYamlBytes: WF_YAML_BYTES,
+        dispatchHandler: () => ({ status: 200, headers: {}, body: jsonBytes({ workflow_run_id: RUN_ID }) }),
+        pollResponses: [makeRunObj(planRes.planSha256)],
+        jobsPages: [{ status: 200, body: { total_count: 1n, jobs: [makeJobObj()] } }],
+        artifactsPages: pages,
+        artifactZips: makeDefaultZips(),
+        finalRun: makeRunObj(planRes.planSha256),
+      });
+      const res = await executeCiCollection({
+        worktreeRoot: repo,
+        target: TARGET,
+        planDir: dir,
+        approvedPlanSha256: planRes.planSha256,
+        transport,
+        clock,
+      });
+      if (variant === "projection") {
+        const ep = join(dir, "evidence.json");
+        const cp = join(dir, "complete.json");
+        const before = readFileSync(ep, "utf8");
+        const after = before.replace(/("projection_id"\s*:\s*")[^"]+"/, '$1missing-ref"');
+        assert.notEqual(before, after);
+        writeFileSync(ep, after);
+        const manifest = JSON.parse(readFileSync(cp, "utf8"));
+        const e = manifest.files.find((o) => o.path === "evidence.json");
+        e.size = Buffer.byteLength(after);
+        e.sha256 = sha256Hex(Buffer.from(after));
+        writeFileSync(cp, JSON.stringify(manifest));
+      }
+      const cli = spawnSync(process.execPath, [CLI, "replay-ci", dir], { encoding: "utf8" });
+      const rep = JSON.parse(cli.stdout);
+      if (variant === "ok" || variant === "prev") {
+        assert.equal(res.outcome, "consistent", variant);
+        assert.equal(rep.result, "consistent", variant);
+        assert.equal(cli.status, 0, variant);
+      } else {
+        assert.notEqual(rep.result, "consistent", variant);
+        if (variant !== "projection") {
+          assert.notEqual(res.outcome, "consistent", variant);
+        }
+      }
+    });
+  }
+});

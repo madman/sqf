@@ -730,10 +730,11 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     allJobs.push(...jPage.jobs);
 
     const linkHeader = getHeaderInsensitive(jRes.headers, "link");
-    const linkRes = parseNextLinkUrl(linkHeader, jobsBasePath, seenJobsUrls);
+    const linkRes = parseNextLinkUrl(linkHeader, jobsBasePath, seenJobsUrls, jobsPageNum + 1);
     if (!linkRes.ok) {
       jobsPagesMeta.push({ seq: jobsPageNum, has_next: true, status: jRes.status, projection_id: jProjId });
       jobsComplete = false;
+      if (linkRes.reason === "pagination_link_unverified") jobsHardStop = true;
       jobsErrorReason = linkRes.reason;
       break;
     }
@@ -845,10 +846,11 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     allArtifacts.push(...aPage.artifacts);
 
     const linkHeader = getHeaderInsensitive(aRes.headers, "link");
-    const linkRes = parseNextLinkUrl(linkHeader, artsBasePath, seenArtsUrls);
+    const linkRes = parseNextLinkUrl(linkHeader, artsBasePath, seenArtsUrls, artsPageNum + 1);
     if (!linkRes.ok) {
       artsPagesMeta.push({ seq: artsPageNum, has_next: true, status: aRes.status, projection_id: aProjId });
       artsComplete = false;
+      if (linkRes.reason === "pagination_link_unverified") artsHardStop = true;
       artsErrorReason = linkRes.reason;
       break;
     }

@@ -326,6 +326,7 @@ export function parseNextLinkUrl(
   linkHeader: string | undefined,
   expectedPath: string,
   seenUrls: ReadonlySet<string>,
+  expectedPage: number,
 ): { readonly ok: true; readonly nextUrl: string | null } | { readonly ok: false; readonly reason: string } {
   if (!linkHeader || linkHeader.trim() === "") {
     return { ok: true, nextUrl: null };
@@ -333,8 +334,10 @@ export function parseNextLinkUrl(
   const parts = linkHeader.split(",");
   let nextRaw: string | null = null;
   for (const part of parts) {
-    const match = /^\s*<([^>]+)>\s*;\s*rel\s*=\s*"?next"?\s*$/i.exec(part);
-    if (match) {
+    // Only the GitHub Link subset is understood. Unknown syntax is not end-of-list.
+    const match = /^\s*<([^>]+)>\s*;\s*rel\s*=\s*(?:"(next|prev|first|last)"|(next|prev|first|last))\s*$/i.exec(part);
+    if (!match) return { ok: false, reason: "pagination_link_unverified" };
+    if ((match[2] ?? match[3])!.toLowerCase() === "next") {
       if (nextRaw !== null) {
         return { ok: false, reason: "duplicate_next_link" };
       }
@@ -376,6 +379,11 @@ export function parseNextLinkUrl(
   const pageParam = parsed.searchParams.get("page");
   if (pageParam === null || !/^[1-9][0-9]{0,5}$/.test(pageParam)) {
     return { ok: false, reason: "invalid_link_page_param" };
+  }
+  if (parsed.searchParams.getAll("page").length !== 1 ||
+      pageParam !== String(expectedPage) ||
+      parsed.searchParams.getAll("per_page").length > 1) {
+    return { ok: false, reason: "pagination_link_unverified" };
   }
   for (const key of parsed.searchParams.keys()) {
     if (key !== "page" && key !== "per_page") {

@@ -661,7 +661,7 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
     .map((e) => e.name)
     .sort((a, b) => Number(a.match(/\d+/)![0]) - Number(b.match(/\d+/)![0]));
   const jobsStreamMeta = evidence?.pagination?.find((s) => s.stream === "jobs");
-  const jobsPgRes = verifyPaginationStream("jobs", jobsStreamMeta, jobFiles.length, evidence?.calls ?? []);
+  const jobsPgRes = verifyPaginationStream("jobs", jobsStreamMeta, jobFiles.length, evidence?.calls ?? [], evidence?.projections ?? []);
   if (jobFiles.length > 0) {
     const allJobs: ReplayJob[] = [];
     let jobsTotal: bigint | null = null;
@@ -712,7 +712,7 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
     .map((e) => e.name)
     .sort((a, b) => Number(a.match(/\d+/)![0]) - Number(b.match(/\d+/)![0]));
   const artsStreamMeta = evidence?.pagination?.find((s) => s.stream === "artifacts");
-  const artsPgRes = verifyPaginationStream("artifacts", artsStreamMeta, artFiles.length, evidence?.calls ?? []);
+  const artsPgRes = verifyPaginationStream("artifacts", artsStreamMeta, artFiles.length, evidence?.calls ?? [], evidence?.projections ?? []);
   const restByRole: Partial<Record<ArtifactRole, RestArtifact>> = {};
   const aSources: CheckSource[] = [];
   if (artFiles.length > 0) {

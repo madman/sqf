@@ -1,6 +1,6 @@
 import { statusPriority } from "../replay-ci/checks.js";
 import type { ReplayCheck, ReplayStatus } from "../replay-ci/types.js";
-import type { PaginationStreamRecord, SanitizedCallRecord } from "./types.js";
+import type { PaginationStreamRecord, ProjectionEntry, SanitizedCallRecord } from "./types.js";
 
 /**
  * Shared verifier for pagination continuity & explicit completion across both
@@ -12,6 +12,7 @@ export function verifyPaginationStream(
   record: PaginationStreamRecord | undefined,
   savedPageCount: number,
   calls: readonly SanitizedCallRecord[],
+  projections: readonly ProjectionEntry[],
 ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
   if (record === undefined) {
     return { ok: false, reason: "pagination_metadata_missing" };
@@ -41,6 +42,14 @@ export function verifyPaginationStream(
     }
     if (page.status !== 200 || page.projection_id === null) {
       return { ok: false, reason: "pagination_page_failed" };
+    }
+    const id = prefix + expectedSeq;
+    const file = `attempts/1/${stream}-page-${expectedSeq}.json`;
+    const projection = projections.find((p) => p.id === id);
+    if (page.projection_id !== id || call.phase !== id || call.method !== "GET" ||
+        call.timed_out || call.response_file !== file || projection?.source !== file ||
+        projection.sha256 !== call.response_sha256) {
+      return { ok: false, reason: "pagination_projection_mismatch" };
     }
     const isLast = i === record.pages.length - 1;
     if (!isLast && !page.has_next) {

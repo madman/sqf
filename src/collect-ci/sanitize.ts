@@ -28,6 +28,9 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 const HEAD_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const PREFIXED_DIGEST_RE = /^sha256:([0-9a-f]{64})$/;
 const UUID_V4_LOWER_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const UTC_ISO_MS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const DNS_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const IPV4_LITERAL_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
 const FIXED_ROLE_PATHS: Readonly<Record<"build" | "raw", string>> = {
   build: "build.json",
@@ -47,6 +50,53 @@ export function isLowerUuidV4(value: string): boolean {
 
 export function isSha256Hex(value: string): boolean {
   return SHA256_RE.test(value);
+}
+
+/**
+ * Parse a strict planner UTC timestamp (`YYYY-MM-DDTHH:mm:ss.sssZ`).
+ * Rejects impossible calendar dates (e.g., Feb 30), timezone offsets, and missing ms.
+ */
+export function parsePlannerUtcTimestamp(value: string): number | null {
+  if (!UTC_ISO_MS_RE.test(value)) {
+    return null;
+  }
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) {
+    return null;
+  }
+  if (new Date(ms).toISOString() !== value) {
+    return null;
+  }
+  return ms;
+}
+
+/**
+ * Validate a single exact lowercase DNS hostname for artifact storage allowlisting.
+ * Rejects wildcards, IP literals, ports, schemes, paths, trailing dots, and whitespace.
+ */
+export function isValidAllowedStorageHost(host: string): boolean {
+  if (typeof host !== "string" || host.length === 0 || host.length > 253) {
+    return false;
+  }
+  if (host !== host.toLowerCase()) {
+    return false;
+  }
+  if (IPV4_LITERAL_RE.test(host) || host.includes(":") || host.includes("[") || host.includes("]")) {
+    return false;
+  }
+  return DNS_HOST_RE.test(host);
+}
+
+export function areAllowedStorageHostsValid(hosts: readonly string[]): boolean {
+  if (!Array.isArray(hosts) || hosts.length === 0) {
+    return false;
+  }
+  for (const h of hosts) {
+    if (!isValidAllowedStorageHost(h)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function asObject(val: JsonValue, ctx: string): JsonObject {
@@ -413,8 +463,14 @@ export function validateRedirectUrl(
   allowedHosts: readonly string[],
   mode: "simulation" | "live",
 ): { readonly ok: true; readonly url: URL } | { readonly ok: false; readonly reason: string } {
+  if (!areAllowedStorageHostsValid(allowedHosts)) {
+    return { ok: false, reason: "storage_policy_unconfigured" };
+  }
   if (!locationHeader || locationHeader.trim() === "") {
     return { ok: false, reason: "redirect_location_missing" };
+  }
+  if (/[\r\n\u0000]/.test(locationHeader) || /,\s*https?:\/\//i.test(locationHeader)) {
+    return { ok: false, reason: "redirect_location_invalid" };
   }
   let parsed: URL;
   try {
@@ -431,7 +487,13 @@ export function validateRedirectUrl(
   if (parsed.port !== "" && parsed.port !== "443") {
     return { ok: false, reason: "redirect_port_forbidden" };
   }
+  if (parsed.hash !== "") {
+    return { ok: false, reason: "redirect_fragment_forbidden" };
+  }
   const host = parsed.hostname.toLowerCase();
+  if (!isValidAllowedStorageHost(host)) {
+    return { ok: false, reason: "redirect_host_not_allowed" };
+  }
   const normalizedAllowed = new Set(allowedHosts.map((h) => h.toLowerCase()));
   if (!normalizedAllowed.has(host)) {
     return { ok: false, reason: "redirect_host_not_allowed" };

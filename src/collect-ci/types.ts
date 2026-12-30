@@ -14,6 +14,7 @@ export const GITHUB_API_HOST = "api.github.com";
 export const GITHUB_API_VERSION = "2026-03-10";
 export const GITHUB_JSON_ACCEPT = "application/vnd.github+json";
 export const GITHUB_RAW_ACCEPT = "application/vnd.github.raw+json";
+export const REDACTED_STORAGE_PATH = "/<redacted-storage-path>";
 
 export const DEFAULT_PLAN_TTL_MS = 30 * 60 * 1000;
 export const DEFAULT_POLL_INTERVAL_MS = 5 * 1000;
@@ -262,6 +263,7 @@ export interface PlanCiResult {
 export interface ExecuteCiOptions {
   readonly worktreeRoot: string;
   readonly target: TargetBinding;
+  readonly expected?: readonly [ExpectedArtifact, ExpectedArtifact];
   readonly planDir: string;
   readonly approvedPlanSha256: string;
   readonly transport: CiTransport;

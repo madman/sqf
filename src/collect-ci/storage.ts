@@ -2,12 +2,14 @@ import { spawnSync } from "node:child_process";
 import {
   closeSync,
   constants,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   unlinkSync,
   writeSync,
@@ -28,13 +30,87 @@ export type StorageCheckResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string };
 
-function fsyncDir(dirPath: string): void {
+function fsyncDir(dirPath: string, strict = false): void {
   let fd: number | null = null;
   try {
     fd = openSync(dirPath, constants.O_RDONLY);
     fsyncSync(fd);
-  } catch {
-    // Some filesystems do not support fsync on directories; best effort.
+  } catch (err) {
+    if (strict) {
+      throw err;
+    }
+    // Some filesystems do not support fsync on directories; best effort when not strict.
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export type BoundedReadResult =
+  | { readonly ok: true; readonly bytes: Uint8Array }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Read a regular file bounded to maxBytes via a verified file descriptor without following symlinks.
+ */
+export function readBoundedFileNoFollow(
+  filePath: string,
+  maxBytes: number,
+  label: string,
+): BoundedReadResult {
+  let st;
+  try {
+    st = lstatSync(filePath);
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") return { ok: false, reason: `${label}_missing` };
+    return { ok: false, reason: `${label}_unreadable` };
+  }
+  if (st.isSymbolicLink()) return { ok: false, reason: "storage_symlink_forbidden" };
+  if (!st.isFile()) return { ok: false, reason: `${label}_not_regular_file` };
+  if (st.size > maxBytes) return { ok: false, reason: `${label}_size_exceeded` };
+
+  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, openFlags);
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) return { ok: false, reason: `${label}_not_regular_file` };
+    if (fst.size > maxBytes) return { ok: false, reason: `${label}_size_exceeded` };
+
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(1024, maxBytes + 1));
+    const buf = Buffer.allocUnsafe(chunkSize);
+    while (true) {
+      const remaining = maxBytes + 1 - total;
+      const toRead = Math.min(chunkSize, remaining);
+      if (toRead <= 0) break;
+      const n = readSync(fd, buf, 0, toRead, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) return { ok: false, reason: `${label}_size_exceeded` };
+      const copy = new Uint8Array(n);
+      copy.set(buf.subarray(0, n));
+      chunks.push(copy);
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { ok: true, bytes: out };
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ELOOP") return { ok: false, reason: "storage_symlink_forbidden" };
+    if (code === "ENOENT") return { ok: false, reason: `${label}_missing` };
+    return { ok: false, reason: `${label}_unreadable` };
   } finally {
     if (fd !== null) {
       try {
@@ -220,7 +296,7 @@ export function prepareRunStorageDir(worktreeRoot: string, requestId: string): S
   return { ok: true, runDir };
 }
 
-export function writeFileAtomic(filePath: string, bytes: Uint8Array): void {
+export function writeFileAtomic(filePath: string, bytes: Uint8Array, strictFsync = false): void {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmpPath = join(dir, `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -242,14 +318,15 @@ export function writeFileAtomic(filePath: string, bytes: Uint8Array): void {
   }
   closeSync(fd);
   renameSync(tmpPath, filePath);
-  fsyncDir(dir);
+  fsyncDir(dir, strictFsync);
 }
 
 /**
  * Exclusively create intent.json with O_CREAT | O_EXCL and fsync.
  * Returns false if the file already exists (another execution already claimed this plan).
+ * When strictFsync is true, directory fsync failure throws explicitly.
  */
-export function createIntentExclusive(filePath: string, bytes: Uint8Array): boolean {
+export function createIntentExclusive(filePath: string, bytes: Uint8Array, strictFsync = false): boolean {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   let fd: number;
@@ -271,7 +348,7 @@ export function createIntentExclusive(filePath: string, bytes: Uint8Array): bool
   } finally {
     closeSync(fd);
   }
-  fsyncDir(dir);
+  fsyncDir(dir, strictFsync);
   return true;
 }
 

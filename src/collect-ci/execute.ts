@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { extractZipBuffer, ZipExtractError } from "../prepare-ci/zip.js";
 import {
   aggregateStatus,
@@ -25,8 +25,11 @@ import type {
 import { pickWorstCheck } from "./pagination.js";
 import { formatCollectionReportJson, formatCollectionReportMd } from "./report.js";
 import {
+  areAllowedStorageHostsValid,
   CollectDecodeError,
   decodePlanV2Bytes,
+  decodeRunStateBytes,
+  decodeSubjectBytes,
   encodeExactJsonBytes,
   getHeaderInsensitive,
   isSha256Hex,
@@ -40,6 +43,7 @@ import {
   normalizeUserResponse,
   normalizeWorkflowResponse,
   parseNextLinkUrl,
+  parsePlannerUtcTimestamp,
   validateRedirectUrl,
 } from "./sanitize.js";
 import {
@@ -48,6 +52,7 @@ import {
   createIntentExclusive,
   ensureRunsGitIgnored,
   publishCompleteJson,
+  readBoundedFileNoFollow,
   writeFileAtomic,
 } from "./storage.js";
 import {
@@ -56,14 +61,18 @@ import {
   COLLECTION_REPORT_SCHEMA,
   COLLECTION_RUN_SCHEMA,
   COLLECTION_SCHEMA,
+  COLLECTION_SUBJECT_SCHEMA,
   DEFAULT_DEADLINE_MS,
   DEFAULT_MAX_PAGES,
+  DEFAULT_PLAN_TTL_MS,
   DEFAULT_POLL_INTERVAL_MS,
   GITHUB_API_HOST,
   GITHUB_JSON_ACCEPT,
   GITHUB_RAW_ACCEPT,
   MAX_ENTRY_BYTES,
+  MAX_JSON_BYTES,
   MAX_ZIP_BYTES,
+  REDACTED_STORAGE_PATH,
   type CollectionEvidence,
   type CollectionIntent,
   type CollectionReport,
@@ -174,35 +183,72 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     recordComplete: false,
   });
 
+  const isLive = executorMode === "live";
+
   // 0. Guard: synthetic/fixture transport cannot claim live_collection.
-  if (executorMode === "live" && transport.kind === "fixture") {
+  if (isLive && transport.kind === "fixture") {
     return stopBeforePost("fixture_transport_cannot_run_live");
   }
 
+  // 0b. Guard: empty or invalid storage policy ALWAYS blocks live mode before intent and HTTP.
+  if (isLive && !areAllowedStorageHostsValid(target.allowed_storage_hosts)) {
+    return stopBeforePost("storage_policy_unconfigured");
+  }
+
   // 1. Storage safety before reading/writing
-  const symCheck = checkNoSymlinkPath(planDir);
+  const planDirAbs = resolve(planDir);
+  const worktreeAbs = resolve(worktreeRoot);
+  const symCheck = checkNoSymlinkPath(planDirAbs);
   if (!symCheck.ok) return stopBeforePost(symCheck.reason);
 
-  const relPlan = planDir.startsWith(worktreeRoot)
-    ? planDir.slice(worktreeRoot.length).replace(/^\/+/, "")
-    : planDir;
-  const trackCheck = checkNotGitTracked(worktreeRoot, relPlan);
+  const relPlan = planDirAbs.startsWith(`${worktreeAbs}/`)
+    ? planDirAbs.slice(worktreeAbs.length + 1)
+    : planDirAbs;
+  const trackCheck = checkNotGitTracked(worktreeAbs, relPlan);
   if (!trackCheck.ok) return stopBeforePost(trackCheck.reason);
 
-  const ignoreCheck = ensureRunsGitIgnored(worktreeRoot);
+  if (isLive) {
+    const dirName = basename(planDirAbs);
+    const expectedDir = join(worktreeAbs, ".sqf", "runs", dirName);
+    if (planDirAbs !== expectedDir) {
+      return stopBeforePost("invalid_run_directory_boundary");
+    }
+    try {
+      const dirSt = lstatSync(planDirAbs);
+      if (dirSt.isSymbolicLink()) return stopBeforePost("storage_symlink_forbidden");
+      if (!dirSt.isDirectory()) return stopBeforePost("storage_not_directory");
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") return stopBeforePost("plan_directory_missing");
+      return stopBeforePost("storage_unreadable");
+    }
+  }
+
+  const ignoreCheck = ensureRunsGitIgnored(worktreeAbs);
   if (!ignoreCheck.ok) return stopBeforePost(ignoreCheck.reason);
 
-  // 2. Read & verify plan.json against approvedPlanSha256
+  // Check if an attempt already started (intent.json exists or is a symlink) BEFORE preflight.
+  const intentPath = join(planDirAbs, "intent.json");
+  try {
+    lstatSync(intentPath);
+    return stopBeforePost("intent_already_exists");
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      return stopBeforePost("storage_unreadable");
+    }
+  }
+
+  // 2. Read & verify plan.json boundedly through a verified fd without following symlinks.
   if (!isSha256Hex(approvedPlanSha256)) {
     return stopBeforePost("invalid_approved_plan_sha256");
   }
-  let planBytes: Uint8Array;
-  try {
-    const buf = readFileSync(join(planDir, "plan.json"));
-    planBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-  } catch {
-    return stopBeforePost("plan_file_missing");
+  const planFilePath = join(planDirAbs, "plan.json");
+  const planRead = readBoundedFileNoFollow(planFilePath, MAX_JSON_BYTES, "plan_file");
+  if (!planRead.ok) {
+    return stopBeforePost(planRead.reason);
   }
+  const planBytes = planRead.bytes;
   const actualPlanSha = sha256Hex(planBytes);
   if (actualPlanSha !== approvedPlanSha256) {
     return stopBeforePost("plan_digest_mismatch");
@@ -216,13 +262,117 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
   }
 
   // Case 29: synthetic plan offered to live executor -> stop before any network call.
-  if (executorMode === "live" && (plan.origin === "fixture" || plan.mode === "simulation")) {
+  if (isLive && (plan.origin !== "github_rest" || plan.mode !== "live")) {
     return stopBeforePost("synthetic_plan_rejected_for_live");
   }
 
-  // Check plan expiry before preflight
-  const expiresMs = Date.parse(plan.expires_at);
-  if (!Number.isFinite(expiresMs) || clock.nowMs() > expiresMs) {
+  // In live mode, verify directory basename, run.json, subject.json, target bindings, and expected artifacts.
+  if (isLive) {
+    if (plan.request_id !== basename(planDirAbs)) {
+      return stopBeforePost("request_id_directory_mismatch");
+    }
+
+    const runRead = readBoundedFileNoFollow(join(planDirAbs, "run.json"), MAX_JSON_BYTES, "run_file");
+    if (!runRead.ok) {
+      return stopBeforePost(runRead.reason);
+    }
+    let runState;
+    try {
+      runState = decodeRunStateBytes(runRead.bytes);
+    } catch {
+      return stopBeforePost("run_state_invalid");
+    }
+    if (
+      runState.schema !== COLLECTION_RUN_SCHEMA ||
+      runState.collection_schema !== COLLECTION_SCHEMA ||
+      runState.request_id !== plan.request_id ||
+      runState.run_id !== null ||
+      runState.state !== "planned" ||
+      runState.origin !== "github_rest" ||
+      runState.mode !== "live" ||
+      runState.method !== "live_collection"
+    ) {
+      return stopBeforePost("run_state_not_planned");
+    }
+
+    const subjectRead = readBoundedFileNoFollow(join(planDirAbs, "subject.json"), MAX_JSON_BYTES, "subject_file");
+    if (!subjectRead.ok) {
+      return stopBeforePost(subjectRead.reason);
+    }
+    let subject;
+    try {
+      subject = decodeSubjectBytes(subjectRead.bytes);
+    } catch {
+      return stopBeforePost("subject_invalid");
+    }
+    if (
+      subject.schema !== COLLECTION_SUBJECT_SCHEMA ||
+      subject.repository !== target.repository ||
+      subject.repository_id !== target.repository_id ||
+      subject.workflow_id !== target.workflow_id ||
+      subject.path !== target.path ||
+      subject.ref !== target.ref ||
+      subject.head_sha !== target.head_sha ||
+      subject.workflow_sha256 !== target.workflow_sha256 ||
+      subject.api_version !== target.api_version ||
+      subject.repository !== plan.repository ||
+      subject.repository_id !== plan.repository_id ||
+      subject.workflow_id !== plan.workflow_id ||
+      subject.path !== plan.path ||
+      subject.ref !== plan.ref ||
+      subject.head_sha !== plan.head_sha ||
+      subject.workflow_sha256 !== plan.workflow_sha256 ||
+      subject.api_version !== plan.api_version
+    ) {
+      return stopBeforePost("subject_binding_mismatch");
+    }
+
+    if (
+      plan.repository !== target.repository ||
+      plan.repository_id !== target.repository_id ||
+      plan.workflow_id !== target.workflow_id ||
+      plan.path !== target.path ||
+      plan.ref !== target.ref ||
+      plan.head_sha !== target.head_sha ||
+      plan.workflow_sha256 !== target.workflow_sha256 ||
+      plan.api_version !== target.api_version
+    ) {
+      return stopBeforePost("target_binding_mismatch");
+    }
+
+    if (opts.expected !== undefined) {
+      const expMap = new Map<ArtifactRole, ExpectedArtifact>();
+      for (const e of opts.expected) expMap.set(e.role, e);
+      for (const p of plan.expected) {
+        const expected = expMap.get(p.role);
+        if (
+          expected === undefined ||
+          p.path !== expected.path ||
+          p.size !== expected.size ||
+          p.sha256 !== expected.sha256
+        ) {
+          return stopBeforePost("expected_artifact_mismatch");
+        }
+      }
+    }
+  }
+
+  // Check plan timestamp window before preflight.
+  const createdMs = isLive ? parsePlannerUtcTimestamp(plan.created_at) : Date.parse(plan.created_at);
+  const expiresMs = isLive ? parsePlannerUtcTimestamp(plan.expires_at) : Date.parse(plan.expires_at);
+  if (createdMs === null || expiresMs === null || !Number.isFinite(createdMs) || !Number.isFinite(expiresMs)) {
+    return stopBeforePost("plan_timestamp_invalid");
+  }
+  if (isLive && expiresMs - createdMs !== DEFAULT_PLAN_TTL_MS) {
+    return stopBeforePost("plan_ttl_invalid");
+  }
+  const isPlanWindowValid = (nowMs: number): boolean => {
+    if (isLive) {
+      return nowMs >= createdMs && nowMs < expiresMs;
+    }
+    return nowMs <= expiresMs;
+  };
+  if (!isPlanWindowValid(clock.nowMs())) {
     return stopBeforePost("plan_expired");
   }
 
@@ -236,23 +386,44 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     | { ok: false; status: number | null; timedOut: boolean; reason: string; parsedUrl: URL }
   > => {
     const parsedUrl = new URL(urlStr);
+    const isBlobDownload = phase.endsWith("_blob");
+    const loggedPath = isBlobDownload ? REDACTED_STORAGE_PATH : parsedUrl.pathname;
     seq += 1;
     const startedAt = clock.nowMs();
     const monoStart = clock.monotonicMs();
-    const res = await transport.request({
-      method: "GET",
-      url: urlStr,
-      headers: sendCredentials ? makeGitHubApiHeaders(target.api_version, accept) : {},
-      sendCredentials,
-    });
+    let res;
+    try {
+      res = await transport.request({
+        method: "GET",
+        url: urlStr,
+        headers: sendCredentials ? makeGitHubApiHeaders(target.api_version, accept) : {},
+        sendCredentials,
+      });
+    } catch {
+      const elapsed = Math.max(0, clock.monotonicMs() - monoStart);
+      calls.push({
+        seq,
+        phase,
+        method: "GET",
+        host: parsedUrl.hostname.toLowerCase(),
+        path: loggedPath,
+        status: null,
+        timed_out: false,
+        started_at: isoUtc(startedAt),
+        elapsed_ms: elapsed,
+        response_file: null,
+        response_sha256: null,
+      });
+      return { ok: false, status: null, timedOut: false, reason: `${phase}_transport_error`, parsedUrl };
+    }
     const elapsed = Math.max(0, clock.monotonicMs() - monoStart);
-    // Never record signed URL query strings!
+    // Never record signed URL paths or query strings!
     calls.push({
       seq,
       phase,
       method: "GET",
       host: parsedUrl.hostname.toLowerCase(),
-      path: parsedUrl.pathname,
+      path: loggedPath,
       status: res.timeout ? null : res.status,
       timed_out: res.timeout === true,
       started_at: isoUtc(startedAt),
@@ -328,8 +499,15 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     return stopBeforePost("workflow_yaml_changed_after_plan");
   }
 
-  // Finding 3: Re-check plan expiry immediately AFTER preflight and BEFORE irreversible intent/POST!
-  if (clock.nowMs() > expiresMs) {
+  // Finding 3: Re-read plan.json bytes and verify digest + expiry AFTER preflight and BEFORE irreversible intent/POST!
+  const planReRead = readBoundedFileNoFollow(planFilePath, MAX_JSON_BYTES, "plan_file");
+  if (!planReRead.ok) {
+    return stopBeforePost(planReRead.reason);
+  }
+  if (sha256Hex(planReRead.bytes) !== approvedPlanSha256) {
+    return stopBeforePost("plan_changed_during_preflight");
+  }
+  if (!isPlanWindowValid(clock.nowMs())) {
     return stopBeforePost("plan_expired");
   }
 
@@ -347,11 +525,30 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     created_at: isoUtc(clock.nowMs()),
   };
   const intentBytes = encodeExactJsonBytes(intent);
-  const createdIntent = createIntentExclusive(join(planDir, "intent.json"), intentBytes);
+  let createdIntent: boolean;
+  try {
+    createdIntent = createIntentExclusive(intentPath, intentBytes, isLive);
+  } catch {
+    return stopBeforePost("intent_fsync_failed");
+  }
   if (!createdIntent) {
     return stopBeforePost("intent_already_exists");
   }
   const intentSha = sha256Hex(intentBytes);
+  // Immediately before POST: re-check expiry. If expired after intent creation, preserve intent and emit 0 POST!
+  if (!isPlanWindowValid(clock.nowMs())) {
+    return {
+      ok: false,
+      outcome: "stop",
+      reason: "plan_expired_before_post",
+      requestId: plan.request_id,
+      runId: null,
+      postCount: 0,
+      report: null,
+      calls,
+      recordComplete: false,
+    };
+  }
   projections.push({
     id: "plan_file",
     source: "plan.json",
@@ -367,7 +564,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     transform: "intent_file",
   });
 
-  const attemptDir = join(planDir, "attempts", "1");
+  const attemptDir = join(planDirAbs, "attempts", "1");
   const writeProjection = (
     relPath: string,
     id: string,
@@ -375,7 +572,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     transform: ProjectionEntry["transform"] = "allowlist_projection",
     pointer = "",
   ): string => {
-    writeFileAtomic(join(attemptDir, relPath), bytes);
+    writeFileAtomic(join(attemptDir, relPath), bytes, isLive);
     const digest = sha256Hex(bytes);
     projections.push({
       id,
@@ -408,7 +605,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       method: plan.mode === "simulation" ? "simulation" : "live_collection",
       updated_at: isoUtc(clock.nowMs()),
     };
-    writeFileAtomic(join(planDir, "run.json"), encodeExactJsonBytes(runState));
+    writeFileAtomic(join(planDirAbs, "run.json"), encodeExactJsonBytes(runState), isLive);
 
     const evidence: CollectionEvidence = {
       schema: COLLECTION_EVIDENCE_SCHEMA,
@@ -421,12 +618,12 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
       calls,
       ...(paginationStreams.length > 0 ? { pagination: paginationStreams } : {}),
     };
-    writeFileAtomic(join(planDir, "evidence.json"), encodeExactJsonBytes(evidence));
-    writeFileAtomic(join(planDir, "report.json"), new TextEncoder().encode(formatCollectionReportJson(report)));
-    writeFileAtomic(join(planDir, "report.md"), new TextEncoder().encode(formatCollectionReportMd(report)));
+    writeFileAtomic(join(planDirAbs, "evidence.json"), encodeExactJsonBytes(evidence), isLive);
+    writeFileAtomic(join(planDirAbs, "report.json"), new TextEncoder().encode(formatCollectionReportJson(report)), isLive);
+    writeFileAtomic(join(planDirAbs, "report.md"), new TextEncoder().encode(formatCollectionReportMd(report)), isLive);
 
     if (recordComplete) {
-      publishCompleteJson(planDir, {
+      publishCompleteJson(planDirAbs, {
         origin: plan.origin,
         mode: plan.mode,
         request_id: plan.request_id,
@@ -478,16 +675,49 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
 
   postCount += 1;
   seq += 1;
-  const dispatchRes = await transport.request({
-    method: "POST",
-    url: `https://${GITHUB_API_HOST}${dispatchPath}`,
-    headers: {
-      ...makeGitHubApiHeaders(target.api_version),
-      "content-type": "application/json",
-    },
-    body: dispatchBodyBytes,
-    sendCredentials: true,
-  });
+  let dispatchRes;
+  try {
+    dispatchRes = await transport.request({
+      method: "POST",
+      url: `https://${GITHUB_API_HOST}${dispatchPath}`,
+      headers: {
+        ...makeGitHubApiHeaders(target.api_version),
+        "content-type": "application/json",
+      },
+      body: dispatchBodyBytes,
+      sendCredentials: true,
+    });
+  } catch {
+    const dispatchElapsed = Math.max(0, clock.monotonicMs() - dispatchMonoStart);
+    const dispatchProjBytes = encodeExactJsonBytes({
+      status: null,
+      workflow_run_id: null,
+      request_id: plan.request_id,
+      plan_sha256: actualPlanSha,
+      timed_out: false,
+    });
+    const dSha = writeProjection("dispatch.json", "dispatch_response", dispatchProjBytes);
+    calls.push({
+      seq,
+      phase: "dispatch",
+      method: "POST",
+      host: GITHUB_API_HOST,
+      path: dispatchPath,
+      status: null,
+      timed_out: false,
+      started_at: isoUtc(dispatchStartMs),
+      elapsed_ms: dispatchElapsed,
+      response_file: "attempts/1/dispatch.json",
+      response_sha256: dSha,
+    });
+    checks.push({
+      id: "dispatch_response",
+      status: "incomplete",
+      reason: "dispatch_transport_error",
+      sources: [{ file: "attempts/1/dispatch.json", sha256: dSha }],
+    });
+    return finalize(null, checks, "dispatch_transport_error", "incomplete");
+  }
   const dispatchElapsed = Math.max(0, clock.monotonicMs() - dispatchMonoStart);
 
   if (dispatchRes.timeout) {
@@ -1021,13 +1251,13 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
         continue;
       }
       zipBody = secondRes.body;
-    } else if (firstRes.status === 200) {
+    } else if (firstRes.status === 200 && !isLive) {
       zipBody = firstRes.body;
     } else {
       recordDigestProblem({
         id: "archive_digests",
         status: "incomplete",
-        reason: `download_http_${firstRes.status}`,
+        reason: isLive && firstRes.status === 200 ? "download_redirect_required_live" : `download_http_${firstRes.status}`,
         sources: artsSources,
       });
       continue;

@@ -701,3 +701,193 @@ test("CLI: collect-ci rejects missing token, run subcommand, and token in args",
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("B13.82 #1: git child processes do not inherit SQF_GITHUB_TOKEN (fresh repo and already-ignored runs/)", () => {
+  const workDir = makeTempDir();
+  try {
+    const cliPlanUrl = new URL("../dist/collect-ci/cli-plan.js", import.meta.url).href;
+    const targetUrl = new URL("../dist/collect-ci/target.js", import.meta.url).href;
+    const script = `
+      import assert from "node:assert/strict";
+      import cp from "node:child_process";
+      import { createHash } from "node:crypto";
+      import { syncBuiltinESMExports } from "node:module";
+
+      const orig = cp.spawnSync;
+      const calls = [];
+      const token = ${JSON.stringify(SYNTHETIC_TOKEN)};
+      cp.spawnSync = (exe, args, opt) => {
+        if (exe === "git") {
+          const env = opt?.env ?? process.env;
+          const leaked = Object.keys(env).some((k) => k.toUpperCase() === "SQF_GITHUB_TOKEN");
+          calls.push({ args, leaked });
+        }
+        return orig(exe, args, opt);
+      };
+      syncBuiltinESMExports();
+
+      orig("git", ["init", "-q", ${JSON.stringify(workDir)}], { env: { PATH: process.env.PATH ?? "" } });
+      process.env.SQF_GITHUB_TOKEN = token;
+
+      const { runCollectCiPlan } = await import(${JSON.stringify(cliPlanUrl)});
+      const { B13_74_EXPECTED, B13_74_TARGET } = await import(${JSON.stringify(targetUrl)});
+      const yaml = new TextEncoder().encode("name: ci-probe\\n");
+      const target = { ...B13_74_TARGET, workflow_sha256: createHash("sha256").update(yaml).digest("hex") };
+      const fetchImpl = async (url) => {
+        const p = new URL(String(url)).pathname;
+        if (p === "/user") return new Response('{"id":9007199254740993}');
+        if (p === \`/repos/\${target.repository}\`) return new Response(\`{"id":\${target.repository_id},"full_name":"\${target.repository}","default_branch":"main"}\`);
+        if (p === \`/repos/\${target.repository}/git/ref/heads/\${target.ref}\`) return new Response(\`{"object":{"sha":"\${target.head_sha}"}}\`);
+        if (p === \`/repos/\${target.repository}/actions/workflows/\${target.workflow_id}\`) return new Response(\`{"id":\${target.workflow_id},"path":"\${target.path}","state":"active"}\`);
+        if (p === \`/repos/\${target.repository}/contents/\${target.path}\`) return new Response(yaml);
+        return new Response("{}", { status: 404 });
+      };
+
+      // First run: fresh Git repo (creates .sqf/.gitignore)
+      const r1 = await runCollectCiPlan({
+        worktreeRoot: ${JSON.stringify(workDir)},
+        target,
+        expected: B13_74_EXPECTED,
+        fetchImpl,
+        uuid: () => "11111111-2222-4333-8444-555555555555",
+      });
+      assert.equal(r1.ok, true);
+      const countAfterFirst = calls.length;
+      assert.ok(countAfterFirst > 0, "expected git calls on first plan");
+      assert.equal(calls.filter((c) => c.leaked).length, 0, "SQF_GITHUB_TOKEN leaked to git on first plan");
+      assert.equal(process.env.SQF_GITHUB_TOKEN, token, "parent process env must remain unchanged");
+
+      // Second run: .sqf/runs is already ignored
+      const r2 = await runCollectCiPlan({
+        worktreeRoot: ${JSON.stringify(workDir)},
+        target,
+        expected: B13_74_EXPECTED,
+        fetchImpl,
+        uuid: () => "11111111-2222-4333-8444-666666666666",
+      });
+      assert.equal(r2.ok, true);
+      assert.ok(calls.length > countAfterFirst, "expected git calls on second plan");
+      assert.equal(calls.filter((c) => c.leaked).length, 0, "SQF_GITHUB_TOKEN leaked to git when runs/ already ignored");
+      assert.equal(process.env.SQF_GITHUB_TOKEN, token, "parent process env must remain unchanged");
+    `;
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, `gitEnv subprocess failed: ${res.stderr}\n${res.stdout}`);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("B13.82 #2: get_count matches HTTP calls dispatched on throw (3rd GET) and oversized response (5th GET)", async () => {
+  const workDir = makeTempDir();
+  try {
+    // Throw on 3rd GET
+    {
+      let calls = 0;
+      const { fetchImpl } = makeHappyFakeFetch(TEST_TARGET, {
+        onRequest: async (idx) => {
+          calls = idx;
+          if (idx === 3) {
+            throw new Error(SYNTHETIC_TOKEN);
+          }
+          return undefined;
+        },
+      });
+      const res = await runCollectCiPlan({
+        worktreeRoot: workDir,
+        env: { SQF_GITHUB_TOKEN: SYNTHETIC_TOKEN },
+        target: TEST_TARGET,
+        fetchImpl,
+        clock: makeFixedClock(),
+        uuid: () => FIXED_UUID,
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.reason, "transport_error");
+      assert.equal(calls, 3);
+      assert.equal(res.get_count, 3);
+      assert.equal(res.post_count, 0);
+      assertNoLeak(formatPlanCliResultJson(res));
+    }
+
+    // Oversized Content-Length on 5th GET
+    {
+      let calls = 0;
+      const { fetchImpl } = makeHappyFakeFetch(TEST_TARGET, {
+        onRequest: async (idx) => {
+          calls = idx;
+          if (idx === 5) {
+            return new Response("x", { status: 200, headers: { "content-length": "2097152" } });
+          }
+          return undefined;
+        },
+      });
+      const res = await runCollectCiPlan({
+        worktreeRoot: workDir,
+        env: { SQF_GITHUB_TOKEN: SYNTHETIC_TOKEN },
+        target: TEST_TARGET,
+        fetchImpl,
+        clock: makeFixedClock(),
+        uuid: () => FIXED_UUID,
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.reason, "response_too_large");
+      assert.equal(calls, 5);
+      assert.equal(res.get_count, 5);
+      assert.equal(res.post_count, 0);
+      assertNoLeak(formatPlanCliResultJson(res));
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("B13.82 #3: never-resolving stream.cancel() does not hang on 403 or body timeout", async () => {
+  const workDir = makeTempDir();
+  try {
+    for (const tc of [
+      { name: "slowCancel", status: 403, expectedReason: "plan_user_status_403" },
+      { name: "slowBody", status: 200, expectedReason: "plan_user_timeout" },
+    ]) {
+      let calls = 0;
+      const { fetchImpl } = makeHappyFakeFetch(TEST_TARGET, {
+        onRequest: async (idx) => {
+          calls = idx;
+          return new Response(
+            new ReadableStream({
+              cancel() {
+                return new Promise(() => {});
+              },
+            }),
+            { status: tc.status },
+          );
+        },
+      });
+      let timer;
+      const res = await Promise.race([
+        runCollectCiPlan({
+          worktreeRoot: workDir,
+          env: { SQF_GITHUB_TOKEN: SYNTHETIC_TOKEN },
+          target: TEST_TARGET,
+          fetchImpl,
+          timeoutMs: 50,
+          clock: makeFixedClock(),
+          uuid: () => FIXED_UUID,
+        }),
+        new Promise((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout(null), 500);
+        }),
+      ]);
+      clearTimeout(timer);
+      assert.notEqual(res, null, `${tc.name}: hung waiting for stream.cancel()`);
+      assert.equal(res.ok, false, tc.name);
+      assert.equal(res.reason, tc.expectedReason, tc.name);
+      assert.equal(calls, 1, tc.name);
+      assert.equal(res.get_count, 1, tc.name);
+      assert.equal(res.post_count, 0, tc.name);
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

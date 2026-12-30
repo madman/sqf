@@ -150,7 +150,7 @@ export async function runCollectCiPlan(opts: RunCollectCiPlanOptions): Promise<P
       evidence_collected: false,
       dispatched: false,
       reason,
-      get_count: 0,
+      get_count: transport.getCount,
       post_count: 0,
     };
   }

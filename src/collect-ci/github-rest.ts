@@ -156,7 +156,7 @@ async function readStreamWithLimit(
   const contentLength = parseContentLength(response.headers);
   if (contentLength !== null && contentLength > maxBytes) {
     if (response.body !== null) {
-      await response.body.cancel().catch(() => {});
+      void response.body.cancel().catch(() => {});
     }
     throw new GitHubRestTransportError("response_too_large");
   }
@@ -181,13 +181,12 @@ async function readStreamWithLimit(
       }
       totalBytes += chunk.byteLength;
       if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => {});
         throw new GitHubRestTransportError("response_too_large");
       }
       chunks.push(chunk);
     }
   } catch (err) {
-    await reader.cancel().catch(() => {});
+    void reader.cancel().catch(() => {});
     throw err;
   } finally {
     reader.releaseLock();
@@ -202,7 +201,7 @@ async function readStreamWithLimit(
   return out;
 }
 
-export function createGitHubRestPlanTransport(opts: GitHubRestPlanTransportOptions): CiTransport {
+export function createGitHubRestPlanTransport(opts: GitHubRestPlanTransportOptions): CiTransport & { readonly getCount: number } {
   const { target } = opts;
   const token = opts.token;
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
@@ -236,6 +235,7 @@ export function createGitHubRestPlanTransport(opts: GitHubRestPlanTransportOptio
 
   return {
     kind: "live",
+    get getCount() { return nextStepIndex; },
     async request(req: CiTransportRequest): Promise<CiTransportResponse> {
       if (stopped) {
         throw new GitHubRestTransportError("transport_stopped");
@@ -320,7 +320,7 @@ export function createGitHubRestPlanTransport(opts: GitHubRestPlanTransportOptio
         if (response.status !== 200) {
           stopped = true;
           if (response.body !== null) {
-            await response.body.cancel().catch(() => {});
+            void response.body.cancel().catch(() => {});
           }
           const status = response.type === "opaqueredirect" && response.status === 0 ? 302 : response.status;
           return {

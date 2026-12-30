@@ -77,8 +77,17 @@ export function checkNoSymlinkPath(targetPath: string): StorageCheckResult {
   return { ok: true };
 }
 
+function gitEnvironment(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === "SQF_GITHUB_TOKEN") delete env[key];
+  }
+  return env;
+}
+
 function isInsideGitWorktree(worktreeRoot: string): boolean | null {
   const res = spawnSync("git", ["-C", worktreeRoot, "rev-parse", "--is-inside-work-tree"], {
+    env: gitEnvironment(),
     encoding: "utf8",
   });
   if (res.status === 0) {
@@ -101,6 +110,7 @@ export function checkNotGitTracked(worktreeRoot: string, relTarget: string): Sto
 
   const normalized = relTarget.replace(/\\/g, "/").replace(/^\/+/, "");
   const gitRes = spawnSync("git", ["-C", worktreeRoot, "ls-files", "--", normalized, ".sqf/runs"], {
+    env: gitEnvironment(),
     encoding: "utf8",
   });
   if (gitRes.status !== 0) {
@@ -114,6 +124,7 @@ export function checkNotGitTracked(worktreeRoot: string, relTarget: string): Sto
 
 function isRunsPathGitIgnored(worktreeRoot: string): boolean | null {
   const res = spawnSync("git", ["-C", worktreeRoot, "check-ignore", "-q", "--no-index", ".sqf/runs/.sqf-ignore-probe"], {
+    env: gitEnvironment(),
     encoding: "utf8",
   });
   if (res.status === 0) return true;

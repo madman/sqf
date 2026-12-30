@@ -1,6 +1,15 @@
-import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { extractZipBuffer, ZipExtractError } from "../prepare-ci/zip.js";
+import {
+  aggregateStatus,
+  checkArtifactsRecords,
+  checkJobsRecords,
+  checkRunIdentity,
+  runsEqual,
+  sha256Hex,
+  statusPriority,
+  type MatchedArtifacts,
+} from "./checks.js";
 import {
   ReplayDecodeError,
   decodeCaptureBytes,
@@ -17,7 +26,6 @@ import {
   type ArtifactRole,
   type CheckSource,
   type ExpectedArtifact,
-  type ReplayArtifact,
   type ReplayCapture,
   type ReplayCheck,
   type ReplayCiReport,
@@ -26,52 +34,6 @@ import {
   type ReplayRun,
   type ReplayStatus,
 } from "./types.js";
-
-function sha256Hex(bytes: Uint8Array): string {
-  return createHash("sha256").update(bytes).digest("hex");
-}
-
-function statusPriority(s: ReplayStatus): number {
-  switch (s) {
-    case "invalid":
-      return 3;
-    case "mismatch":
-      return 2;
-    case "incomplete":
-      return 1;
-    case "consistent":
-      return 0;
-  }
-}
-
-function aggregateStatus(checks: readonly ReplayCheck[]): ReplayStatus {
-  let worst: ReplayStatus = "consistent";
-  for (const c of checks) {
-    if (c.status === "skipped") continue;
-    if (statusPriority(c.status) > statusPriority(worst)) {
-      worst = c.status;
-    }
-  }
-  return worst;
-}
-
-function runsEqual(a: ReplayRun, b: ReplayRun): boolean {
-  return (
-    a.repository === b.repository &&
-    a.repository_id === b.repository_id &&
-    a.workflow_id === b.workflow_id &&
-    a.path === b.path &&
-    a.head_sha === b.head_sha &&
-    a.actor_id === b.actor_id &&
-    a.id === b.id &&
-    a.head_branch === b.head_branch &&
-    a.event === b.event &&
-    a.display_title === b.display_title &&
-    a.run_attempt === b.run_attempt &&
-    a.status === b.status &&
-    a.conclusion === b.conclusion
-  );
-}
 
 function makeReport(runId: string | null, checks: readonly ReplayCheck[]): ReplayCiReport {
   return {
@@ -104,44 +66,7 @@ function checkRunAgainstPlan(
   dispatch: ReplayDispatch,
   planSha: string,
 ): { status: "consistent" | "mismatch"; reason: string; pointer?: string } {
-  const expectedTitle = `sqf-probe ${plan.request_id} ${planSha}`;
-  if (run.id !== dispatch.workflow_run_id) {
-    return { status: "mismatch", reason: "run_id_mismatch", pointer: "/run/id" };
-  }
-  if (run.repository !== plan.repository) {
-    return { status: "mismatch", reason: "repository_mismatch", pointer: "/run/repository" };
-  }
-  if (run.repository_id !== plan.repository_id) {
-    return { status: "mismatch", reason: "repository_id_mismatch", pointer: "/run/repository_id" };
-  }
-  if (run.workflow_id !== plan.workflow_id) {
-    return { status: "mismatch", reason: "workflow_id_mismatch", pointer: "/run/workflow_id" };
-  }
-  if (run.path !== plan.path) {
-    return { status: "mismatch", reason: "workflow_path_mismatch", pointer: "/run/path" };
-  }
-  if (run.head_branch !== plan.ref) {
-    return { status: "mismatch", reason: "head_branch_mismatch", pointer: "/run/head_branch" };
-  }
-  if (run.head_sha !== plan.head_sha) {
-    return { status: "mismatch", reason: "head_sha_mismatch", pointer: "/run/head_sha" };
-  }
-  if (run.actor_id !== plan.actor_id) {
-    return { status: "mismatch", reason: "actor_id_mismatch", pointer: "/run/actor_id" };
-  }
-  if (run.event !== "workflow_dispatch") {
-    return { status: "mismatch", reason: "event_mismatch", pointer: "/run/event" };
-  }
-  if (run.display_title !== expectedTitle) {
-    return { status: "mismatch", reason: "display_title_mismatch", pointer: "/run/display_title" };
-  }
-  if (run.run_attempt !== 1n) {
-    return { status: "mismatch", reason: "run_attempt_mismatch", pointer: "/run/run_attempt" };
-  }
-  if (run.status !== "completed" || run.conclusion !== "success") {
-    return { status: "mismatch", reason: "run_not_succeeded", pointer: "/run/conclusion" };
-  }
-  return { status: "consistent", reason: "ok" };
+  return checkRunIdentity(run, plan, dispatch.workflow_run_id!, planSha, true);
 }
 
 function checkJobs(
@@ -150,47 +75,7 @@ function checkJobs(
   captureSha: string,
 ): ReplayCheck {
   const src: CheckSource[] = [{ file: "capture.json", pointer: "/jobs", sha256: captureSha }];
-  const incomplete = !capture.complete || BigInt(capture.jobs.length) < capture.jobs_total;
-
-  // Check present jobs for direct contradictions before reporting incomplete.
-  for (const job of capture.jobs) {
-    if (job.run_id !== runId) {
-      return { id: "capture_jobs", status: "mismatch", reason: "job_run_id_mismatch", sources: src };
-    }
-    if (job.run_attempt !== 1n) {
-      return { id: "capture_jobs", status: "mismatch", reason: "job_attempt_mismatch", sources: src };
-    }
-    if (job.status === "completed" && job.conclusion !== "success") {
-      return { id: "capture_jobs", status: "mismatch", reason: "job_not_succeeded", sources: src };
-    }
-    if (job.conclusion !== null && job.conclusion !== "success") {
-      return { id: "capture_jobs", status: "mismatch", reason: "job_not_succeeded", sources: src };
-    }
-  }
-  if (capture.jobs.length > 1 || capture.jobs_total > 1n) {
-    return { id: "capture_jobs", status: "mismatch", reason: "unexpected_job_count", sources: src };
-  }
-  for (const job of capture.jobs) {
-    if (job.name !== "measure") {
-      return { id: "capture_jobs", status: "mismatch", reason: "job_name_mismatch", sources: src };
-    }
-  }
-
-  if (incomplete) {
-    return { id: "capture_jobs", status: "incomplete", reason: "jobs_incomplete", sources: src };
-  }
-  if (capture.jobs_total !== 1n || capture.jobs.length !== 1) {
-    return { id: "capture_jobs", status: "mismatch", reason: "unexpected_job_count", sources: src };
-  }
-  const job = capture.jobs[0]!;
-  if (job.status !== "completed" || job.conclusion !== "success") {
-    return { id: "capture_jobs", status: "mismatch", reason: "job_not_succeeded", sources: src };
-  }
-  return { id: "capture_jobs", status: "consistent", reason: "ok", sources: src };
-}
-
-interface MatchedArtifacts {
-  readonly byRole: Readonly<Partial<Record<ArtifactRole, ReplayArtifact>>>;
+  return checkJobsRecords("capture_jobs", capture.jobs, capture.jobs_total, capture.complete, runId, src);
 }
 
 function checkArtifacts(
@@ -199,95 +84,14 @@ function checkArtifacts(
   captureSha: string,
 ): { check: ReplayCheck; matched: MatchedArtifacts | null } {
   const src: CheckSource[] = [{ file: "capture.json", pointer: "/artifacts", sha256: captureSha }];
-  const runIdStr = runId.toString(10);
-  const expectedNames: Readonly<Record<ArtifactRole, string>> = {
-    build: `sqf-build-${runIdStr}-1`,
-    raw: `sqf-raw-${runIdStr}-1`,
-  };
-  const roleByName = new Map<string, ArtifactRole>([
-    [expectedNames.build, "build"],
-    [expectedNames.raw, "raw"],
-  ]);
-
-  const incomplete = !capture.complete || BigInt(capture.artifacts.length) < capture.artifacts_total;
-  const seenIds = new Set<bigint>();
-  const foundByRole: Partial<Record<ArtifactRole, ReplayArtifact>> = {};
-
-  // Check present artifacts for direct contradictions before reporting incomplete.
-  for (const art of capture.artifacts) {
-    if (art.run_id !== runId) {
-      return {
-        check: { id: "capture_artifacts", status: "mismatch", reason: "artifact_run_id_mismatch", sources: src },
-        matched: null,
-      };
-    }
-    if (seenIds.has(art.id)) {
-      return {
-        check: { id: "capture_artifacts", status: "mismatch", reason: "duplicate_artifact_id", sources: src },
-        matched: null,
-      };
-    }
-    seenIds.add(art.id);
-  }
-
-  if (capture.artifacts.length > 2 || capture.artifacts_total > 2n) {
-    return {
-      check: { id: "capture_artifacts", status: "mismatch", reason: "unexpected_artifact_count", sources: src },
-      matched: null,
-    };
-  }
-
-  for (const art of capture.artifacts) {
-    const role = roleByName.get(art.name);
-    if (role === undefined) {
-      return {
-        check: { id: "capture_artifacts", status: "mismatch", reason: "unexpected_artifact_name", sources: src },
-        matched: null,
-      };
-    }
-    if (foundByRole[role] !== undefined) {
-      return {
-        check: { id: "capture_artifacts", status: "mismatch", reason: "duplicate_artifact_role", sources: src },
-        matched: null,
-      };
-    }
-    foundByRole[role] = art;
-  }
-
-  if (incomplete) {
-    const matched = capture.artifacts.length ? { byRole: foundByRole } : null;
-    return {
-      check: { id: "capture_artifacts", status: "incomplete", reason: "artifacts_incomplete", sources: src },
-      matched,
-    };
-  }
-  if (capture.artifacts_total !== 2n || capture.artifacts.length !== 2) {
-    return {
-      check: { id: "capture_artifacts", status: "mismatch", reason: "unexpected_artifact_count", sources: src },
-      matched: null,
-    };
-  }
-
-  const buildArt = foundByRole.build;
-  const rawArt = foundByRole.raw;
-  if (buildArt === undefined || rawArt === undefined) {
-    return {
-      check: { id: "capture_artifacts", status: "mismatch", reason: "missing_required_role", sources: src },
-      matched: null,
-    };
-  }
-
-  if (buildArt.expired || rawArt.expired) {
-    return {
-      check: { id: "capture_artifacts", status: "incomplete", reason: "artifact_expired", sources: src },
-      matched: { byRole: { build: buildArt, raw: rawArt } },
-    };
-  }
-
-  return {
-    check: { id: "capture_artifacts", status: "consistent", reason: "ok", sources: src },
-    matched: { byRole: { build: buildArt, raw: rawArt } },
-  };
+  return checkArtifactsRecords(
+    "capture_artifacts",
+    capture.artifacts,
+    capture.artifacts_total,
+    capture.complete,
+    runId,
+    src,
+  );
 }
 
 export function replayCiPackage(dirPath: string): ReplayCiReport {

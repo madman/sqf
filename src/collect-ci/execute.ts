@@ -1,0 +1,1106 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { extractZipBuffer, ZipExtractError } from "../prepare-ci/zip.js";
+import {
+  aggregateStatus,
+  checkArtifactsRecords,
+  checkJobsRecords,
+  checkRunIdentity,
+  runsEqual,
+  sha256Hex,
+  statusPriority,
+} from "../replay-ci/checks.js";
+import type {
+  ArtifactRole,
+  CheckSource,
+  ExpectedArtifact,
+  ReplayArtifact,
+  ReplayCheck,
+  ReplayJob,
+  ReplayRun,
+  ReplayStatus,
+} from "../replay-ci/types.js";
+import { formatCollectionReportJson, formatCollectionReportMd } from "./report.js";
+import {
+  CollectDecodeError,
+  decodePlanV2Bytes,
+  encodeExactJsonBytes,
+  getHeaderInsensitive,
+  isSha256Hex,
+  normalizeArtifactsPageResponse,
+  normalizeDispatchResponse,
+  normalizeJobsPageResponse,
+  normalizeRefResponse,
+  normalizeRepoResponse,
+  normalizeRunResponse,
+  normalizeUserResponse,
+  normalizeWorkflowResponse,
+  parseNextLinkUrl,
+  validateRedirectUrl,
+} from "./sanitize.js";
+import {
+  checkNoSymlinkPath,
+  checkNotGitTracked,
+  createIntentExclusive,
+  publishCompleteJson,
+  writeFileAtomic,
+} from "./storage.js";
+import {
+  COLLECTION_EVIDENCE_SCHEMA,
+  COLLECTION_INTENT_SCHEMA,
+  COLLECTION_REPORT_SCHEMA,
+  COLLECTION_RUN_SCHEMA,
+  COLLECTION_SCHEMA,
+  DEFAULT_DEADLINE_MS,
+  DEFAULT_MAX_PAGES,
+  DEFAULT_POLL_INTERVAL_MS,
+  GITHUB_API_HOST,
+  MAX_ENTRY_BYTES,
+  MAX_ZIP_BYTES,
+  type CollectionEvidence,
+  type CollectionIntent,
+  type CollectionReport,
+  type CollectionRunState,
+  type ExecuteCiOptions,
+  type ExecuteCiResult,
+  type PlanV2,
+  type ProjectionEntry,
+  type RestArtifact,
+  type SanitizedCallRecord,
+} from "./types.js";
+
+function isoUtc(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+function makeApiHeaders(apiVersion: string): Readonly<Record<string, string>> {
+  return {
+    accept: "application/vnd.github+json",
+    "x-github-api-version": apiVersion,
+  };
+}
+
+function makeReport(
+  plan: PlanV2,
+  planSha: string,
+  runIdStr: string | null,
+  checks: readonly ReplayCheck[],
+  recordComplete: boolean,
+): CollectionReport {
+  const result = aggregateStatus(checks);
+  return {
+    schema: COLLECTION_SCHEMA,
+    report_schema: COLLECTION_REPORT_SCHEMA,
+    result,
+    scope: plan.origin === "fixture" ? "fixture" : "live",
+    origin: plan.origin,
+    mode: plan.mode,
+    method: plan.mode === "simulation" ? "simulation" : "live_collection",
+    purpose: plan.mode === "simulation" ? "synthetic_ci_consistency" : "live_ci_collection",
+    request_id: plan.request_id,
+    run_id: runIdStr,
+    plan_sha256: planSha,
+    record_complete: recordComplete,
+    data_complete: result === "consistent" || result === "mismatch",
+    history: "visible_only",
+    independent_witness: false,
+    trusted_time: false,
+    job_upload_binding: "unverified",
+    native_c1: null,
+    delivery: null,
+    decision: null,
+    executed_actions: [],
+    checks,
+  };
+}
+
+function skipped(id: string, reason: string): ReplayCheck {
+  return { id, status: "skipped", reason, sources: [] };
+}
+
+function toReplayArtifact(a: RestArtifact): ReplayArtifact {
+  return {
+    id: a.id,
+    run_id: a.run_id,
+    name: a.name,
+    expired: a.expired,
+    digest: a.digest,
+  };
+}
+
+export async function executeCiCollection(opts: ExecuteCiOptions): Promise<ExecuteCiResult> {
+  const {
+    worktreeRoot,
+    target,
+    planDir,
+    approvedPlanSha256,
+    transport,
+    clock,
+  } = opts;
+  const executorMode = opts.executorMode ?? (transport.kind === "fixture" ? "simulation" : "live");
+  const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const deadlineMs = opts.deadlineMs ?? DEFAULT_DEADLINE_MS;
+  const maxPages = opts.maxPages ?? DEFAULT_MAX_PAGES;
+  const interruptBeforeComplete = opts.interruptBeforeComplete === true;
+
+  const calls: SanitizedCallRecord[] = [];
+  const projections: ProjectionEntry[] = [];
+  let seq = 0;
+  let postCount = 0;
+
+  const stopBeforePost = (reason: string): ExecuteCiResult => ({
+    ok: false,
+    outcome: "stop",
+    reason,
+    requestId: null,
+    runId: null,
+    postCount: 0,
+    report: null,
+    calls,
+    recordComplete: false,
+  });
+
+  // 0. Guard: synthetic/fixture transport cannot claim live_collection.
+  if (executorMode === "live" && transport.kind === "fixture") {
+    return stopBeforePost("fixture_transport_cannot_run_live");
+  }
+
+  // 1. Storage safety before reading/writing
+  const symCheck = checkNoSymlinkPath(planDir);
+  if (!symCheck.ok) return stopBeforePost(symCheck.reason);
+
+  const relPlan = planDir.startsWith(worktreeRoot)
+    ? planDir.slice(worktreeRoot.length).replace(/^\/+/, "")
+    : planDir;
+  const trackCheck = checkNotGitTracked(worktreeRoot, relPlan);
+  if (!trackCheck.ok) return stopBeforePost(trackCheck.reason);
+
+  // 2. Read & verify plan.json against approvedPlanSha256
+  if (!isSha256Hex(approvedPlanSha256)) {
+    return stopBeforePost("invalid_approved_plan_sha256");
+  }
+  let planBytes: Uint8Array;
+  try {
+    const buf = readFileSync(join(planDir, "plan.json"));
+    planBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  } catch {
+    return stopBeforePost("plan_file_missing");
+  }
+  const actualPlanSha = sha256Hex(planBytes);
+  if (actualPlanSha !== approvedPlanSha256) {
+    return stopBeforePost("plan_digest_mismatch");
+  }
+
+  let plan: PlanV2;
+  try {
+    plan = decodePlanV2Bytes(planBytes);
+  } catch (err) {
+    return stopBeforePost(err instanceof CollectDecodeError ? "plan_schema_invalid" : "plan_decode_error");
+  }
+
+  // Case 29: synthetic plan offered to live executor -> stop before any network call.
+  if (executorMode === "live" && (plan.origin === "fixture" || plan.mode === "simulation")) {
+    return stopBeforePost("synthetic_plan_rejected_for_live");
+  }
+
+  // Check plan expiry
+  const expiresMs = Date.parse(plan.expires_at);
+  if (!Number.isFinite(expiresMs) || clock.nowMs() > expiresMs) {
+    return stopBeforePost("plan_expired");
+  }
+
+  const doGetRaw = async (
+    phase: string,
+    urlStr: string,
+    sendCredentials: boolean,
+  ): Promise<{ ok: true; status: number; headers: Readonly<Record<string, string>>; body: Uint8Array; parsedUrl: URL } | { ok: false; status: number | null; timedOut: boolean; reason: string; parsedUrl: URL }> => {
+    const parsedUrl = new URL(urlStr);
+    seq += 1;
+    const startedAt = clock.nowMs();
+    const monoStart = clock.monotonicMs();
+    const res = await transport.request({
+      method: "GET",
+      url: urlStr,
+      headers: sendCredentials ? makeApiHeaders(target.api_version) : {},
+      sendCredentials,
+    });
+    const elapsed = Math.max(0, clock.monotonicMs() - monoStart);
+    // Never record signed URL query strings!
+    calls.push({
+      seq,
+      phase,
+      method: "GET",
+      host: parsedUrl.hostname.toLowerCase(),
+      path: parsedUrl.pathname,
+      status: res.timeout ? null : res.status,
+      timed_out: res.timeout === true,
+      started_at: isoUtc(startedAt),
+      elapsed_ms: elapsed,
+      response_file: null,
+      response_sha256: null,
+    });
+    if (res.timeout) {
+      return { ok: false, status: null, timedOut: true, reason: `${phase}_timeout`, parsedUrl };
+    }
+    return { ok: true, status: res.status, headers: res.headers, body: res.body, parsedUrl };
+  };
+
+  // 3. Re-verify live bindings via GET before creating intent or sending POST.
+  const userRes = await doGetRaw("preflight_user", `https://${GITHUB_API_HOST}/user`, true);
+  if (!userRes.ok || userRes.status !== 200) return stopBeforePost("preflight_user_failed");
+  let actorId: bigint;
+  try {
+    actorId = normalizeUserResponse(userRes.body).id;
+  } catch {
+    return stopBeforePost("preflight_user_invalid");
+  }
+  if (actorId !== plan.actor_id) return stopBeforePost("actor_changed_after_plan");
+
+  const repoRes = await doGetRaw("preflight_repo", `https://${GITHUB_API_HOST}/repos/${plan.repository}`, true);
+  if (!repoRes.ok || repoRes.status !== 200) return stopBeforePost("preflight_repo_failed");
+  let repo;
+  try {
+    repo = normalizeRepoResponse(repoRes.body);
+  } catch {
+    return stopBeforePost("preflight_repo_invalid");
+  }
+  if (repo.id !== plan.repository_id || repo.full_name !== plan.repository || repo.id !== target.repository_id) {
+    return stopBeforePost("repository_changed_after_plan");
+  }
+
+  const refRes = await doGetRaw("preflight_ref", `https://${GITHUB_API_HOST}/repos/${plan.repository}/git/ref/heads/${plan.ref}`, true);
+  if (!refRes.ok || refRes.status !== 200) return stopBeforePost("preflight_ref_failed");
+  let refSha: string;
+  try {
+    refSha = normalizeRefResponse(refRes.body).sha;
+  } catch {
+    return stopBeforePost("preflight_ref_invalid");
+  }
+  if (refSha !== plan.head_sha || refSha !== target.head_sha) {
+    return stopBeforePost("main_changed_after_plan");
+  }
+
+  const wfRes = await doGetRaw(
+    "preflight_workflow",
+    `https://${GITHUB_API_HOST}/repos/${plan.repository}/actions/workflows/${plan.workflow_id.toString(10)}`,
+    true,
+  );
+  if (!wfRes.ok || wfRes.status !== 200) return stopBeforePost("preflight_workflow_failed");
+  let wf;
+  try {
+    wf = normalizeWorkflowResponse(wfRes.body);
+  } catch {
+    return stopBeforePost("preflight_workflow_invalid");
+  }
+  if (wf.id !== plan.workflow_id || wf.path !== plan.path || wf.state !== "active" || wf.id !== target.workflow_id || wf.path !== target.path) {
+    return stopBeforePost("workflow_changed_after_plan");
+  }
+
+  const yamlRes = await doGetRaw(
+    "preflight_workflow_yaml",
+    `https://${GITHUB_API_HOST}/repos/${plan.repository}/contents/${plan.path}?ref=${plan.head_sha}`,
+    true,
+  );
+  if (!yamlRes.ok || yamlRes.status !== 200) return stopBeforePost("preflight_workflow_yaml_failed");
+  if (sha256Hex(yamlRes.body) !== plan.workflow_sha256 || sha256Hex(yamlRes.body) !== target.workflow_sha256) {
+    return stopBeforePost("workflow_yaml_changed_after_plan");
+  }
+
+  // 4. Exclusive intent.json creation (O_CREAT | O_EXCL + fsync). Only the winner may POST!
+  const intent: CollectionIntent = {
+    schema: COLLECTION_INTENT_SCHEMA,
+    request_id: plan.request_id,
+    plan_sha256: actualPlanSha,
+    workflow_id: plan.workflow_id,
+    repository_id: plan.repository_id,
+    ref: plan.ref,
+    head_sha: plan.head_sha,
+    origin: plan.origin,
+    mode: plan.mode,
+    created_at: isoUtc(clock.nowMs()),
+  };
+  const intentBytes = encodeExactJsonBytes(intent);
+  const createdIntent = createIntentExclusive(join(planDir, "intent.json"), intentBytes);
+  if (!createdIntent) {
+    return stopBeforePost("intent_already_exists");
+  }
+  const intentSha = sha256Hex(intentBytes);
+  projections.push({
+    id: "plan_file",
+    source: "plan.json",
+    pointer: "",
+    sha256: actualPlanSha,
+    transform: "plan_file",
+  });
+  projections.push({
+    id: "intent_file",
+    source: "intent.json",
+    pointer: "",
+    sha256: intentSha,
+    transform: "intent_file",
+  });
+
+  const attemptDir = join(planDir, "attempts", "1");
+  const writeProjection = (
+    relPath: string,
+    id: string,
+    bytes: Uint8Array,
+    transform: ProjectionEntry["transform"] = "allowlist_projection",
+    pointer = "",
+  ): string => {
+    writeFileAtomic(join(attemptDir, relPath), bytes);
+    const digest = sha256Hex(bytes);
+    projections.push({
+      id,
+      source: `attempts/1/${relPath}`,
+      pointer,
+      sha256: digest,
+      transform,
+    });
+    return digest;
+  };
+
+  const finalize = (
+    runIdBig: bigint | null,
+    checks: readonly ReplayCheck[],
+    reason: string,
+    runStateName: CollectionRunState["state"],
+  ): ExecuteCiResult => {
+    const runIdStr = runIdBig !== null ? runIdBig.toString(10) : null;
+    const recordComplete = !interruptBeforeComplete;
+    const report = makeReport(plan, actualPlanSha, runIdStr, checks, recordComplete);
+
+    const runState: CollectionRunState = {
+      schema: COLLECTION_RUN_SCHEMA,
+      collection_schema: COLLECTION_SCHEMA,
+      request_id: plan.request_id,
+      run_id: runIdStr,
+      state: runStateName,
+      origin: plan.origin,
+      mode: plan.mode,
+      method: plan.mode === "simulation" ? "simulation" : "live_collection",
+      updated_at: isoUtc(clock.nowMs()),
+    };
+    writeFileAtomic(join(planDir, "run.json"), encodeExactJsonBytes(runState));
+
+    const evidence: CollectionEvidence = {
+      schema: COLLECTION_EVIDENCE_SCHEMA,
+      origin: plan.origin,
+      mode: plan.mode,
+      request_id: plan.request_id,
+      plan_sha256: actualPlanSha,
+      run_id: runIdStr,
+      projections,
+      calls,
+    };
+    writeFileAtomic(join(planDir, "evidence.json"), encodeExactJsonBytes(evidence));
+    writeFileAtomic(join(planDir, "report.json"), new TextEncoder().encode(formatCollectionReportJson(report)));
+    writeFileAtomic(join(planDir, "report.md"), new TextEncoder().encode(formatCollectionReportMd(report)));
+
+    if (recordComplete) {
+      publishCompleteJson(planDir, {
+        origin: plan.origin,
+        mode: plan.mode,
+        request_id: plan.request_id,
+        result: report.result,
+      });
+    }
+
+    return {
+      ok: report.result === "consistent",
+      outcome: report.result,
+      reason,
+      requestId: plan.request_id,
+      runId: runIdStr,
+      postCount,
+      report,
+      calls,
+      recordComplete,
+    };
+  };
+
+  // 5. Exactly ONE POST dispatch (no redirect, no auto-retry).
+  const checks: ReplayCheck[] = [
+    {
+      id: "plan_file",
+      status: "consistent",
+      reason: "ok",
+      sources: [{ file: "plan.json", sha256: actualPlanSha }],
+    },
+    {
+      id: "intent_file",
+      status: "consistent",
+      reason: "ok",
+      sources: [{ file: "intent.json", sha256: intentSha }],
+    },
+  ];
+
+  const dispatchPath = `/repos/${plan.repository}/actions/workflows/${plan.workflow_id.toString(10)}/dispatches`;
+  const dispatchBodyObj = {
+    ref: plan.ref,
+    inputs: {
+      request_id: plan.request_id,
+      plan_sha256: actualPlanSha,
+    },
+  };
+  const dispatchBodyBytes = encodeExactJsonBytes(dispatchBodyObj);
+  const dispatchStartMs = clock.nowMs();
+  const dispatchMonoStart = clock.monotonicMs();
+  postCount += 1;
+  seq += 1;
+  const dispatchRes = await transport.request({
+    method: "POST",
+    url: `https://${GITHUB_API_HOST}${dispatchPath}`,
+    headers: {
+      ...makeApiHeaders(target.api_version),
+      "content-type": "application/json",
+    },
+    body: dispatchBodyBytes,
+    sendCredentials: true,
+  });
+  const dispatchElapsed = Math.max(0, clock.monotonicMs() - dispatchMonoStart);
+
+  if (dispatchRes.timeout) {
+    const dispatchProjBytes = encodeExactJsonBytes({
+      status: null,
+      workflow_run_id: null,
+      request_id: plan.request_id,
+      plan_sha256: actualPlanSha,
+      timed_out: true,
+    });
+    const dSha = writeProjection("dispatch.json", "dispatch_response", dispatchProjBytes);
+    calls.push({
+      seq,
+      phase: "dispatch",
+      method: "POST",
+      host: GITHUB_API_HOST,
+      path: dispatchPath,
+      status: null,
+      timed_out: true,
+      started_at: isoUtc(dispatchStartMs),
+      elapsed_ms: dispatchElapsed,
+      response_file: "attempts/1/dispatch.json",
+      response_sha256: dSha,
+    });
+    checks.push({
+      id: "dispatch_response",
+      status: "incomplete",
+      reason: "dispatch_timeout",
+      sources: [{ file: "attempts/1/dispatch.json", sha256: dSha }],
+    });
+    return finalize(null, checks, "dispatch_timeout", "incomplete");
+  }
+
+  let normalizedDispatch;
+  try {
+    normalizedDispatch = normalizeDispatchResponse(dispatchRes.status, dispatchRes.body);
+  } catch {
+    normalizedDispatch = { status: dispatchRes.status, workflow_run_id: null };
+  }
+  const dispatchProjBytes = encodeExactJsonBytes({
+    status: BigInt(normalizedDispatch.status),
+    workflow_run_id: normalizedDispatch.workflow_run_id,
+    request_id: plan.request_id,
+    plan_sha256: actualPlanSha,
+    timed_out: false,
+  });
+  const dispatchSha = writeProjection("dispatch.json", "dispatch_response", dispatchProjBytes);
+  calls.push({
+    seq,
+    phase: "dispatch",
+    method: "POST",
+    host: GITHUB_API_HOST,
+    path: dispatchPath,
+    status: dispatchRes.status,
+    timed_out: false,
+    started_at: isoUtc(dispatchStartMs),
+    elapsed_ms: dispatchElapsed,
+    response_file: "attempts/1/dispatch.json",
+    response_sha256: dispatchSha,
+  });
+
+  if (dispatchRes.status !== 200 || normalizedDispatch.workflow_run_id === null) {
+    checks.push({
+      id: "dispatch_response",
+      status: "incomplete",
+      reason: dispatchRes.status === 204 ? "dispatch_no_run_id_204" : "dispatch_no_direct_run_id",
+      sources: [{ file: "attempts/1/dispatch.json", sha256: dispatchSha }],
+    });
+    return finalize(null, checks, "dispatch_no_direct_run_id", "incomplete");
+  }
+
+  const runId = normalizedDispatch.workflow_run_id;
+  checks.push({
+    id: "dispatch_response",
+    status: "consistent",
+    reason: "ok",
+    sources: [{ file: "attempts/1/dispatch.json", sha256: dispatchSha }],
+  });
+
+  // 6. Poll GET /runs/{id} until completed or deadline/403/429
+  const runUrl = `https://${GITHUB_API_HOST}/repos/${plan.repository}/actions/runs/${runId.toString(10)}`;
+  let completedRun: ReplayRun | null = null;
+  let completedRunSha: string | null = null;
+  let pollIndex = 0;
+
+  while (true) {
+    if (clock.monotonicMs() - dispatchMonoStart >= deadlineMs) {
+      checks.push({
+        id: "poll_run",
+        status: "incomplete",
+        reason: "poll_deadline_exceeded",
+        sources: [],
+      });
+      return finalize(runId, checks, "poll_deadline_exceeded", "incomplete");
+    }
+    if (pollIndex > 0) {
+      await clock.sleep(pollIntervalMs);
+      if (clock.monotonicMs() - dispatchMonoStart >= deadlineMs) {
+        checks.push({
+          id: "poll_run",
+          status: "incomplete",
+          reason: "poll_deadline_exceeded",
+          sources: [],
+        });
+        return finalize(runId, checks, "poll_deadline_exceeded", "incomplete");
+      }
+    }
+    pollIndex += 1;
+    const pollRes = await doGetRaw(`poll_run_${pollIndex}`, runUrl, true);
+    if (!pollRes.ok) {
+      checks.push({
+        id: "poll_run",
+        status: "incomplete",
+        reason: pollRes.reason,
+        sources: [],
+      });
+      return finalize(runId, checks, pollRes.reason, "incomplete");
+    }
+    if (pollRes.status === 403 || pollRes.status === 429) {
+      checks.push({
+        id: "poll_run",
+        status: "incomplete",
+        reason: `poll_http_${pollRes.status}`,
+        sources: [],
+      });
+      return finalize(runId, checks, `poll_http_${pollRes.status}`, "incomplete");
+    }
+    if (pollRes.status !== 200) {
+      checks.push({
+        id: "poll_run",
+        status: "incomplete",
+        reason: `poll_http_${pollRes.status}`,
+        sources: [],
+      });
+      return finalize(runId, checks, `poll_http_${pollRes.status}`, "incomplete");
+    }
+
+    let run: ReplayRun;
+    try {
+      run = normalizeRunResponse(pollRes.body);
+    } catch {
+      checks.push({
+        id: "poll_run",
+        status: "invalid",
+        reason: "poll_run_invalid",
+        sources: [],
+      });
+      return finalize(runId, checks, "poll_run_invalid", "incomplete");
+    }
+
+    const pollProjBytes = encodeExactJsonBytes(run);
+    const pollFile = `poll-${pollIndex}.json`;
+    const pollSha = writeProjection(pollFile, `poll_run_${pollIndex}`, pollProjBytes);
+    const lastCall = calls[calls.length - 1]!;
+    calls[calls.length - 1] = {
+      ...lastCall,
+      response_file: `attempts/1/${pollFile}`,
+      response_sha256: pollSha,
+    };
+
+    const identityCheck = checkRunIdentity(run, plan, runId, actualPlanSha, false);
+    if (identityCheck.status !== "consistent") {
+      checks.push({
+        id: "poll_run",
+        status: "mismatch",
+        reason: identityCheck.reason,
+        sources: [{ file: `attempts/1/${pollFile}`, sha256: pollSha }],
+      });
+      return finalize(runId, checks, identityCheck.reason, "completed");
+    }
+
+    if (run.status === "completed") {
+      completedRun = run;
+      completedRunSha = pollSha;
+      const finalCheck = checkRunIdentity(run, plan, runId, actualPlanSha, true);
+      checks.push({
+        id: "poll_run",
+        status: finalCheck.status,
+        reason: finalCheck.reason,
+        sources: [{ file: `attempts/1/${pollFile}`, sha256: pollSha }],
+      });
+      if (finalCheck.status !== "consistent") {
+        return finalize(runId, checks, finalCheck.reason, "completed");
+      }
+      break;
+    }
+  }
+
+  // 7. Collect all pages of jobs
+  const jobsBasePath = `/repos/${plan.repository}/actions/runs/${runId.toString(10)}/attempts/1/jobs`;
+  let nextJobsUrl: string | null = `https://${GITHUB_API_HOST}${jobsBasePath}`;
+  const seenJobsUrls = new Set<string>();
+  const allJobs: ReplayJob[] = [];
+  let jobsTotal = 0n;
+  let jobsComplete = true;
+  let jobsPageNum = 0;
+  let jobsErrorReason: string | null = null;
+  const jobsSources: CheckSource[] = [];
+
+  while (nextJobsUrl !== null) {
+    jobsPageNum += 1;
+    if (jobsPageNum > maxPages) {
+      jobsComplete = false;
+      jobsErrorReason = "jobs_max_pages_exceeded";
+      break;
+    }
+    seenJobsUrls.add(nextJobsUrl);
+    const jRes = await doGetRaw(`jobs_page_${jobsPageNum}`, nextJobsUrl, true);
+    if (!jRes.ok || jRes.status !== 200) {
+      jobsComplete = false;
+      jobsErrorReason = !jRes.ok ? jRes.reason : `jobs_http_${jRes.status}`;
+      break;
+    }
+    let jPage;
+    try {
+      jPage = normalizeJobsPageResponse(jRes.body);
+    } catch {
+      jobsComplete = false;
+      jobsErrorReason = "jobs_page_invalid";
+      break;
+    }
+    const jFile = `jobs-page-${jobsPageNum}.json`;
+    const jSha = writeProjection(jFile, `jobs_page_${jobsPageNum}`, encodeExactJsonBytes(jPage));
+    const lastCall = calls[calls.length - 1]!;
+    calls[calls.length - 1] = { ...lastCall, response_file: `attempts/1/${jFile}`, response_sha256: jSha };
+    jobsSources.push({ file: `attempts/1/${jFile}`, sha256: jSha });
+
+    if (jobsPageNum === 1) jobsTotal = jPage.total_count;
+    allJobs.push(...jPage.jobs);
+
+    const linkHeader = getHeaderInsensitive(jRes.headers, "link");
+    const linkRes = parseNextLinkUrl(linkHeader, jobsBasePath, seenJobsUrls);
+    if (!linkRes.ok) {
+      jobsComplete = false;
+      jobsErrorReason = linkRes.reason;
+      break;
+    }
+    nextJobsUrl = linkRes.nextUrl;
+  }
+
+  const isLinkSecurityError = (r: string | null): boolean =>
+    r !== null &&
+    (r === "pagination_cycle_detected" ||
+      r === "invalid_link_page_param" ||
+      r === "duplicate_next_link" ||
+      r === "invalid_next_link_url" ||
+      r.startsWith("foreign_link"));
+
+  if (isLinkSecurityError(jobsErrorReason)) {
+    checks.push({
+      id: "capture_jobs",
+      status: "invalid",
+      reason: jobsErrorReason!,
+      sources: jobsSources,
+    });
+    return finalize(runId, checks, jobsErrorReason!, "incomplete");
+  }
+  checks.push(checkJobsRecords("capture_jobs", allJobs, jobsTotal, jobsComplete, runId, jobsSources));
+
+  // 8. Collect all pages of artifacts
+  const artsBasePath = `/repos/${plan.repository}/actions/runs/${runId.toString(10)}/artifacts`;
+  let nextArtsUrl: string | null = `https://${GITHUB_API_HOST}${artsBasePath}`;
+  const seenArtsUrls = new Set<string>();
+  const allArtifacts: RestArtifact[] = [];
+  let artsTotal = 0n;
+  let artsComplete = true;
+  let artsPageNum = 0;
+  let artsErrorReason: string | null = null;
+  const artsSources: CheckSource[] = [];
+
+  while (nextArtsUrl !== null) {
+    artsPageNum += 1;
+    if (artsPageNum > maxPages) {
+      artsComplete = false;
+      artsErrorReason = "artifacts_max_pages_exceeded";
+      break;
+    }
+    seenArtsUrls.add(nextArtsUrl);
+    const aRes = await doGetRaw(`artifacts_page_${artsPageNum}`, nextArtsUrl, true);
+    if (!aRes.ok || aRes.status !== 200) {
+      artsComplete = false;
+      artsErrorReason = !aRes.ok ? aRes.reason : `artifacts_http_${aRes.status}`;
+      break;
+    }
+    let aPage;
+    try {
+      aPage = normalizeArtifactsPageResponse(aRes.body);
+    } catch {
+      artsComplete = false;
+      artsErrorReason = "artifacts_page_invalid";
+      break;
+    }
+    const aFile = `artifacts-page-${artsPageNum}.json`;
+    const aSha = writeProjection(aFile, `artifacts_page_${artsPageNum}`, encodeExactJsonBytes(aPage));
+    const lastCall = calls[calls.length - 1]!;
+    calls[calls.length - 1] = { ...lastCall, response_file: `attempts/1/${aFile}`, response_sha256: aSha };
+    artsSources.push({ file: `attempts/1/${aFile}`, sha256: aSha });
+
+    if (artsPageNum === 1) artsTotal = aPage.total_count;
+    allArtifacts.push(...aPage.artifacts);
+
+    const linkHeader = getHeaderInsensitive(aRes.headers, "link");
+    const linkRes = parseNextLinkUrl(linkHeader, artsBasePath, seenArtsUrls);
+    if (!linkRes.ok) {
+      artsComplete = false;
+      artsErrorReason = linkRes.reason;
+      break;
+    }
+    nextArtsUrl = linkRes.nextUrl;
+  }
+
+  if (isLinkSecurityError(artsErrorReason)) {
+    checks.push({
+      id: "capture_artifacts",
+      status: "invalid",
+      reason: artsErrorReason!,
+      sources: artsSources,
+    });
+    return finalize(runId, checks, artsErrorReason!, "incomplete");
+  }
+
+  // Verify workflow_run.repository_id and head_sha on present REST artifacts
+  let restBindingMismatch: string | null = null;
+  for (const art of allArtifacts) {
+    if (art.repository_id !== plan.repository_id) {
+      restBindingMismatch = "artifact_repository_id_mismatch";
+      break;
+    }
+    if (art.head_sha !== plan.head_sha) {
+      restBindingMismatch = "artifact_head_sha_mismatch";
+      break;
+    }
+  }
+
+  const artCheckRes = checkArtifactsRecords(
+    "capture_artifacts",
+    allArtifacts.map(toReplayArtifact),
+    artsTotal,
+    artsComplete,
+    runId,
+    artsSources,
+  );
+  if (restBindingMismatch !== null) {
+    checks.push({
+      id: "capture_artifacts",
+      status: "mismatch",
+      reason: restBindingMismatch,
+      sources: artsSources,
+    });
+  } else {
+    checks.push(artCheckRes.check);
+  }
+
+  // Map full RestArtifact by role for downloading
+  const restByRole: Partial<Record<ArtifactRole, RestArtifact>> = {};
+  if (artCheckRes.matched !== null) {
+    for (const art of allArtifacts) {
+      if (art.id === artCheckRes.matched.byRole.build?.id) restByRole.build = art;
+      if (art.id === artCheckRes.matched.byRole.raw?.id) restByRole.raw = art;
+    }
+  }
+
+  // 9. Download available non-expired artifacts (one 302 allowed to approved storage host without credentials)
+  const rolesOrdered: readonly ArtifactRole[] = ["build", "raw"];
+  const downloadedZips = new Map<ArtifactRole, { bytes: Uint8Array; relPath: string; sha256: string }>();
+  let digestProblem: ReplayCheck | null = null;
+  const recordDigestProblem = (check: ReplayCheck): void => {
+    if (digestProblem === null || statusPriority(check.status as ReplayStatus) > statusPriority(digestProblem.status as ReplayStatus)) {
+      digestProblem = check;
+    }
+  };
+
+  for (const role of rolesOrdered) {
+    const art = restByRole[role];
+    if (art === undefined) {
+      recordDigestProblem({
+        id: "archive_digests",
+        status: "incomplete",
+        reason: "artifact_record_missing",
+        sources: artsSources,
+      });
+      continue;
+    }
+    if (art.expired) {
+      recordDigestProblem({
+        id: "archive_digests",
+        status: "incomplete",
+        reason: "artifact_expired",
+        sources: artsSources,
+      });
+      continue;
+    }
+    if (art.digest === null) {
+      recordDigestProblem({
+        id: "archive_digests",
+        status: "incomplete",
+        reason: "artifact_digest_missing",
+        sources: artsSources,
+      });
+      continue;
+    }
+    if (art.repository_id !== plan.repository_id || art.head_sha !== plan.head_sha || art.run_id !== runId) {
+      recordDigestProblem({
+        id: "archive_digests",
+        status: "mismatch",
+        reason: "artifact_binding_mismatch_no_download",
+        sources: artsSources,
+      });
+      continue;
+    }
+
+    const dlUrl = `https://${GITHUB_API_HOST}/repos/${plan.repository}/actions/artifacts/${art.id.toString(10)}/zip`;
+    const firstRes = await doGetRaw(`download_${role}_init`, dlUrl, true);
+    if (!firstRes.ok) {
+      recordDigestProblem({ id: "archive_digests", status: "incomplete", reason: firstRes.reason, sources: artsSources });
+      continue;
+    }
+    let zipBody: Uint8Array;
+    if (firstRes.status === 302) {
+      const location = getHeaderInsensitive(firstRes.headers, "location");
+      const validated = validateRedirectUrl(location, target.allowed_storage_hosts, plan.mode);
+      if (!validated.ok) {
+        recordDigestProblem({
+          id: "archive_digests",
+          status: "invalid",
+          reason: validated.reason,
+          sources: artsSources,
+        });
+        continue;
+      }
+      // Follow redirect WITHOUT Authorization, Cookie, or GitHub headers!
+      const secondRes = await doGetRaw(`download_${role}_blob`, validated.url.toString(), false);
+      if (!secondRes.ok) {
+        recordDigestProblem({ id: "archive_digests", status: "incomplete", reason: secondRes.reason, sources: artsSources });
+        continue;
+      }
+      if (secondRes.status === 301 || secondRes.status === 302 || secondRes.status === 303 || secondRes.status === 307 || secondRes.status === 308) {
+        recordDigestProblem({
+          id: "archive_digests",
+          status: "invalid",
+          reason: "second_redirect_forbidden",
+          sources: artsSources,
+        });
+        continue;
+      }
+      if (secondRes.status !== 200) {
+        recordDigestProblem({
+          id: "archive_digests",
+          status: "incomplete",
+          reason: `download_http_${secondRes.status}`,
+          sources: artsSources,
+        });
+        continue;
+      }
+      zipBody = secondRes.body;
+    } else if (firstRes.status === 200) {
+      zipBody = firstRes.body;
+    } else {
+      recordDigestProblem({
+        id: "archive_digests",
+        status: "incomplete",
+        reason: `download_http_${firstRes.status}`,
+        sources: artsSources,
+      });
+      continue;
+    }
+
+    if (zipBody.byteLength > MAX_ZIP_BYTES) {
+      recordDigestProblem({
+        id: "archive_digests",
+        status: "invalid",
+        reason: "archive_size_exceeded",
+        sources: artsSources,
+      });
+      continue;
+    }
+
+    const relZip = `archives/${art.id.toString(10)}.zip`;
+    const actualZipSha = writeProjection(relZip, `archive_${role}`, zipBody, "raw_zip_stream");
+    downloadedZips.set(role, { bytes: zipBody, relPath: `attempts/1/${relZip}`, sha256: actualZipSha });
+    const lastCall = calls[calls.length - 1]!;
+    calls[calls.length - 1] = {
+      ...lastCall,
+      response_file: `attempts/1/${relZip}`,
+      response_sha256: actualZipSha,
+    };
+
+    if (`sha256:${actualZipSha}` !== art.digest) {
+      recordDigestProblem({
+        id: "archive_digests",
+        status: "mismatch",
+        reason: "archive_digest_mismatch",
+        sources: [
+          ...artsSources,
+          { file: `attempts/1/${relZip}`, sha256: actualZipSha },
+        ],
+      });
+    }
+  }
+
+  if (digestProblem !== null) {
+    checks.push(digestProblem);
+    checks.push(skipped("archive_contents", "archive_digests_not_consistent"));
+  } else {
+    checks.push({
+      id: "archive_digests",
+      status: "consistent",
+      reason: "ok",
+      sources: [
+        ...artsSources,
+        { file: downloadedZips.get("build")!.relPath, sha256: downloadedZips.get("build")!.sha256 },
+        { file: downloadedZips.get("raw")!.relPath, sha256: downloadedZips.get("raw")!.sha256 },
+      ],
+    });
+
+    // Only inspect ZIP contents when BOTH digests match AND capture_artifacts is consistent.
+    const artCheck = checks.find((c) => c.id === "capture_artifacts");
+    if (artCheck === undefined || artCheck.status !== "consistent") {
+      checks.push(skipped("archive_contents", "artifacts_not_consistent"));
+    } else {
+      const expectedByRole = new Map<ArtifactRole, ExpectedArtifact>();
+      for (const exp of plan.expected) expectedByRole.set(exp.role, exp);
+      const contentSources: CheckSource[] = [];
+      let contentProblem: ReplayCheck | null = null;
+      const recordContentProblem = (check: ReplayCheck): void => {
+        if (contentProblem === null || statusPriority(check.status as ReplayStatus) > statusPriority(contentProblem.status as ReplayStatus)) {
+          contentProblem = check;
+        }
+      };
+      const limits = { maxEntries: 1, maxEntryBytes: MAX_ENTRY_BYTES, maxTotalBytes: MAX_ENTRY_BYTES };
+
+      for (const role of rolesOrdered) {
+        const zipInfo = downloadedZips.get(role)!;
+        const expected = expectedByRole.get(role)!;
+        let extracted;
+        try {
+          extracted = extractZipBuffer(zipInfo.bytes, limits);
+        } catch (err) {
+          const code = err instanceof ZipExtractError ? err.code : "zip_extract_failed";
+          recordContentProblem({
+            id: "archive_contents",
+            status: "invalid",
+            reason: code,
+            sources: [{ file: zipInfo.relPath, sha256: zipInfo.sha256 }],
+          });
+          continue;
+        }
+        if (extracted.entries.length !== 1) {
+          recordContentProblem({
+            id: "archive_contents",
+            status: "invalid",
+            reason: "archive_entry_count_invalid",
+            sources: [{ file: zipInfo.relPath, sha256: zipInfo.sha256 }],
+          });
+          continue;
+        }
+        const entry = extracted.entries[0]!;
+        const entrySha = sha256Hex(entry.bytes);
+        if (entry.path !== expected.path) {
+          recordContentProblem({
+            id: "archive_contents",
+            status: "mismatch",
+            reason: "archive_entry_path_mismatch",
+            sources: [{ file: zipInfo.relPath, entry: entry.path, sha256: entrySha }],
+          });
+          continue;
+        }
+        if (BigInt(entry.bytes.byteLength) !== expected.size) {
+          recordContentProblem({
+            id: "archive_contents",
+            status: "mismatch",
+            reason: "archive_entry_size_mismatch",
+            sources: [{ file: zipInfo.relPath, entry: entry.path, sha256: entrySha }],
+          });
+          continue;
+        }
+        if (entrySha !== expected.sha256) {
+          recordContentProblem({
+            id: "archive_contents",
+            status: "mismatch",
+            reason: "archive_entry_digest_mismatch",
+            sources: [{ file: zipInfo.relPath, entry: entry.path, sha256: entrySha }],
+          });
+          continue;
+        }
+        contentSources.push({ file: zipInfo.relPath, entry: entry.path, sha256: entrySha });
+      }
+      checks.push(
+        contentProblem ?? {
+          id: "archive_contents",
+          status: "consistent",
+          reason: "ok",
+          sources: contentSources,
+        },
+      );
+    }
+  }
+
+  // 10. Final GET /runs/{id} after downloads
+  const finalRes = await doGetRaw("final_run", runUrl, true);
+  if (!finalRes.ok || finalRes.status !== 200) {
+    checks.push({
+      id: "final_run",
+      status: "incomplete",
+      reason: !finalRes.ok ? finalRes.reason : `final_run_http_${finalRes.status}`,
+      sources: [],
+    });
+  } else {
+    try {
+      const finalRun = normalizeRunResponse(finalRes.body);
+      const finalSha = writeProjection("final-run.json", "final_run", encodeExactJsonBytes(finalRun));
+      const lastCall = calls[calls.length - 1]!;
+      calls[calls.length - 1] = { ...lastCall, response_file: "attempts/1/final-run.json", response_sha256: finalSha };
+      if (completedRun !== null && completedRunSha !== null && runsEqual(completedRun, finalRun)) {
+        checks.push({
+          id: "final_run",
+          status: "consistent",
+          reason: "ok",
+          sources: [{ file: "attempts/1/final-run.json", sha256: finalSha }],
+        });
+      } else {
+        checks.push({
+          id: "final_run",
+          status: "mismatch",
+          reason: "final_run_changed",
+          sources: [{ file: "attempts/1/final-run.json", sha256: finalSha }],
+        });
+      }
+    } catch {
+      checks.push({
+        id: "final_run",
+        status: "invalid",
+        reason: "final_run_invalid",
+        sources: [],
+      });
+    }
+  }
+
+  const finalResult = aggregateStatus(checks);
+  return finalize(
+    runId,
+    checks,
+    finalResult === "consistent" ? "ok" : finalResult,
+    finalResult === "incomplete" ? "incomplete" : "completed",
+  );
+}

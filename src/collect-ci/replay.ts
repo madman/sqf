@@ -28,6 +28,7 @@ import {
   CollectDecodeError,
   decodeArtifactsProjection,
   decodeCompleteBytes,
+  decodeDownloadRejectionBytes,
   decodeEvidenceBytes,
   decodeIntentBytes,
   decodeJobsProjection,
@@ -809,6 +810,62 @@ export function replayCollectionPackage(dirPath: string): CollectionReport {
       const relZip = `attempts/1/archives/${art.id.toString(10)}.zip`;
       const zRead = readSafeRegularFile(join(dirPath, relZip), MAX_ZIP_BYTES, relZip);
       if (!zRead.ok) {
+        // B13.88 #3: Verify optional sanitized redirect rejection projection when ZIP is absent.
+        if (zRead.kind === "missing") {
+          const relReject = `attempts/1/archives/${art.id.toString(10)}-rejected.json`;
+          const rRead = readSafeRegularFile(join(dirPath, relReject), MAX_JSON_BYTES, relReject);
+          if (rRead.ok) {
+            try {
+              const rej = decodeDownloadRejectionBytes(rRead.bytes);
+              const rejSha = sha256Hex(rRead.bytes);
+              const projId = `download_rejection_${role}`;
+              const projMatch = evidence?.projections.find(
+                (p) => p.id === projId && p.source === relReject && p.sha256 === rejSha,
+              );
+              const callMatch = evidence?.calls.find(
+                (c) =>
+                  c.phase === rej.phase &&
+                  c.method === "GET" &&
+                  c.status === rej.http_status &&
+                  c.response_file === relReject &&
+                  c.response_sha256 === rejSha,
+              );
+              const initCallOk =
+                rej.phase !== `download_${role}_blob` ||
+                evidence?.calls.some(
+                  (c) =>
+                    c.phase === `download_${role}_init` &&
+                    c.method === "GET" &&
+                    c.status === 302 &&
+                    callMatch !== undefined &&
+                    c.seq < callMatch.seq,
+                ) === true;
+              if (
+                rej.role === role &&
+                rej.artifact_id === art.id.toString(10) &&
+                projMatch !== undefined &&
+                callMatch !== undefined &&
+                initCallOk
+              ) {
+                recordDigest({
+                  id: "archive_digests",
+                  status: "invalid",
+                  reason: rej.reason,
+                  sources: [...aSources, { file: relReject, sha256: rejSha }],
+                });
+                continue;
+              }
+            } catch {
+              recordDigest({
+                id: "archive_digests",
+                status: "invalid",
+                reason: "download_rejection_invalid",
+                sources: [{ file: relReject }],
+              });
+              continue;
+            }
+          }
+        }
         recordDigest({
           id: "archive_digests",
           status: zRead.kind === "missing" ? "incomplete" : "invalid",

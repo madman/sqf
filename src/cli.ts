@@ -34,6 +34,11 @@ import { ReconcileDecodeError, decodeReconcileInputBytes } from "./reconcile/dec
 import { reconcile } from "./reconcile/reconcile.js";
 import { formatReconcileReportJson } from "./reconcile/report.js";
 import { formatPlanCliResultJson, runCollectCiPlan } from "./collect-ci/cli-plan.js";
+import {
+  formatRunCliResultJson,
+  parseCollectCiRunArgs,
+  runCollectCiRun,
+} from "./collect-ci/cli-run.js";
 import { isCollectionPackageDir, replayCollectionPackage } from "./collect-ci/replay.js";
 import { formatCollectionReportJson } from "./collect-ci/report.js";
 import { replayCiPackage } from "./replay-ci/replay.js";
@@ -434,30 +439,60 @@ async function runReplayCi(args: readonly string[]): Promise<number> {
 }
 
 async function runCollectCi(args: readonly string[]): Promise<number> {
-  if (args.length !== 2 || args[1] !== "plan") {
-    writeStderr("usage: sqf collect-ci plan");
-    return 2;
+  if (args.length === 2 && args[1] === "plan") {
+    let result;
+    try {
+      result = await runCollectCiPlan({
+        worktreeRoot: process.cwd(),
+        env: process.env,
+      });
+    } catch {
+      writeStderr("internal collect-ci error");
+      return 1;
+    }
+
+    try {
+      await writeStdoutAll(formatPlanCliResultJson(result));
+    } catch {
+      writeStderr("cannot write output");
+      return 1;
+    }
+
+    return result.ok ? 0 : 1;
   }
 
-  let result;
-  try {
-    result = await runCollectCiPlan({
-      worktreeRoot: process.cwd(),
-      env: process.env,
-    });
-  } catch {
-    writeStderr("internal collect-ci error");
-    return 1;
+  if (args[1] === "run") {
+    const parsed = parseCollectCiRunArgs(args);
+    if (parsed === null) {
+      writeStderr("usage: sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256");
+      return 2;
+    }
+
+    let result;
+    try {
+      result = await runCollectCiRun({
+        worktreeRoot: process.cwd(),
+        requestId: parsed.requestId,
+        approvedPlanSha256: parsed.approvedPlanSha256,
+        env: process.env,
+      });
+    } catch {
+      writeStderr("internal collect-ci error");
+      return 1;
+    }
+
+    try {
+      await writeStdoutAll(formatRunCliResultJson(result));
+    } catch {
+      writeStderr("cannot write output");
+      return 3;
+    }
+
+    return result.exit_code;
   }
 
-  try {
-    await writeStdoutAll(formatPlanCliResultJson(result));
-  } catch {
-    writeStderr("cannot write output");
-    return 1;
-  }
-
-  return result.ok ? 0 : 1;
+  writeStderr("usage: sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256");
+  return 2;
 }
 
 async function main(): Promise<number> {
@@ -486,7 +521,7 @@ async function main(): Promise<number> {
     filePath.length === 0
   ) {
     writeStderr(
-      "usage: sqf <demo|reconcile|route> FILE | sqf import-ci --control CONTROL.json --case CASE.json | sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR | sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report REPORT.json --evidence DIR | sqf replay-ci DIR | sqf collect-ci plan",
+      "usage: sqf <demo|reconcile|route> FILE | sqf import-ci --control CONTROL.json --case CASE.json | sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR | sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report REPORT.json --evidence DIR | sqf replay-ci DIR | sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256",
     );
     return 2;
   }

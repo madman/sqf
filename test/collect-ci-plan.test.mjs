@@ -335,7 +335,7 @@ test("Contents Accept header: JSON wrapper stops planCiCollection; executeCiColl
 
     const execRes = await executeCiCollection({
       worktreeRoot: workDir,
-      target: TEST_TARGET,
+      target: { ...TEST_TARGET, allowed_storage_hosts: ["storage.invalid"] },
       planDir: join(workDir, ".sqf", "runs", FIXED_UUID),
       approvedPlanSha256: created.plan_sha256,
       transport: execTransport,
@@ -665,7 +665,7 @@ test("negative cases: missing token, 302, 401/403/429, timeout, oversized stream
   }
 });
 
-test("CLI: collect-ci rejects missing token, run subcommand, and token in args", () => {
+test("CLI: collect-ci rejects missing token, bare run subcommand, and token in args", () => {
   const workDir = makeTempDir();
   try {
     // Missing token
@@ -681,7 +681,7 @@ test("CLI: collect-ci rejects missing token, run subcommand, and token in args",
     assert.equal(parsed.post_count, 0);
     assert.equal(parsed.get_count, 0);
 
-    // `collect-ci run` is not exposed
+    // Bare `collect-ci run` without REQUEST_ID --approve PLAN_SHA256 is rejected
     const runCmd = spawnSync(process.execPath, [CLI, "collect-ci", "run"], {
       cwd: workDir,
       env: { PATH: process.env.PATH ?? "" },

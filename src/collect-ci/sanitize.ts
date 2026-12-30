@@ -2,6 +2,7 @@ import { JsonParseError, parseStrictJsonBytes, type JsonObject, type JsonValue }
 import type { ExpectedArtifact, ReplayJob, ReplayRun } from "../replay-ci/types.js";
 import {
   GITHUB_API_HOST,
+  GITHUB_JSON_ACCEPT,
   INT64_MAX,
   MAX_ENTRY_BYTES,
   PLAN_LIVE_PROFILE,
@@ -178,6 +179,16 @@ export function stringifyExactJson(value: unknown): string {
 
 export function encodeExactJsonBytes(value: unknown): Uint8Array {
   return new TextEncoder().encode(`${stringifyExactJson(value)}\n`);
+}
+
+export function makeGitHubApiHeaders(
+  apiVersion: string,
+  accept: string = GITHUB_JSON_ACCEPT,
+): Readonly<Record<string, string>> {
+  return {
+    accept,
+    "x-github-api-version": apiVersion,
+  };
 }
 
 export function normalizeUserResponse(bytes: Uint8Array): { readonly id: bigint } {

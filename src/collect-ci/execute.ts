@@ -30,6 +30,7 @@ import {
   encodeExactJsonBytes,
   getHeaderInsensitive,
   isSha256Hex,
+  makeGitHubApiHeaders,
   normalizeArtifactsPageResponse,
   normalizeDispatchResponse,
   normalizeJobsPageResponse,
@@ -59,6 +60,8 @@ import {
   DEFAULT_MAX_PAGES,
   DEFAULT_POLL_INTERVAL_MS,
   GITHUB_API_HOST,
+  GITHUB_JSON_ACCEPT,
+  GITHUB_RAW_ACCEPT,
   MAX_ENTRY_BYTES,
   MAX_ZIP_BYTES,
   type CollectionEvidence,
@@ -77,13 +80,6 @@ import {
 
 function isoUtc(ms: number): string {
   return new Date(ms).toISOString();
-}
-
-function makeApiHeaders(apiVersion: string): Readonly<Record<string, string>> {
-  return {
-    accept: "application/vnd.github+json",
-    "x-github-api-version": apiVersion,
-  };
 }
 
 function makeReport(
@@ -234,6 +230,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     phase: string,
     urlStr: string,
     sendCredentials: boolean,
+    accept: string = GITHUB_JSON_ACCEPT,
   ): Promise<
     | { ok: true; status: number; headers: Readonly<Record<string, string>>; body: Uint8Array; parsedUrl: URL }
     | { ok: false; status: number | null; timedOut: boolean; reason: string; parsedUrl: URL }
@@ -245,7 +242,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     const res = await transport.request({
       method: "GET",
       url: urlStr,
-      headers: sendCredentials ? makeApiHeaders(target.api_version) : {},
+      headers: sendCredentials ? makeGitHubApiHeaders(target.api_version, accept) : {},
       sendCredentials,
     });
     const elapsed = Math.max(0, clock.monotonicMs() - monoStart);
@@ -324,6 +321,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     "preflight_workflow_yaml",
     `https://${GITHUB_API_HOST}/repos/${plan.repository}/contents/${plan.path}?ref=${plan.head_sha}`,
     true,
+    GITHUB_RAW_ACCEPT,
   );
   if (!yamlRes.ok || yamlRes.status !== 200) return stopBeforePost("preflight_workflow_yaml_failed");
   if (sha256Hex(yamlRes.body) !== plan.workflow_sha256 || sha256Hex(yamlRes.body) !== target.workflow_sha256) {
@@ -484,7 +482,7 @@ export async function executeCiCollection(opts: ExecuteCiOptions): Promise<Execu
     method: "POST",
     url: `https://${GITHUB_API_HOST}${dispatchPath}`,
     headers: {
-      ...makeApiHeaders(target.api_version),
+      ...makeGitHubApiHeaders(target.api_version),
       "content-type": "application/json",
     },
     body: dispatchBodyBytes,

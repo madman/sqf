@@ -12,11 +12,14 @@ export const COLLECTION_SUBJECT_SCHEMA = "sqf-ci-subject/1";
 
 export const GITHUB_API_HOST = "api.github.com";
 export const GITHUB_API_VERSION = "2026-03-10";
+export const GITHUB_JSON_ACCEPT = "application/vnd.github+json";
+export const GITHUB_RAW_ACCEPT = "application/vnd.github.raw+json";
 
 export const DEFAULT_PLAN_TTL_MS = 30 * 60 * 1000;
 export const DEFAULT_POLL_INTERVAL_MS = 5 * 1000;
 export const DEFAULT_DEADLINE_MS = 30 * 60 * 1000;
 export const DEFAULT_MAX_PAGES = 10;
+export const DEFAULT_HTTP_TIMEOUT_MS = 15 * 1000;
 
 export const MAX_JSON_BYTES = 1024 * 1024; // 1 MiB
 export const MAX_ZIP_BYTES = 64 * 1024; // 64 KiB

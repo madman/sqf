@@ -827,24 +827,232 @@ test("B13.109: replay recognizes pilot schema marker sqf-b13.105-supplement/1", 
     });
     assert.equal(res.ok, true);
 
-    const obsObj = JSON.parse(readFileSync(join(ctx.supplementDir, "observation.json"), "utf8"));
-    obsObj.schema = PILOT_SUPPLEMENT_SCHEMA;
-    const obsBytes = Buffer.from(JSON.stringify(obsObj) + "\n", "utf8");
-    writeFileSync(join(ctx.supplementDir, "observation.json"), obsBytes);
+    const read = (k) => readFileSync(join(ctx.supplementDir, k));
+    const put = (k, v) => writeFileSync(join(ctx.supplementDir, k), encodeExactJsonBytes(v));
 
-    const compObj = JSON.parse(readFileSync(join(ctx.supplementDir, "complete.json"), "utf8"));
-    compObj.schema = PILOT_SUPPLEMENT_SCHEMA;
-    const entry = compObj.files.find((f) => f.path === "observation.json");
-    entry.size = obsBytes.byteLength;
-    entry.sha256 = sha256(obsBytes);
-    writeFileSync(join(ctx.supplementDir, "complete.json"), Buffer.from(JSON.stringify(compObj) + "\n", "utf8"));
+    // Rewrite observation.json & complete.json into the exact historical B13.106 pilot layout.
+    const calls = ["run", "jobs", "artifacts", "build_redirect", "build_blob", "raw_redirect", "raw_blob", "final_run"]
+      .map((phase, i) => ({
+        phase,
+        started_at: new Date(1700000000000 + i * 1000).toISOString(),
+        status: phase.endsWith("redirect") ? 302 : 200,
+      }));
+    const base = {
+      request_id: res.request_id,
+      run_id: res.run_id,
+      plan_sha256: res.plan_sha256,
+      source_complete_sha256: res.source_complete_sha256,
+    };
+    put("observation.json", {
+      ...base,
+      method: "later_get_only",
+      history_gap: true,
+      calls,
+      finished_at: new Date(1700000008000).toISOString(),
+    });
+    const dataFiles = ["run.json", "jobs.json", "artifacts.json", "build.zip", "raw.zip", "final.json", "observation.json"];
+    put("complete.json", {
+      schema: PILOT_SUPPLEMENT_SCHEMA,
+      ...base,
+      files: dataFiles.map((name) => ({ name, size: read(name).length, sha256: sha256(read(name)) })),
+    });
+    const pilotCompleteSha = sha256(read("complete.json"));
 
     const report = replayRecoverySupplement(ctx.supplementDir, RECOVERY_RUN_TARGET, ctx.expected);
     assert.equal(report.result, "consistent");
     assert.equal(report.supplement_schema, PILOT_SUPPLEMENT_SCHEMA);
+    assert.equal(report.supplement_sha256, pilotCompleteSha);
     assert.equal(report.verified_zips, 2);
     assert.equal(report.get_count, 0);
     assert.equal(report.post_count, 0);
+    assert.equal(report.original_result, "incomplete");
+    assert.equal(report.history_gap, true);
+    assert.equal(report.job_upload_binding, "unverified");
+    assert.equal(report.independent_witness, false);
+    assert.equal(report.trusted_time, false);
+    assert.equal(report.decision, null);
+  } finally {
+    rmSync(ctx.worktree, { recursive: true, force: true });
+  }
+});
+
+test("B13.110 #1: CLI dist/cli.js replays both new and pilot B13.106 formats offline", async () => {
+  const buildBytes = Buffer.from("a".repeat(Number(B13_74_EXPECTED[0].size)), "utf8");
+  const rawBytes = Buffer.from("b".repeat(Number(B13_74_EXPECTED[1].size)), "utf8");
+  const expected = [
+    { role: "build", path: "build.json", size: BigInt(buildBytes.byteLength), sha256: sha256(buildBytes) },
+    { role: "raw", path: "rows.txt", size: BigInt(rawBytes.byteLength), sha256: sha256(rawBytes) },
+  ];
+  const ctx = createSyntheticQueuedSource({ expected });
+  try {
+    // Re-hash test: verify with matching B13_74_EXPECTED? Keep custom content and verify CLI rejects mismatched expected cleanly.
+    const { fetchImpl } = makeMockFetch(ctx, {
+      buildHost: HOST_SA6,
+      rawHost: HOST_SA12,
+      buildZip: makeZipBuffer([{ name: "build.json", data: buildBytes }]),
+      rawZip: makeZipBuffer([{ name: "rows.txt", data: rawBytes }]),
+    });
+    const res = await runCollectCiRecover({
+      worktreeRoot: ctx.worktree,
+      requestId: TEST_REQUEST_ID,
+      sourceCompleteSha256: ctx.sourceCompleteSha256,
+      env: { SQF_GITHUB_TOKEN: SECRET_TOKEN },
+      expected,
+      fetchImpl,
+    });
+    assert.equal(res.ok, true);
+
+    const read = (k) => readFileSync(join(ctx.supplementDir, k));
+    const put = (k, v) => writeFileSync(join(ctx.supplementDir, k), encodeExactJsonBytes(v));
+    const blocker = "data:text/javascript," + encodeURIComponent("globalThis.fetch = () => { throw new Error('NETWORK_FORBIDDEN'); };");
+
+    // Test contradictory result on new format via CLI: invalid, incomplete, mismatch.
+    const origComplete = JSON.parse(read("complete.json").toString("utf8"));
+    for (const badResult of ["invalid", "incomplete", "mismatch"]) {
+      put("complete.json", { ...origComplete, result: badResult });
+      const badCli = spawnSync(process.execPath, ["--import", blocker, CLI, "replay-ci", ctx.supplementDir], {
+        env: { PATH: process.env.PATH ?? "" },
+        encoding: "utf8",
+      });
+      assert.notEqual(badCli.status, 0, `expected non-zero exit for result=${badResult}`);
+      const badReport = JSON.parse(badCli.stdout);
+      assert.equal(badReport.result, "mismatch");
+      assert.equal(badReport.checks.find((c) => c.id === "complete_manifest")?.reason, "manifest_result_mismatch");
+      assert.equal(badReport.verified_zips, 0);
+      assert.equal(badReport.get_count, 0);
+      assert.equal(badReport.post_count, 0);
+    }
+
+    // Restore valid new manifest and verify pilot format via CLI (reaches archive_build mismatch only if expected differs from B13_74_EXPECTED, never complete_manifest_invalid!).
+    const calls = ["run", "jobs", "artifacts", "build_redirect", "build_blob", "raw_redirect", "raw_blob", "final_run"]
+      .map((phase, i) => ({
+        phase,
+        started_at: new Date(1700000000000 + i * 1000).toISOString(),
+        status: phase.endsWith("redirect") ? 302 : 200,
+      }));
+    const base = {
+      request_id: res.request_id,
+      run_id: res.run_id,
+      plan_sha256: res.plan_sha256,
+      source_complete_sha256: res.source_complete_sha256,
+    };
+    put("observation.json", {
+      ...base,
+      method: "later_get_only",
+      history_gap: true,
+      calls,
+      finished_at: new Date(1700000008000).toISOString(),
+    });
+    const dataFiles = ["run.json", "jobs.json", "artifacts.json", "build.zip", "raw.zip", "final.json", "observation.json"];
+    put("complete.json", {
+      schema: PILOT_SUPPLEMENT_SCHEMA,
+      ...base,
+      files: dataFiles.map((name) => ({ name, size: read(name).length, sha256: sha256(read(name)) })),
+    });
+    const pilotCli = spawnSync(process.execPath, ["--import", blocker, CLI, "replay-ci", ctx.supplementDir], {
+      env: { PATH: process.env.PATH ?? "" },
+      encoding: "utf8",
+    });
+    const pilotReport = JSON.parse(pilotCli.stdout);
+    assert.equal(pilotReport.supplement_schema, PILOT_SUPPLEMENT_SCHEMA);
+    assert.equal(pilotReport.supplement_sha256, sha256(read("complete.json")));
+    assert.equal(pilotReport.checks.find((c) => c.id === "complete_manifest")?.status, "consistent");
+    assert.equal(pilotReport.get_count, 0);
+    assert.equal(pilotReport.post_count, 0);
+  } finally {
+    rmSync(ctx.worktree, { recursive: true, force: true });
+  }
+});
+
+test("B13.110 #3: extra fields in REST responses are stripped before saving projections", async () => {
+  const ctx = createSyntheticQueuedSource();
+  try {
+    const { fetchImpl: baseFetch } = makeMockFetch(ctx, { buildHost: HOST_SA6, rawHost: HOST_SA12 });
+    const CANARY = "SYNTHETIC_EXTRA_URL_SIG_B13110";
+    const fetchImpl = async (url, init) => {
+      const resp = await baseFetch(url, init);
+      const parsed = new URL(String(url));
+      if (parsed.hostname === GITHUB_API_HOST && parsed.pathname.endsWith(`/runs/${TEST_RUN_ID.toString(10)}`)) {
+        const text = (await resp.text()).trim();
+        const injected = text.slice(0, -1) + `,"extra_url":"https://example.invalid/signed?sig=${CANARY}"}`;
+        return new Response(injected, { status: 200 });
+      }
+      return resp;
+    };
+
+    const res = await runCollectCiRecover({
+      worktreeRoot: ctx.worktree,
+      requestId: TEST_REQUEST_ID,
+      sourceCompleteSha256: ctx.sourceCompleteSha256,
+      env: { SQF_GITHUB_TOKEN: SECRET_TOKEN },
+      expected: ctx.expected,
+      fetchImpl,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(JSON.stringify(res).includes(CANARY), false);
+    assertNoSecretsInTree(ctx.supplementDir, [CANARY, SECRET_TOKEN, SECRET_SAS]);
+  } finally {
+    rmSync(ctx.worktree, { recursive: true, force: true });
+  }
+});
+
+test("B13.110 #4: corrupted second ZIP causes zero extractions in recover and replay", async () => {
+  const ctx = createSyntheticQueuedSource();
+  try {
+    const { fetchImpl } = makeMockFetch(ctx, {
+      buildHost: HOST_SA6,
+      rawHost: HOST_SA12,
+      rawDigestOverride: "0".repeat(64),
+    });
+    let extractCalls = 0;
+    const countingExtract = () => {
+      extractCalls += 1;
+      throw new Error("should not extract when second archive metadata is invalid");
+    };
+
+    const res = await runCollectCiRecover({
+      worktreeRoot: ctx.worktree,
+      requestId: TEST_REQUEST_ID,
+      sourceCompleteSha256: ctx.sourceCompleteSha256,
+      env: { SQF_GITHUB_TOKEN: SECRET_TOKEN },
+      expected: ctx.expected,
+      fetchImpl,
+      extractZipImpl: countingExtract,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "zip_digest_mismatch");
+    assert.equal(extractCalls, 0);
+    assert.equal(existsSync(ctx.supplementDir), false);
+
+    // Also verify replay does zero extractions when second ZIP on disk is tampered (with recomputed manifest).
+    const { fetchImpl: okFetch } = makeMockFetch(ctx, { buildHost: HOST_SA6, rawHost: HOST_SA12 });
+    const okRes = await runCollectCiRecover({
+      worktreeRoot: ctx.worktree,
+      requestId: TEST_REQUEST_ID,
+      sourceCompleteSha256: ctx.sourceCompleteSha256,
+      env: { SQF_GITHUB_TOKEN: SECRET_TOKEN },
+      expected: ctx.expected,
+      fetchImpl: okFetch,
+    });
+    assert.equal(okRes.ok, true);
+
+    const rawPath = join(ctx.supplementDir, "raw.zip");
+    const tamperedRaw = Buffer.concat([readFileSync(rawPath), Buffer.from("X")]);
+    writeFileSync(rawPath, tamperedRaw);
+    const compObj = JSON.parse(readFileSync(join(ctx.supplementDir, "complete.json"), "utf8"));
+    const rawEntry = compObj.files.find((f) => f.path === "raw.zip");
+    rawEntry.size = tamperedRaw.byteLength;
+    rawEntry.sha256 = sha256(tamperedRaw);
+    writeFileSync(join(ctx.supplementDir, "complete.json"), encodeExactJsonBytes(compObj));
+
+    let replayExtracts = 0;
+    const replayReport = replayRecoverySupplement(ctx.supplementDir, RECOVERY_RUN_TARGET, ctx.expected, () => {
+      replayExtracts += 1;
+      throw new Error("should not extract in replay when second archive metadata is invalid");
+    });
+    assert.equal(replayReport.result, "mismatch");
+    assert.equal(replayExtracts, 0);
+    assert.equal(replayReport.verified_zips, 0);
   } finally {
     rmSync(ctx.worktree, { recursive: true, force: true });
   }

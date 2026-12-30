@@ -398,6 +398,38 @@ export interface RecoverySupplementComplete {
   readonly files: readonly CompleteFileEntry[];
 }
 
+export interface PilotCallRecord {
+  readonly phase: string;
+  readonly started_at: string;
+  readonly status: number;
+}
+
+export interface PilotObservation {
+  readonly request_id: string;
+  readonly run_id: string;
+  readonly plan_sha256: string;
+  readonly source_complete_sha256: string;
+  readonly method: "later_get_only";
+  readonly history_gap: true;
+  readonly calls: readonly PilotCallRecord[];
+  readonly finished_at: string;
+}
+
+export interface PilotManifestFileEntry {
+  readonly name: string;
+  readonly size: number;
+  readonly sha256: string;
+}
+
+export interface PilotSupplementComplete {
+  readonly schema: typeof PILOT_SUPPLEMENT_SCHEMA;
+  readonly request_id: string;
+  readonly run_id: string;
+  readonly plan_sha256: string;
+  readonly source_complete_sha256: string;
+  readonly files: readonly PilotManifestFileEntry[];
+}
+
 export interface RecoveryReplayReport {
   readonly schema: typeof RECOVERY_REPORT_SCHEMA;
   readonly supplement_schema: RecoverySupplementSchema | null;

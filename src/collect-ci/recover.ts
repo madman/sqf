@@ -25,8 +25,10 @@ import { checkPollIdentity } from "./poll-identity.js";
 import { replayCollectionPackage } from "./replay.js";
 import {
   areAllowedStorageHostsValid,
+  decodeArtifactsProjection,
   decodeCompleteBytes,
   decodeIntentBytes,
+  decodeJobsProjection,
   decodePlanV2Bytes,
   decodeReplayRunProjection,
   encodeExactJsonBytes,
@@ -38,6 +40,7 @@ import {
   normalizeJobsPageResponse,
   normalizeRunResponse,
   parseNextLinkUrl,
+  parsePlannerUtcTimestamp,
   parseRootJsonObject,
   stringifyExactJson,
   validateRedirectUrl,
@@ -65,6 +68,10 @@ import {
   RECOVERY_SUPPLEMENT_SCHEMA,
   type CiClock,
   type CompleteFileEntry,
+  type PilotCallRecord,
+  type PilotManifestFileEntry,
+  type PilotObservation,
+  type PilotSupplementComplete,
   type PlanV2,
   type RecoveryCallRecord,
   type RecoveryObservation,
@@ -87,6 +94,17 @@ const EXPECTED_RECOVER_PHASES = [
   "recover_final_run",
 ] as const;
 
+const EXPECTED_PILOT_CALLS: ReadonlyArray<{ readonly phase: string; readonly status: number }> = [
+  { phase: "run", status: 200 },
+  { phase: "jobs", status: 200 },
+  { phase: "artifacts", status: 200 },
+  { phase: "build_redirect", status: 302 },
+  { phase: "build_blob", status: 200 },
+  { phase: "raw_redirect", status: 302 },
+  { phase: "raw_blob", status: 200 },
+  { phase: "final_run", status: 200 },
+];
+
 const REQUIRED_SOURCE_CONSISTENT_CHECKS = [
   "plan_file",
   "subject_file",
@@ -103,6 +121,8 @@ const REQUIRED_SOURCE_INCOMPLETE_CHECKS = [
   "archive_digests",
   "final_run",
 ] as const;
+
+export type ZipExtractor = typeof extractZipBuffer;
 
 export interface ParsedCollectCiRecoverArgs {
   readonly requestId: string;
@@ -122,6 +142,7 @@ export interface RunCollectCiRecoverOptions {
   readonly deadlineMs?: number;
   readonly maxJsonBytes?: number;
   readonly maxZipBytes?: number;
+  readonly extractZipImpl?: ZipExtractor;
 }
 
 export interface RecoverCliOutput {
@@ -229,12 +250,14 @@ function toReplayArtifact(a: RestArtifact): ReplayArtifact {
   };
 }
 
-function validateZipContents(
+/**
+ * Phase A of archive verification: check raw archive size and SHA-256 against
+ * REST metadata strictly BEFORE any ZIP extraction.
+ */
+function checkZipMetadata(
   zipBytes: Uint8Array,
   expectedArtifact: RestArtifact,
-  planExpected: ExpectedArtifact,
-): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
-  // Check archive size & digest against REST metadata BEFORE unpacking.
+): { readonly ok: true; readonly sha256: string } | { readonly ok: false; readonly reason: string } {
   if (BigInt(zipBytes.byteLength) !== expectedArtifact.size_in_bytes) {
     return { ok: false, reason: "zip_size_mismatch" };
   }
@@ -245,10 +268,21 @@ function validateZipContents(
   if (`sha256:${zipSha}` !== expectedArtifact.digest) {
     return { ok: false, reason: "zip_digest_mismatch" };
   }
+  return { ok: true, sha256: zipSha };
+}
 
+/**
+ * Phase B of archive verification: extract a single entry from a ZIP whose size
+ * and digest were already verified, and check path, size, and SHA-256 against the plan.
+ */
+function extractAndCheckZipEntry(
+  zipBytes: Uint8Array,
+  planExpected: ExpectedArtifact,
+  extractZipImpl: ZipExtractor = extractZipBuffer,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
   let extracted;
   try {
-    extracted = extractZipBuffer(zipBytes, {
+    extracted = extractZipImpl(zipBytes, {
       maxEntries: 1,
       maxEntryBytes: MAX_ENTRY_BYTES,
       maxTotalBytes: MAX_ENTRY_BYTES,
@@ -474,9 +508,18 @@ function isAllowedSupplementSchema(s: unknown): s is RecoverySupplementSchema {
   return s === RECOVERY_SUPPLEMENT_SCHEMA || s === PILOT_SUPPLEMENT_SCHEMA;
 }
 
+function assertExactMapKeys(obj: ReadonlyMap<string, unknown>, expectedKeys: readonly string[]): void {
+  for (const k of obj.keys()) {
+    if (!expectedKeys.includes(k)) throw new Error(`unknown key ${k}`);
+  }
+  for (const k of expectedKeys) {
+    if (!obj.has(k)) throw new Error(`missing key ${k}`);
+  }
+}
+
 function decodeRecoveryCompleteBytes(bytes: Uint8Array): RecoverySupplementComplete {
   const obj = parseRootJsonObject(bytes, "recovery_complete");
-  const expectedKeys = [
+  assertExactMapKeys(obj, [
     "schema",
     "request_id",
     "run_id",
@@ -490,19 +533,9 @@ function decodeRecoveryCompleteBytes(bytes: Uint8Array): RecoverySupplementCompl
     "trusted_time",
     "decision",
     "files",
-  ] as const;
-  for (const k of obj.keys()) {
-    if (!(expectedKeys as readonly string[]).includes(k)) {
-      throw new Error(`unknown key ${k}`);
-    }
-  }
-  for (const k of expectedKeys) {
-    if (!obj.has(k)) {
-      throw new Error(`missing key ${k}`);
-    }
-  }
+  ]);
   const schema = obj.get("schema");
-  if (!isAllowedSupplementSchema(schema)) throw new Error("invalid schema");
+  if (schema !== RECOVERY_SUPPLEMENT_SCHEMA) throw new Error("invalid schema");
   const request_id = obj.get("request_id");
   if (typeof request_id !== "string" || !isLowerUuidV4(request_id)) throw new Error("invalid request_id");
   const run_id = obj.get("run_id");
@@ -531,7 +564,8 @@ function decodeRecoveryCompleteBytes(bytes: Uint8Array): RecoverySupplementCompl
   if (!Array.isArray(filesRaw)) throw new Error("invalid files");
   const files: CompleteFileEntry[] = [];
   for (const item of filesRaw) {
-    if (!(item instanceof Map) || item.size !== 3) throw new Error("invalid file entry");
+    if (!(item instanceof Map)) throw new Error("invalid file entry");
+    assertExactMapKeys(item, ["path", "size", "sha256"]);
     const path = item.get("path");
     const size = item.get("size");
     const sha256 = item.get("sha256");
@@ -543,7 +577,7 @@ function decodeRecoveryCompleteBytes(bytes: Uint8Array): RecoverySupplementCompl
     files.push({ path, size: Number(size), sha256 });
   }
   return {
-    schema,
+    schema: RECOVERY_SUPPLEMENT_SCHEMA,
     request_id,
     run_id,
     source_complete_sha256,
@@ -559,9 +593,126 @@ function decodeRecoveryCompleteBytes(bytes: Uint8Array): RecoverySupplementCompl
   };
 }
 
+/**
+ * Strict decoder for the historical B13.106 pilot complete.json (`sqf-b13.105-supplement/1`).
+ * Files use key `name` (not `path`) and there is no `result` field.
+ */
+function decodePilotCompleteBytes(bytes: Uint8Array): PilotSupplementComplete {
+  const obj = parseRootJsonObject(bytes, "pilot_complete");
+  assertExactMapKeys(obj, [
+    "schema",
+    "request_id",
+    "run_id",
+    "plan_sha256",
+    "source_complete_sha256",
+    "files",
+  ]);
+  if (obj.get("schema") !== PILOT_SUPPLEMENT_SCHEMA) throw new Error("invalid schema");
+  const request_id = obj.get("request_id");
+  if (typeof request_id !== "string" || !isLowerUuidV4(request_id)) throw new Error("invalid request_id");
+  const run_id = obj.get("run_id");
+  if (typeof run_id !== "string" || !POSITIVE_DECIMAL_RE.test(run_id)) throw new Error("invalid run_id");
+  const plan_sha256 = obj.get("plan_sha256");
+  if (typeof plan_sha256 !== "string" || !isSha256Hex(plan_sha256)) throw new Error("invalid plan_sha256");
+  const source_complete_sha256 = obj.get("source_complete_sha256");
+  if (typeof source_complete_sha256 !== "string" || !isSha256Hex(source_complete_sha256)) {
+    throw new Error("invalid source_complete_sha256");
+  }
+  const filesRaw = obj.get("files");
+  if (!Array.isArray(filesRaw)) throw new Error("invalid files");
+  const files: PilotManifestFileEntry[] = [];
+  for (const item of filesRaw) {
+    if (!(item instanceof Map)) throw new Error("invalid file entry");
+    assertExactMapKeys(item, ["name", "size", "sha256"]);
+    const name = item.get("name");
+    const size = item.get("size");
+    const sha256 = item.get("sha256");
+    if (typeof name !== "string" || name.length === 0) throw new Error("invalid file name");
+    if (typeof size !== "bigint" || size < 0n || size > BigInt(Math.max(MAX_JSON_BYTES, MAX_ZIP_BYTES))) {
+      throw new Error("invalid file size");
+    }
+    if (typeof sha256 !== "string" || !isSha256Hex(sha256)) throw new Error("invalid file sha256");
+    files.push({ name, size: Number(size), sha256 });
+  }
+  return {
+    schema: PILOT_SUPPLEMENT_SCHEMA,
+    request_id,
+    run_id,
+    plan_sha256,
+    source_complete_sha256,
+    files,
+  };
+}
+
+/**
+ * Strict decoder for the historical B13.106 pilot observation.json.
+ * Has no `schema` field; records `method: "later_get_only"`, `history_gap: true`,
+ * `finished_at`, and 8 calls with `phase`, `started_at`, `status` (no host fields invented).
+ */
+function decodePilotObservationBytes(bytes: Uint8Array): PilotObservation {
+  const obj = parseRootJsonObject(bytes, "pilot_observation");
+  assertExactMapKeys(obj, [
+    "request_id",
+    "run_id",
+    "plan_sha256",
+    "source_complete_sha256",
+    "method",
+    "history_gap",
+    "calls",
+    "finished_at",
+  ]);
+  const request_id = obj.get("request_id");
+  const run_id = obj.get("run_id");
+  const plan_sha256 = obj.get("plan_sha256");
+  const source_complete_sha256 = obj.get("source_complete_sha256");
+  const method = obj.get("method");
+  const history_gap = obj.get("history_gap");
+  const callsRaw = obj.get("calls");
+  const finished_at = obj.get("finished_at");
+
+  if (typeof request_id !== "string" || !isLowerUuidV4(request_id)) throw new Error("invalid request_id");
+  if (typeof run_id !== "string" || !POSITIVE_DECIMAL_RE.test(run_id)) throw new Error("invalid run_id");
+  if (typeof plan_sha256 !== "string" || !isSha256Hex(plan_sha256)) throw new Error("invalid plan_sha256");
+  if (typeof source_complete_sha256 !== "string" || !isSha256Hex(source_complete_sha256)) {
+    throw new Error("invalid source_complete_sha256");
+  }
+  if (method !== "later_get_only") throw new Error("invalid method");
+  if (history_gap !== true) throw new Error("invalid history_gap");
+  if (typeof finished_at !== "string" || parsePlannerUtcTimestamp(finished_at) === null) {
+    throw new Error("invalid finished_at");
+  }
+  if (!Array.isArray(callsRaw)) throw new Error("invalid calls");
+
+  const calls: PilotCallRecord[] = [];
+  for (const item of callsRaw) {
+    if (!(item instanceof Map)) throw new Error("invalid call entry");
+    assertExactMapKeys(item, ["phase", "started_at", "status"]);
+    const phase = item.get("phase");
+    const started_at = item.get("started_at");
+    const status = item.get("status");
+    if (typeof phase !== "string" || phase.length === 0) throw new Error("invalid phase");
+    if (typeof started_at !== "string" || parsePlannerUtcTimestamp(started_at) === null) {
+      throw new Error("invalid started_at");
+    }
+    if (typeof status !== "bigint" || status < 100n || status > 599n) throw new Error("invalid status");
+    calls.push({ phase, started_at, status: Number(status) });
+  }
+
+  return {
+    request_id,
+    run_id,
+    plan_sha256,
+    source_complete_sha256,
+    method: "later_get_only",
+    history_gap: true,
+    calls,
+    finished_at,
+  };
+}
+
 function decodeRecoveryObservationBytes(bytes: Uint8Array): RecoveryObservation {
   const obj = parseRootJsonObject(bytes, "recovery_observation");
-  const expectedKeys = [
+  assertExactMapKeys(obj, [
     "schema",
     "request_id",
     "run_id",
@@ -577,15 +728,9 @@ function decodeRecoveryObservationBytes(bytes: Uint8Array): RecoveryObservation 
     "get_count",
     "post_count",
     "calls",
-  ] as const;
-  for (const k of obj.keys()) {
-    if (!(expectedKeys as readonly string[]).includes(k)) throw new Error(`unknown key ${k}`);
-  }
-  for (const k of expectedKeys) {
-    if (!obj.has(k)) throw new Error(`missing key ${k}`);
-  }
+  ]);
   const schema = obj.get("schema");
-  if (!isAllowedSupplementSchema(schema)) throw new Error("invalid schema");
+  if (schema !== RECOVERY_SUPPLEMENT_SCHEMA) throw new Error("invalid schema");
   const request_id = obj.get("request_id");
   const run_id = obj.get("run_id");
   const source_complete_sha256 = obj.get("source_complete_sha256");
@@ -629,6 +774,17 @@ function decodeRecoveryObservationBytes(bytes: Uint8Array): RecoveryObservation 
   const calls: RecoveryCallRecord[] = [];
   for (const item of callsRaw) {
     if (!(item instanceof Map)) throw new Error("invalid call entry");
+    assertExactMapKeys(item, [
+      "seq",
+      "phase",
+      "method",
+      "host",
+      "path",
+      "status",
+      "timed_out",
+      "response_file",
+      "response_sha256",
+    ]);
     const seq = item.get("seq");
     const phase = item.get("phase");
     const method = item.get("method");
@@ -667,7 +823,7 @@ function decodeRecoveryObservationBytes(bytes: Uint8Array): RecoveryObservation 
   }
 
   return {
-    schema,
+    schema: RECOVERY_SUPPLEMENT_SCHEMA,
     request_id,
     run_id,
     source_complete_sha256,
@@ -743,15 +899,18 @@ function makeReplayReport(
 }
 
 /**
- * Offline verification of a recovery supplement directory.
+ * Offline verification of a recovery supplement directory (both
+ * `sqf-ci-recovery-supplement/1` and pilot `sqf-b13.105-supplement/1`).
  * Performs zero network calls, resolves the source package from the sibling directory
  * named by the validated `request_id`, checks the exact 8-file set, manifest hashes,
- * observation sequence & ID bindings, source replay, and both ZIP metadata & contents.
+ * observation sequence & ID bindings, source replay, and BOTH ZIP sizes & digests
+ * strictly BEFORE extracting either archive.
  */
 export function replayRecoverySupplement(
   dirPath: string,
   target: TargetBinding = RECOVERY_RUN_TARGET,
   expected: readonly [ExpectedArtifact, ExpectedArtifact] = B13_74_EXPECTED,
+  extractZipImpl: ZipExtractor = extractZipBuffer,
 ): RecoveryReplayReport {
   const checks: ReplayCheck[] = [];
   let supplementSchema: RecoverySupplementSchema | null = null;
@@ -824,7 +983,7 @@ export function replayRecoverySupplement(
     if (!actualSet.has(req)) {
       checks.push({
         id: "supplement_files",
-        status: req === "complete.json" ? "incomplete" : "incomplete",
+        status: "incomplete",
         reason: `missing_supplement_file:${req}`,
         sources: [{ file: req }],
       });
@@ -833,7 +992,7 @@ export function replayRecoverySupplement(
   }
   checks.push({ id: "supplement_files", status: "consistent", reason: "ok", sources: [] });
 
-  // Read complete.json and compute supplement_sha256 from disk.
+  // Read complete.json and compute supplement_sha256 directly from original disk bytes.
   const completeRead = readBoundedFileNoFollow(join(absDir, "complete.json"), MAX_JSON_BYTES, "complete");
   if (!completeRead.ok) {
     checks.push({ id: "complete_manifest", status: "invalid", reason: completeRead.reason, sources: [{ file: "complete.json" }] });
@@ -841,9 +1000,9 @@ export function replayRecoverySupplement(
   }
   supplementSha = sha256Hex(completeRead.bytes);
 
-  let manifest: RecoverySupplementComplete;
+  let rawSchema: unknown;
   try {
-    manifest = decodeRecoveryCompleteBytes(completeRead.bytes);
+    rawSchema = parseRootJsonObject(completeRead.bytes, "complete").get("schema");
   } catch {
     checks.push({
       id: "complete_manifest",
@@ -853,13 +1012,87 @@ export function replayRecoverySupplement(
     });
     return makeReplayReport(checks, meta());
   }
-  supplementSchema = manifest.schema;
-  requestId = manifest.request_id;
-  runIdStr = manifest.run_id;
-  sourceCompleteSha = manifest.source_complete_sha256;
-  planSha = manifest.plan_sha256;
 
-  if (basename(absDir) !== `recovery-${manifest.run_id}`) {
+  let isPilot = false;
+  let manifestNew: RecoverySupplementComplete | null = null;
+  let manifestBase: {
+    readonly schema: RecoverySupplementSchema;
+    readonly request_id: string;
+    readonly run_id: string;
+    readonly source_complete_sha256: string;
+    readonly plan_sha256: string;
+    readonly files: ReadonlyArray<{ readonly rel: string; readonly size: number; readonly sha256: string }>;
+  };
+
+  if (rawSchema === PILOT_SUPPLEMENT_SCHEMA) {
+    isPilot = true;
+    try {
+      const pilot = decodePilotCompleteBytes(completeRead.bytes);
+      manifestBase = {
+        schema: pilot.schema,
+        request_id: pilot.request_id,
+        run_id: pilot.run_id,
+        source_complete_sha256: pilot.source_complete_sha256,
+        plan_sha256: pilot.plan_sha256,
+        files: pilot.files.map((f) => ({ rel: f.name, size: f.size, sha256: f.sha256 })),
+      };
+    } catch {
+      checks.push({
+        id: "complete_manifest",
+        status: "invalid",
+        reason: "complete_manifest_invalid",
+        sources: [{ file: "complete.json", sha256: supplementSha }],
+      });
+      return makeReplayReport(checks, meta());
+    }
+  } else if (rawSchema === RECOVERY_SUPPLEMENT_SCHEMA) {
+    try {
+      manifestNew = decodeRecoveryCompleteBytes(completeRead.bytes);
+      manifestBase = {
+        schema: manifestNew.schema,
+        request_id: manifestNew.request_id,
+        run_id: manifestNew.run_id,
+        source_complete_sha256: manifestNew.source_complete_sha256,
+        plan_sha256: manifestNew.plan_sha256,
+        files: manifestNew.files.map((f) => ({ rel: f.path, size: f.size, sha256: f.sha256 })),
+      };
+    } catch {
+      checks.push({
+        id: "complete_manifest",
+        status: "invalid",
+        reason: "complete_manifest_invalid",
+        sources: [{ file: "complete.json", sha256: supplementSha }],
+      });
+      return makeReplayReport(checks, meta());
+    }
+  } else {
+    checks.push({
+      id: "complete_manifest",
+      status: "invalid",
+      reason: "complete_manifest_invalid",
+      sources: [{ file: "complete.json", sha256: supplementSha }],
+    });
+    return makeReplayReport(checks, meta());
+  }
+
+  supplementSchema = manifestBase.schema;
+  requestId = manifestBase.request_id;
+  runIdStr = manifestBase.run_id;
+  sourceCompleteSha = manifestBase.source_complete_sha256;
+  planSha = manifestBase.plan_sha256;
+
+  // For the new format, reject any contradictory recorded `result` (invalid/incomplete/mismatch).
+  if (manifestNew !== null && manifestNew.result !== "consistent") {
+    checks.push({
+      id: "complete_manifest",
+      status: "mismatch",
+      reason: "manifest_result_mismatch",
+      sources: [{ file: "complete.json", sha256: supplementSha }],
+    });
+    return makeReplayReport(checks, meta());
+  }
+
+  if (basename(absDir) !== `recovery-${manifestBase.run_id}`) {
     checks.push({
       id: "complete_manifest",
       status: "mismatch",
@@ -874,7 +1107,7 @@ export function replayRecoverySupplement(
   const listedPaths = new Set<string>();
   const diskBytes = new Map<string, Uint8Array>();
   const diskSha = new Map<string, string>();
-  if (manifest.files.length !== RECOVERY_REQUIRED_DATA_FILES.length) {
+  if (manifestBase.files.length !== RECOVERY_REQUIRED_DATA_FILES.length) {
     checks.push({
       id: "complete_manifest",
       status: "mismatch",
@@ -883,24 +1116,24 @@ export function replayRecoverySupplement(
     });
     return makeReplayReport(checks, meta());
   }
-  for (const entry of manifest.files) {
-    if (!requiredDataSet.has(entry.path) || listedPaths.has(entry.path)) {
+  for (const entry of manifestBase.files) {
+    if (!requiredDataSet.has(entry.rel) || listedPaths.has(entry.rel)) {
       checks.push({
         id: "complete_manifest",
         status: "invalid",
-        reason: `manifest_invalid_entry:${entry.path}`,
+        reason: `manifest_invalid_entry:${entry.rel}`,
         sources: [{ file: "complete.json", sha256: supplementSha }],
       });
       return makeReplayReport(checks, meta());
     }
-    listedPaths.add(entry.path);
-    const fRead = readBoundedFileNoFollow(join(absDir, entry.path), Math.max(MAX_JSON_BYTES, MAX_ZIP_BYTES), entry.path);
+    listedPaths.add(entry.rel);
+    const fRead = readBoundedFileNoFollow(join(absDir, entry.rel), Math.max(MAX_JSON_BYTES, MAX_ZIP_BYTES), entry.rel);
     if (!fRead.ok) {
       checks.push({
         id: "complete_manifest",
         status: "invalid",
         reason: fRead.reason,
-        sources: [{ file: entry.path }],
+        sources: [{ file: entry.rel }],
       });
       return makeReplayReport(checks, meta());
     }
@@ -909,13 +1142,13 @@ export function replayRecoverySupplement(
       checks.push({
         id: "complete_manifest",
         status: "mismatch",
-        reason: `manifest_file_hash_mismatch:${entry.path}`,
-        sources: [{ file: entry.path, sha256: sha }],
+        reason: `manifest_file_hash_mismatch:${entry.rel}`,
+        sources: [{ file: entry.rel, sha256: sha }],
       });
       return makeReplayReport(checks, meta());
     }
-    diskBytes.set(entry.path, fRead.bytes);
-    diskSha.set(entry.path, sha);
+    diskBytes.set(entry.rel, fRead.bytes);
+    diskSha.set(entry.rel, sha);
   }
   checks.push({
     id: "complete_manifest",
@@ -925,11 +1158,11 @@ export function replayRecoverySupplement(
   });
 
   // Resolve sibling source directory from validated request_id.
-  const sourceDir = join(dirname(absDir), manifest.request_id);
+  const sourceDir = join(dirname(absDir), manifestBase.request_id);
   const sourceCheck = validateRecoverySource(
     sourceDir,
-    manifest.request_id,
-    manifest.source_complete_sha256,
+    manifestBase.request_id,
+    manifestBase.source_complete_sha256,
     target,
     expected,
   );
@@ -938,17 +1171,17 @@ export function replayRecoverySupplement(
       id: "source_package",
       status: "mismatch",
       reason: sourceCheck.reason,
-      sources: [{ file: `../${manifest.request_id}/complete.json` }],
+      sources: [{ file: `../${manifestBase.request_id}/complete.json` }],
     });
     return makeReplayReport(checks, meta());
   }
   const source = sourceCheck.source;
-  if (source.planSha256 !== manifest.plan_sha256 || source.runId.toString(10) !== manifest.run_id) {
+  if (source.planSha256 !== manifestBase.plan_sha256 || source.runId.toString(10) !== manifestBase.run_id) {
     checks.push({
       id: "source_package",
       status: "mismatch",
       reason: "source_manifest_binding_mismatch",
-      sources: [{ file: `../${manifest.request_id}/plan.json`, sha256: source.planSha256 }],
+      sources: [{ file: `../${manifestBase.request_id}/plan.json`, sha256: source.planSha256 }],
     });
     return makeReplayReport(checks, meta());
   }
@@ -956,47 +1189,15 @@ export function replayRecoverySupplement(
     id: "source_package",
     status: "consistent",
     reason: "ok",
-    sources: [{ file: `../${manifest.request_id}/complete.json`, sha256: source.sourceCompleteSha256 }],
+    sources: [{ file: `../${manifestBase.request_id}/complete.json`, sha256: source.sourceCompleteSha256 }],
   });
 
-  // Decode observation.json and verify bindings.
-  let obs: RecoveryObservation;
-  try {
-    obs = decodeRecoveryObservationBytes(diskBytes.get("observation.json")!);
-  } catch {
-    checks.push({
-      id: "observation",
-      status: "invalid",
-      reason: "observation_invalid",
-      sources: [{ file: "observation.json", sha256: diskSha.get("observation.json")! }],
-    });
-    return makeReplayReport(checks, meta());
-  }
-  if (
-    obs.schema !== manifest.schema ||
-    obs.request_id !== manifest.request_id ||
-    obs.run_id !== manifest.run_id ||
-    obs.source_complete_sha256 !== manifest.source_complete_sha256 ||
-    obs.plan_sha256 !== manifest.plan_sha256 ||
-    obs.get_count !== 8 ||
-    obs.post_count !== 0 ||
-    obs.calls.length !== 8
-  ) {
-    checks.push({
-      id: "observation",
-      status: "mismatch",
-      reason: "observation_binding_mismatch",
-      sources: [{ file: "observation.json", sha256: diskSha.get("observation.json")! }],
-    });
-    return makeReplayReport(checks, meta());
-  }
-
-  // Decode run.json, jobs.json, artifacts.json, final.json and validate against plan & each other.
+  // Decode run.json, jobs.json, artifacts.json, final.json as normalized projections.
   let runRec: ReplayRun;
   let finalRec: ReplayRun;
   try {
-    runRec = normalizeRunResponse(diskBytes.get("run.json")!);
-    finalRec = normalizeRunResponse(diskBytes.get("final.json")!);
+    runRec = decodeReplayRunProjection(diskBytes.get("run.json")!);
+    finalRec = decodeReplayRunProjection(diskBytes.get("final.json")!);
   } catch {
     checks.push({ id: "run_records", status: "invalid", reason: "run_record_invalid", sources: [{ file: "run.json" }, { file: "final.json" }] });
     return makeReplayReport(checks, meta());
@@ -1023,7 +1224,7 @@ export function replayRecoverySupplement(
   // Jobs validation.
   let jobsPage;
   try {
-    jobsPage = normalizeJobsPageResponse(diskBytes.get("jobs.json")!);
+    jobsPage = decodeJobsProjection(diskBytes.get("jobs.json")!);
   } catch {
     checks.push({ id: "jobs_record", status: "invalid", reason: "jobs_invalid", sources: [{ file: "jobs.json" }] });
     return makeReplayReport(checks, meta());
@@ -1041,15 +1242,11 @@ export function replayRecoverySupplement(
     return makeReplayReport(checks, meta());
   }
   const measureJob = jobsPage.jobs[0]!;
-  if (obs.job_id !== measureJob.id.toString(10)) {
-    checks.push({ id: "observation_ids", status: "mismatch", reason: "observation_job_id_mismatch", sources: [{ file: "observation.json" }] });
-    return makeReplayReport(checks, meta());
-  }
 
   // Artifacts validation.
   let artsPage;
   try {
-    artsPage = normalizeArtifactsPageResponse(diskBytes.get("artifacts.json")!);
+    artsPage = decodeArtifactsProjection(diskBytes.get("artifacts.json")!);
   } catch {
     checks.push({ id: "artifacts_record", status: "invalid", reason: "artifacts_invalid", sources: [{ file: "artifacts.json" }] });
     return makeReplayReport(checks, meta());
@@ -1079,85 +1276,182 @@ export function replayRecoverySupplement(
   const buildArt = artsPage.artifacts.find((a) => a.id === artCheckRes.matched!.byRole.build?.id)!;
   const rawArt = artsPage.artifacts.find((a) => a.id === artCheckRes.matched!.byRole.raw?.id)!;
 
-  if (
-    obs.build_artifact_id !== buildArt.id.toString(10) ||
-    obs.raw_artifact_id !== rawArt.id.toString(10) ||
-    obs.build_size_bytes !== buildArt.size_in_bytes ||
-    obs.raw_size_bytes !== rawArt.size_in_bytes ||
-    `sha256:${obs.build_sha256}` !== buildArt.digest ||
-    `sha256:${obs.raw_sha256}` !== rawArt.digest
-  ) {
-    checks.push({ id: "observation_ids", status: "mismatch", reason: "observation_artifact_binding_mismatch", sources: [{ file: "observation.json" }] });
-    return makeReplayReport(checks, meta());
-  }
-
-  // Validate exact 8-call sequence, hosts, paths, statuses, and file hashes in observation.json.
-  const allowedHosts = new Set(target.allowed_storage_hosts.map((h) => h.toLowerCase()));
-  const baseRunPath = `/repos/${source.plan.repository}/actions/runs/${source.runId.toString(10)}`;
-  const expectedCalls: ReadonlyArray<{
-    readonly phase: string;
-    readonly isBlob: boolean;
-    readonly path: string;
-    readonly status: number;
-    readonly response_file: string | null;
-  }> = [
-    { phase: EXPECTED_RECOVER_PHASES[0], isBlob: false, path: baseRunPath, status: 200, response_file: "run.json" },
-    { phase: EXPECTED_RECOVER_PHASES[1], isBlob: false, path: `${baseRunPath}/attempts/1/jobs`, status: 200, response_file: "jobs.json" },
-    { phase: EXPECTED_RECOVER_PHASES[2], isBlob: false, path: `${baseRunPath}/artifacts`, status: 200, response_file: "artifacts.json" },
-    { phase: EXPECTED_RECOVER_PHASES[3], isBlob: false, path: `/repos/${source.plan.repository}/actions/artifacts/${buildArt.id.toString(10)}/zip`, status: 302, response_file: null },
-    { phase: EXPECTED_RECOVER_PHASES[4], isBlob: true, path: REDACTED_STORAGE_PATH, status: 200, response_file: "build.zip" },
-    { phase: EXPECTED_RECOVER_PHASES[5], isBlob: false, path: `/repos/${source.plan.repository}/actions/artifacts/${rawArt.id.toString(10)}/zip`, status: 302, response_file: null },
-    { phase: EXPECTED_RECOVER_PHASES[6], isBlob: true, path: REDACTED_STORAGE_PATH, status: 200, response_file: "raw.zip" },
-    { phase: EXPECTED_RECOVER_PHASES[7], isBlob: false, path: baseRunPath, status: 200, response_file: "final.json" },
-  ];
-
-  for (let i = 0; i < expectedCalls.length; i += 1) {
-    const exp = expectedCalls[i]!;
-    const call = obs.calls[i]!;
-    const hostOk = exp.isBlob ? allowedHosts.has(call.host.toLowerCase()) : call.host === GITHUB_API_HOST;
-    const expectedSha = exp.response_file !== null ? diskSha.get(exp.response_file) ?? null : null;
-    if (
-      call.seq !== i + 1 ||
-      call.phase !== exp.phase ||
-      call.method !== "GET" ||
-      !hostOk ||
-      call.path !== exp.path ||
-      call.status !== exp.status ||
-      call.timed_out !== false ||
-      call.response_file !== exp.response_file ||
-      call.response_sha256 !== expectedSha
-    ) {
+  // Format-specific observation validation.
+  if (isPilot) {
+    let obs: PilotObservation;
+    try {
+      obs = decodePilotObservationBytes(diskBytes.get("observation.json")!);
+    } catch {
       checks.push({
         id: "observation",
-        status: "mismatch",
-        reason: `observation_call_sequence_mismatch:${exp.phase}`,
+        status: "invalid",
+        reason: "observation_invalid",
         sources: [{ file: "observation.json", sha256: diskSha.get("observation.json")! }],
       });
       return makeReplayReport(checks, meta());
     }
-  }
-  checks.push({
-    id: "observation",
-    status: "consistent",
-    reason: "ok",
-    sources: [{ file: "observation.json", sha256: diskSha.get("observation.json")! }],
-  });
+    if (
+      obs.request_id !== manifestBase.request_id ||
+      obs.run_id !== manifestBase.run_id ||
+      obs.source_complete_sha256 !== manifestBase.source_complete_sha256 ||
+      obs.plan_sha256 !== manifestBase.plan_sha256 ||
+      obs.calls.length !== EXPECTED_PILOT_CALLS.length
+    ) {
+      checks.push({
+        id: "observation",
+        status: "mismatch",
+        reason: "observation_binding_mismatch",
+        sources: [{ file: "observation.json", sha256: diskSha.get("observation.json")! }],
+      });
+      return makeReplayReport(checks, meta());
+    }
+    for (let i = 0; i < EXPECTED_PILOT_CALLS.length; i += 1) {
+      const exp = EXPECTED_PILOT_CALLS[i]!;
+      const call = obs.calls[i]!;
+      if (call.phase !== exp.phase || call.status !== exp.status) {
+        checks.push({
+          id: "observation",
+          status: "mismatch",
+          reason: `observation_call_sequence_mismatch:${exp.phase}`,
+          sources: [{ file: "observation.json", sha256: diskSha.get("observation.json")! }],
+        });
+        return makeReplayReport(checks, meta());
+      }
+    }
+    checks.push({
+      id: "observation",
+      status: "consistent",
+      reason: "ok",
+      sources: [{ file: "observation.json", sha256: diskSha.get("observation.json")! }],
+    });
+  } else {
+    let obs: RecoveryObservation;
+    try {
+      obs = decodeRecoveryObservationBytes(diskBytes.get("observation.json")!);
+    } catch {
+      checks.push({
+        id: "observation",
+        status: "invalid",
+        reason: "observation_invalid",
+        sources: [{ file: "observation.json", sha256: diskSha.get("observation.json")! }],
+      });
+      return makeReplayReport(checks, meta());
+    }
+    if (
+      obs.schema !== manifestBase.schema ||
+      obs.request_id !== manifestBase.request_id ||
+      obs.run_id !== manifestBase.run_id ||
+      obs.source_complete_sha256 !== manifestBase.source_complete_sha256 ||
+      obs.plan_sha256 !== manifestBase.plan_sha256 ||
+      obs.get_count !== 8 ||
+      obs.post_count !== 0 ||
+      obs.calls.length !== 8
+    ) {
+      checks.push({
+        id: "observation",
+        status: "mismatch",
+        reason: "observation_binding_mismatch",
+        sources: [{ file: "observation.json", sha256: diskSha.get("observation.json")! }],
+      });
+      return makeReplayReport(checks, meta());
+    }
+    if (obs.job_id !== measureJob.id.toString(10)) {
+      checks.push({ id: "observation_ids", status: "mismatch", reason: "observation_job_id_mismatch", sources: [{ file: "observation.json" }] });
+      return makeReplayReport(checks, meta());
+    }
+    if (
+      obs.build_artifact_id !== buildArt.id.toString(10) ||
+      obs.raw_artifact_id !== rawArt.id.toString(10) ||
+      obs.build_size_bytes !== buildArt.size_in_bytes ||
+      obs.raw_size_bytes !== rawArt.size_in_bytes ||
+      `sha256:${obs.build_sha256}` !== buildArt.digest ||
+      `sha256:${obs.raw_sha256}` !== rawArt.digest
+    ) {
+      checks.push({ id: "observation_ids", status: "mismatch", reason: "observation_artifact_binding_mismatch", sources: [{ file: "observation.json" }] });
+      return makeReplayReport(checks, meta());
+    }
 
-  // Verify ZIP metadata (size + SHA-256) BEFORE unpacking, then verify entry path/size/SHA-256.
+    const allowedHosts = new Set(target.allowed_storage_hosts.map((h) => h.toLowerCase()));
+    const baseRunPath = `/repos/${source.plan.repository}/actions/runs/${source.runId.toString(10)}`;
+    const expectedCalls: ReadonlyArray<{
+      readonly phase: string;
+      readonly isBlob: boolean;
+      readonly path: string;
+      readonly status: number;
+      readonly response_file: string | null;
+    }> = [
+      { phase: EXPECTED_RECOVER_PHASES[0], isBlob: false, path: baseRunPath, status: 200, response_file: "run.json" },
+      { phase: EXPECTED_RECOVER_PHASES[1], isBlob: false, path: `${baseRunPath}/attempts/1/jobs`, status: 200, response_file: "jobs.json" },
+      { phase: EXPECTED_RECOVER_PHASES[2], isBlob: false, path: `${baseRunPath}/artifacts`, status: 200, response_file: "artifacts.json" },
+      { phase: EXPECTED_RECOVER_PHASES[3], isBlob: false, path: `/repos/${source.plan.repository}/actions/artifacts/${buildArt.id.toString(10)}/zip`, status: 302, response_file: null },
+      { phase: EXPECTED_RECOVER_PHASES[4], isBlob: true, path: REDACTED_STORAGE_PATH, status: 200, response_file: "build.zip" },
+      { phase: EXPECTED_RECOVER_PHASES[5], isBlob: false, path: `/repos/${source.plan.repository}/actions/artifacts/${rawArt.id.toString(10)}/zip`, status: 302, response_file: null },
+      { phase: EXPECTED_RECOVER_PHASES[6], isBlob: true, path: REDACTED_STORAGE_PATH, status: 200, response_file: "raw.zip" },
+      { phase: EXPECTED_RECOVER_PHASES[7], isBlob: false, path: baseRunPath, status: 200, response_file: "final.json" },
+    ];
+
+    for (let i = 0; i < expectedCalls.length; i += 1) {
+      const exp = expectedCalls[i]!;
+      const call = obs.calls[i]!;
+      const hostOk = exp.isBlob ? allowedHosts.has(call.host.toLowerCase()) : call.host === GITHUB_API_HOST;
+      const expectedSha = exp.response_file !== null ? diskSha.get(exp.response_file) ?? null : null;
+      if (
+        call.seq !== i + 1 ||
+        call.phase !== exp.phase ||
+        call.method !== "GET" ||
+        !hostOk ||
+        call.path !== exp.path ||
+        call.status !== exp.status ||
+        call.timed_out !== false ||
+        call.response_file !== exp.response_file ||
+        call.response_sha256 !== expectedSha
+      ) {
+        checks.push({
+          id: "observation",
+          status: "mismatch",
+          reason: `observation_call_sequence_mismatch:${exp.phase}`,
+          sources: [{ file: "observation.json", sha256: diskSha.get("observation.json")! }],
+        });
+        return makeReplayReport(checks, meta());
+      }
+    }
+    checks.push({
+      id: "observation",
+      status: "consistent",
+      reason: "ok",
+      sources: [{ file: "observation.json", sha256: diskSha.get("observation.json")! }],
+    });
+  }
+
+  // Phase A: Check BOTH archive sizes & SHA-256 digests against metadata BEFORE any extraction.
+  const buildBytes = diskBytes.get("build.zip")!;
+  const rawBytes = diskBytes.get("raw.zip")!;
+  const buildMeta = checkZipMetadata(buildBytes, buildArt);
+  if (!buildMeta.ok) {
+    checks.push({ id: "archive_build", status: "mismatch", reason: buildMeta.reason, sources: [{ file: "build.zip", sha256: diskSha.get("build.zip")! }] });
+    return makeReplayReport(checks, meta());
+  }
+  const rawMeta = checkZipMetadata(rawBytes, rawArt);
+  if (!rawMeta.ok) {
+    checks.push({ id: "archive_raw", status: "mismatch", reason: rawMeta.reason, sources: [{ file: "raw.zip", sha256: diskSha.get("raw.zip")! }] });
+    return makeReplayReport(checks, meta());
+  }
+
+  // Phase B: Both archives verified by metadata — now extract and verify entries against plan.
   const planByRole = new Map<ArtifactRole, ExpectedArtifact>();
   for (const e of source.plan.expected) planByRole.set(e.role, e);
 
-  const buildCheck = validateZipContents(diskBytes.get("build.zip")!, buildArt, planByRole.get("build")!);
-  if (!buildCheck.ok) {
-    checks.push({ id: "archive_build", status: "mismatch", reason: buildCheck.reason, sources: [{ file: "build.zip", sha256: diskSha.get("build.zip")! }] });
+  const buildEntry = extractAndCheckZipEntry(buildBytes, planByRole.get("build")!, extractZipImpl);
+  if (!buildEntry.ok) {
+    checks.push({ id: "archive_build", status: "mismatch", reason: buildEntry.reason, sources: [{ file: "build.zip", sha256: diskSha.get("build.zip")! }] });
     return makeReplayReport(checks, meta());
   }
   verifiedZips += 1;
   checks.push({ id: "archive_build", status: "consistent", reason: "ok", sources: [{ file: "build.zip", sha256: diskSha.get("build.zip")! }] });
 
-  const rawCheck = validateZipContents(diskBytes.get("raw.zip")!, rawArt, planByRole.get("raw")!);
-  if (!rawCheck.ok) {
-    checks.push({ id: "archive_raw", status: "mismatch", reason: rawCheck.reason, sources: [{ file: "raw.zip", sha256: diskSha.get("raw.zip")! }] });
+  const rawEntry = extractAndCheckZipEntry(rawBytes, planByRole.get("raw")!, extractZipImpl);
+  if (!rawEntry.ok) {
+    checks.push({ id: "archive_raw", status: "mismatch", reason: rawEntry.reason, sources: [{ file: "raw.zip", sha256: diskSha.get("raw.zip")! }] });
     return makeReplayReport(checks, meta());
   }
   verifiedZips += 1;
@@ -1168,8 +1462,9 @@ export function replayRecoverySupplement(
 
 /**
  * Execute GET-only recovery for a known queued/incomplete source collection package.
- * Writes a separate supplement directory `.sqf/runs/recovery-<run_id>/` with
- * `complete.json` written last, then runs `replayRecoverySupplement` on disk.
+ * Writes allowlisted projections only into a separate supplement directory
+ * `.sqf/runs/recovery-<run_id>/` with `complete.json` written last, verifies BOTH
+ * archive sizes & digests before extracting either ZIP, then runs `replayRecoverySupplement`.
  */
 export async function runCollectCiRecover(opts: RunCollectCiRecoverOptions): Promise<RecoverCliOutput> {
   const env = opts.env ?? process.env;
@@ -1180,6 +1475,7 @@ export async function runCollectCiRecover(opts: RunCollectCiRecoverOptions): Pro
   const deadlineMs = opts.deadlineMs ?? DEFAULT_DEADLINE_MS;
   const maxJsonBytes = opts.maxJsonBytes ?? MAX_JSON_BYTES;
   const maxZipBytes = opts.maxZipBytes ?? MAX_ZIP_BYTES;
+  const extractZipImpl = opts.extractZipImpl ?? extractZipBuffer;
 
   let getCount = 0;
   let runIdStr: string | null = null;
@@ -1294,7 +1590,7 @@ export async function runCollectCiRecover(opts: RunCollectCiRecoverOptions): Pro
   };
 
   try {
-    // 1. GET run
+    // 1. GET run (save allowlisted projection only).
     const runRes = await doGet("recover_run", baseRunUrl, apiHeaders, true);
     if (runRes.timeout) return stop("request_timeout");
     if (runRes.status !== 200) return stop(`run_http_${runRes.status}`);
@@ -1306,10 +1602,11 @@ export async function runCollectCiRecover(opts: RunCollectCiRecoverOptions): Pro
     }
     const runIdCheck = checkRunIdentity(runRec, source.plan, source.runId, source.planSha256, true);
     if (runIdCheck.status !== "consistent") return stop(runIdCheck.reason);
-    const runSha = sha256Hex(runRes.body);
+    const runProjectionBytes = encodeExactJsonBytes(runRec);
+    const runSha = sha256Hex(runProjectionBytes);
     calls.push({ seq: 1, phase: EXPECTED_RECOVER_PHASES[0], method: "GET", host: GITHUB_API_HOST, path: baseRunPath, status: 200, timed_out: false, response_file: "run.json", response_sha256: runSha });
 
-    // 2. GET jobs (attempt 1, single page only)
+    // 2. GET jobs (attempt 1, single page only; save allowlisted projection only).
     const jobsPath = `${baseRunPath}/attempts/1/jobs`;
     const jobsRes = await doGet("recover_jobs", `https://${GITHUB_API_HOST}${jobsPath}`, apiHeaders, true);
     if (jobsRes.timeout) return stop("request_timeout");
@@ -1326,10 +1623,11 @@ export async function runCollectCiRecover(opts: RunCollectCiRecoverOptions): Pro
     const jobsCheck = checkJobsRecords("jobs_record", jobsPage.jobs, jobsPage.total_count, true, source.runId, []);
     if (jobsCheck.status !== "consistent") return stop(jobsCheck.reason);
     const measureJob = jobsPage.jobs[0]!;
-    const jobsSha = sha256Hex(jobsRes.body);
+    const jobsProjectionBytes = encodeExactJsonBytes(jobsPage);
+    const jobsSha = sha256Hex(jobsProjectionBytes);
     calls.push({ seq: 2, phase: EXPECTED_RECOVER_PHASES[1], method: "GET", host: GITHUB_API_HOST, path: jobsPath, status: 200, timed_out: false, response_file: "jobs.json", response_sha256: jobsSha });
 
-    // 3. GET artifacts (single page only)
+    // 3. GET artifacts (single page only; save allowlisted projection only).
     const artsPath = `${baseRunPath}/artifacts`;
     const artsRes = await doGet("recover_artifacts", `https://${GITHUB_API_HOST}${artsPath}`, apiHeaders, true);
     if (artsRes.timeout) return stop("request_timeout");
@@ -1350,12 +1648,11 @@ export async function runCollectCiRecover(opts: RunCollectCiRecoverOptions): Pro
     const buildArt = artsPage.artifacts.find((a) => a.id === artCheckRes.matched!.byRole.build?.id)!;
     const rawArt = artsPage.artifacts.find((a) => a.id === artCheckRes.matched!.byRole.raw?.id)!;
     if (buildArt.digest === null || rawArt.digest === null) return stop("artifact_digest_missing");
-    const artsSha = sha256Hex(artsRes.body);
+    const artsProjectionBytes = encodeExactJsonBytes(artsPage);
+    const artsSha = sha256Hex(artsProjectionBytes);
     calls.push({ seq: 3, phase: EXPECTED_RECOVER_PHASES[2], method: "GET", host: GITHUB_API_HOST, path: artsPath, status: 200, timed_out: false, response_file: "artifacts.json", response_sha256: artsSha });
 
     // 4-7. Download build.zip and raw.zip (one validated 302 each, no credentials to storage).
-    const planByRole = new Map<ArtifactRole, ExpectedArtifact>();
-    for (const e of source.plan.expected) planByRole.set(e.role, e);
     const zipBytesByRole = new Map<ArtifactRole, Uint8Array>();
     const zipShaByRole = new Map<ArtifactRole, string>();
 
@@ -1379,17 +1676,14 @@ export async function runCollectCiRecover(opts: RunCollectCiRecoverOptions): Pro
       if (blobRes.redirectError !== undefined) return stop(blobRes.redirectError);
       if (blobRes.status !== 200) return stop(`download_${role}_blob_http_${blobRes.status}`);
 
-      // Verify ZIP size & digest against metadata BEFORE unpacking.
-      const zipCheck = validateZipContents(blobRes.body, art, planByRole.get(role)!);
-      if (!zipCheck.ok) return stop(zipCheck.reason);
-
+      // Store raw ZIP bytes for Phase A metadata verification after both downloads finish.
       const zSha = sha256Hex(blobRes.body);
       zipBytesByRole.set(role, blobRes.body);
       zipShaByRole.set(role, zSha);
       calls.push({ seq: calls.length + 1, phase: blobPhase, method: "GET", host: blobHost, path: REDACTED_STORAGE_PATH, status: 200, timed_out: false, response_file: fileName, response_sha256: zSha });
     }
 
-    // 8. Final GET run — must match initial run identically (no run_attempt drift).
+    // 8. Final GET run — must match initial run identically (save allowlisted projection only).
     const finalRes = await doGet("recover_final_run", baseRunUrl, apiHeaders, true);
     if (finalRes.timeout) return stop("request_timeout");
     if (finalRes.status !== 200) return stop(`final_run_http_${finalRes.status}`);
@@ -1402,8 +1696,23 @@ export async function runCollectCiRecover(opts: RunCollectCiRecoverOptions): Pro
     if (finalRec.run_attempt !== 1n || !runsEqual(runRec, finalRec)) {
       return stop("final_run_changed");
     }
-    const finalSha = sha256Hex(finalRes.body);
+    const finalProjectionBytes = encodeExactJsonBytes(finalRec);
+    const finalSha = sha256Hex(finalProjectionBytes);
     calls.push({ seq: 8, phase: EXPECTED_RECOVER_PHASES[7], method: "GET", host: GITHUB_API_HOST, path: baseRunPath, status: 200, timed_out: false, response_file: "final.json", response_sha256: finalSha });
+
+    // Phase A: Verify BOTH archive sizes & SHA-256 digests against metadata BEFORE extracting either ZIP.
+    const buildMeta = checkZipMetadata(zipBytesByRole.get("build")!, buildArt);
+    if (!buildMeta.ok) return stop(buildMeta.reason);
+    const rawMeta = checkZipMetadata(zipBytesByRole.get("raw")!, rawArt);
+    if (!rawMeta.ok) return stop(rawMeta.reason);
+
+    // Phase B: Both archives verified by metadata — now extract and verify entries against plan.
+    const planByRole = new Map<ArtifactRole, ExpectedArtifact>();
+    for (const e of source.plan.expected) planByRole.set(e.role, e);
+    const buildEntry = extractAndCheckZipEntry(zipBytesByRole.get("build")!, planByRole.get("build")!, extractZipImpl);
+    if (!buildEntry.ok) return stop(buildEntry.reason);
+    const rawEntry = extractAndCheckZipEntry(zipBytesByRole.get("raw")!, planByRole.get("raw")!, extractZipImpl);
+    if (!rawEntry.ok) return stop(rawEntry.reason);
 
     // Re-verify source package BEFORE writing supplement.
     const recheck = validateRecoverySource(sourceDir, opts.requestId, opts.sourceCompleteSha256, target, expected);
@@ -1442,12 +1751,12 @@ export async function runCollectCiRecover(opts: RunCollectCiRecoverOptions): Pro
     const obsBytes = encodeExactJsonBytes(observation);
 
     const payloadByFile: Readonly<Record<(typeof RECOVERY_REQUIRED_DATA_FILES)[number], Uint8Array>> = {
-      "run.json": runRes.body,
-      "jobs.json": jobsRes.body,
-      "artifacts.json": artsRes.body,
+      "run.json": runProjectionBytes,
+      "jobs.json": jobsProjectionBytes,
+      "artifacts.json": artsProjectionBytes,
       "build.zip": zipBytesByRole.get("build")!,
       "raw.zip": zipBytesByRole.get("raw")!,
-      "final.json": finalRes.body,
+      "final.json": finalProjectionBytes,
       "observation.json": obsBytes,
     };
 
@@ -1481,7 +1790,7 @@ export async function runCollectCiRecover(opts: RunCollectCiRecoverOptions): Pro
     writeFileExclusiveAtomic(join(supplementDir, "complete.json"), encodeExactJsonBytes(completeManifest), true);
 
     // Run the exact same offline replay verifier on the newly written supplement.
-    const replayReport = replayRecoverySupplement(supplementDir, target, expected);
+    const replayReport = replayRecoverySupplement(supplementDir, target, expected, extractZipImpl);
     const ok = replayReport.result === "consistent" && replayReport.verified_zips === 2;
     return {
       ok,

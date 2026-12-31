@@ -8,6 +8,7 @@
  */
 
 import type { BootstrapSuccess } from "../ext/bootstrap.js";
+import type { BuildSuccessPolicyObligation } from "../ext/types.js";
 import {
   encodeBuildBinding,
   encodeBuildContext,
@@ -77,6 +78,21 @@ export function verifyBuildPlanBindings(
     if (plan.requirement.policyDigest !== bootstrap.policyBundleDigest) {
       throw new BuildContractError("BOOTSTRAP_MISMATCH", "requirement.policyDigest does not match bootstrap policyBundleDigest");
     }
+    if (bootstrap.policyBundle.schema !== "policy-bundle/2") {
+      throw new BuildContractError("BOOTSTRAP_MISMATCH", "build.success requires policy-bundle/2 (cannot activate via policy-bundle/1)");
+    }
+  }
+
+  const buildObligationsById = new Map<string, BuildSuccessPolicyObligation>();
+  if (bootstrap !== undefined && bootstrap.policyBundle.schema === "policy-bundle/2") {
+    for (const ob of bootstrap.policyBundle.obligations) {
+      if (ob.rule === "build.success") {
+        buildObligationsById.set(ob.id, ob);
+      }
+    }
+    if (buildObligationsById.size === 0) {
+      throw new BuildContractError("BOOTSTRAP_MISMATCH", "policy-bundle/2 contains no build.success obligations");
+    }
   }
 
   const seenReqKeys = new Set<string>();
@@ -103,8 +119,46 @@ export function verifyBuildPlanBindings(
     if (b.requirementRef !== requirementDigest) {
       throw new BuildContractError("BINDING_MISMATCH", `requests[${i}].binding.requirementRef mismatch`);
     }
-    if (bootstrap !== undefined && b.lockDigest !== bootstrap.lockDigest) {
-      throw new BuildContractError("BOOTSTRAP_MISMATCH", `requests[${i}].binding.lockDigest does not match bootstrap lockDigest`);
+    if (b.authorizationRef.length === 0) {
+      throw new BuildContractError("BINDING_MISMATCH", `requests[${i}].binding.authorizationRef must be non-empty`);
+    }
+    if (bootstrap !== undefined) {
+      if (b.lockDigest !== bootstrap.lockDigest) {
+        throw new BuildContractError("BOOTSTRAP_MISMATCH", `requests[${i}].binding.lockDigest does not match bootstrap lockDigest`);
+      }
+      const ob = buildObligationsById.get(b.obligationId);
+      if (!ob) {
+        throw new BuildContractError(
+          "BOOTSTRAP_MISMATCH",
+          `requests[${i}].binding.obligationId "${b.obligationId}" is not an activated build.success obligation in policy-bundle/2`,
+        );
+      }
+      if (
+        ob.target !== b.target ||
+        ob.rule !== plan.rule.ruleId ||
+        ob.ruleRevision !== plan.rule.revision ||
+        ob.method !== plan.method.methodId ||
+        ob.methodRevision !== plan.method.revision ||
+        ob.providerBinding !== b.providerBinding ||
+        ob.platform !== req.context.platform ||
+        ob.cgo !== req.context.cgo ||
+        JSON.stringify(ob.tags) !== JSON.stringify(req.context.tags) ||
+        JSON.stringify(ob.flags) !== JSON.stringify(req.context.flags) ||
+        ob.toolchain !== req.context.toolchain ||
+        ob.moduleDigest !== req.context.moduleDigest ||
+        ob.network !== req.context.network ||
+        ob.cache !== req.context.cache ||
+        ob.boundary !== req.context.boundary ||
+        ob.path !== req.context.path ||
+        ob.output !== req.context.output ||
+        ob.requires !== req.context.requires ||
+        ob.limitSeconds !== req.context.limitSeconds
+      ) {
+        throw new BuildContractError(
+          "BOOTSTRAP_MISMATCH",
+          `requests[${i}] does not match activated policy-bundle/2 obligation "${ob.id}"`,
+        );
+      }
     }
   }
 }
@@ -330,9 +384,29 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
   let hasConflict = false;
   let hasNonUsable = false;
 
+  // Track distinct (target, requestId, attempt) reproductions for required-path-no-generator.
+  const noGenAttemptsByTarget = new Map<string, Set<string>>();
+  for (const item of uniqueDeliveries) {
+    const { fact } = item.delivery;
+    const insp = item.inspection;
+    if (
+      item.subjectMatch &&
+      !conflictMessages.has(fact.messageId) &&
+      fact.output === "not-inspected" &&
+      insp.cause === "required-path-no-generator" &&
+      plan.subject.stable &&
+      plan.subject.omissions.length === 0
+    ) {
+      const set = noGenAttemptsByTarget.get(fact.actualTarget) ?? new Set<string>();
+      set.add(`${fact.binding.requestId}\0${fact.binding.attempt}`);
+      noGenAttemptsByTarget.set(fact.actualTarget, set);
+    }
+  }
+
   for (const [idx, item] of uniqueDeliveries.entries()) {
     const { fact, payloadDigest, material } = item.delivery;
     const insp = item.inspection;
+    const req = item.request;
 
     let state: BuildUseState;
     let reason: string;
@@ -348,31 +422,101 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
       state = "rejected";
       reason = "subject-mismatch";
       hasNonUsable = true;
-    } else if (
-      fact.output === "present" &&
-      insp.complete &&
-      insp.beforeCleanup &&
-      !fact.timeout &&
-      fact.exitCode === 0 &&
-      fact.wrapperExit === 0 &&
-      insp.cause === null
-    ) {
-      state = "usable";
-      reason = "verified-output";
-      isPassEvidence = true;
-    } else if (
-      fact.output === "absent" &&
-      insp.complete &&
-      insp.beforeCleanup &&
-      insp.cause !== null
-    ) {
-      state = "usable";
-      reason = insp.cause;
-      isFailureEvidence = true;
-    } else if (fact.output === "not-inspected" && insp.cause !== null) {
-      state = "usable";
-      reason = insp.cause;
-      isFailureEvidence = true;
+    } else if (fact.output === "present") {
+      const expectedArch = req.context.platform.includes("/")
+        ? req.context.platform.split("/")[1]!
+        : req.context.platform;
+      const matches = insp.after !== null ? insp.after.filter((a) => a.path === req.context.output) : [];
+      const artifact = matches.length === 1 ? matches[0]! : null;
+      const modeInt = artifact !== null && /^[0-7]{3,4}$/.test(artifact.mode) ? Number.parseInt(artifact.mode, 8) : null;
+      const isExecutable = modeInt !== null && (modeInt & 0o111) !== 0;
+
+      if (!fact.started) {
+        state = "insufficient";
+        reason = "not-started";
+        hasNonUsable = true;
+      } else if (fact.host !== plan.method.host) {
+        state = "insufficient";
+        reason = "host-mismatch";
+        hasNonUsable = true;
+      } else if (fact.terminalState !== "exit" || fact.timeout || fact.signal !== null || fact.exitCode !== 0 || fact.wrapperExit !== 0) {
+        state = "insufficient";
+        reason = "incomplete-execution";
+        hasNonUsable = true;
+      } else if (!material.complete) {
+        state = "insufficient";
+        reason = "incomplete-material";
+        hasNonUsable = true;
+      } else if (!insp.complete || !insp.beforeCleanup || insp.cause !== null) {
+        state = "insufficient";
+        reason = insp.cause ?? "incomplete-inspection";
+        hasNonUsable = true;
+      } else if (insp.after === null || artifact === null) {
+        state = "insufficient";
+        reason = "missing-after-inspection";
+        hasNonUsable = true;
+      } else if (!artifact.fresh) {
+        state = "insufficient";
+        reason = "stale-output";
+        hasNonUsable = true;
+      } else if (artifact.kind !== "regular") {
+        state = "insufficient";
+        reason = "output-kind-mismatch";
+        hasNonUsable = true;
+      } else if (req.context.requires === "regular-executable" && !isExecutable) {
+        state = "insufficient";
+        reason = "output-mode-mismatch";
+        hasNonUsable = true;
+      } else if (artifact.format.length === 0) {
+        state = "insufficient";
+        reason = "output-format-missing";
+        hasNonUsable = true;
+      } else if (artifact.arch !== expectedArch) {
+        state = "insufficient";
+        reason = "arch-mismatch";
+        hasNonUsable = true;
+      } else {
+        state = "usable";
+        reason = "verified-output";
+        isPassEvidence = true;
+      }
+    } else if (fact.output === "absent") {
+      const confirmedAbsent =
+        insp.complete &&
+        insp.beforeCleanup &&
+        insp.after !== null &&
+        insp.after.every((a) => a.path !== req.context.output);
+      if (confirmedAbsent && insp.cause === "required-output-missing") {
+        state = "usable";
+        reason = insp.cause;
+        isFailureEvidence = true;
+      } else {
+        state = "insufficient";
+        reason = insp.cause ?? "unproven-absence";
+        hasNonUsable = true;
+      }
+    } else if (fact.output === "not-inspected") {
+      if (insp.cause === "source") {
+        state = "usable";
+        reason = insp.cause;
+        isFailureEvidence = true;
+      } else if (insp.cause === "required-path-no-generator") {
+        const attempts = noGenAttemptsByTarget.get(fact.actualTarget);
+        const fullSubject = plan.subject.stable && plan.subject.omissions.length === 0;
+        if (fullSubject && attempts !== undefined && attempts.size >= 2) {
+          state = "usable";
+          reason = insp.cause;
+          isFailureEvidence = true;
+        } else {
+          state = "insufficient";
+          reason = fullSubject ? "unreproduced-missing-path" : "partial-subject";
+          hasNonUsable = true;
+        }
+      } else {
+        state = "insufficient";
+        reason = fact.diagnostic ?? insp.cause ?? "insufficient-evidence";
+        hasNonUsable = true;
+      }
     } else if (fact.output === "lost") {
       state = "insufficient";
       reason = "lost";

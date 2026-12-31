@@ -162,3 +162,38 @@ export function canonicalBuildJsonString(value: unknown): string {
 export function canonicalBuildDigest(value: unknown): string {
   return sha256PrefixedBytes(utf8Encode(canonicalBuildJsonString(value)));
 }
+
+/**
+ * Compare exact wire-byte identity (`rawDigest`) with canonical structural identity
+ * (`structuralDigest`) for two strict JSON payloads.
+ *
+ * Two representations with the same fields in different key orders or whitespace
+ * produce the same `structuralDigest` while keeping distinct `rawDigest` values.
+ */
+export function compareByteAndStructuralDigest(
+  bytesA: Uint8Array,
+  bytesB: Uint8Array,
+  options: BuildJsonParseOptions = {},
+): {
+  readonly rawDigestA: string;
+  readonly rawDigestB: string;
+  readonly structuralDigestA: string;
+  readonly structuralDigestB: string;
+  readonly sameRawBytes: boolean;
+  readonly sameStructure: boolean;
+} {
+  const parsedA = parseStrictBuildJsonBytes(bytesA, options);
+  const parsedB = parseStrictBuildJsonBytes(bytesB, options);
+  const rawDigestA = sha256PrefixedBytes(bytesA);
+  const rawDigestB = sha256PrefixedBytes(bytesB);
+  const structuralDigestA = canonicalBuildDigest(parsedA);
+  const structuralDigestB = canonicalBuildDigest(parsedB);
+  return {
+    rawDigestA,
+    rawDigestB,
+    structuralDigestA,
+    structuralDigestB,
+    sameRawBytes: rawDigestA === rawDigestB,
+    sameStructure: structuralDigestA === structuralDigestB,
+  };
+}

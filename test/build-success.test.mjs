@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   BuildContractError,
+  compareByteAndStructuralDigest,
   decodeBuildDeliveryBytes,
   decodeBuildReportBytes,
   decodeBuildSubjectV2Bytes,
@@ -735,6 +736,7 @@ test("E2E integration: bootstrap(policy-bundle/2) -> LocalSubject -> evaluate ->
       subject: v1Proj.subject,
       policyDigest: boot.policyBundleDigest,
       lockDigest: boot.lockDigest,
+      run: "b042-run-1",
     });
     const req = h.makeRequest("app");
     const d = h.makeDelivery(req);
@@ -765,14 +767,23 @@ test("E2E integration: bootstrap(policy-bundle/2) -> LocalSubject -> evaluate ->
     assert.equal(planRef.historicalOnly, true);
 
     // Failed evaluation before publish MUST preserve previous latest
+    const h2 = makePlanAndHelpers({
+      subject: v1Proj.subject,
+      policyDigest: boot.policyBundleDigest,
+      lockDigest: boot.lockDigest,
+      run: "b042-run-2",
+    });
+    const req2 = h2.makeRequest("app");
+    const d2 = h2.makeDelivery(req2);
+    const plan2 = { rule: h2.rule, method: h2.method, requirement: h2.requirement, subject: h2.subject, stop: null, requests: [req2] };
     const badRes = evaluateAndPublishBuildSuccess({
       worktreeRoot: repoDir,
       runId: "b042-run-2",
       bootstrap: boot,
       localSubject: cap.subject,
-      plan,
-      deliveries: [{ ...d.delivery, payloadDigest: `sha256:${"0".repeat(64)}` }],
-      review: { inspections: [d.inspection] },
+      plan: plan2,
+      deliveries: [{ ...d2.delivery, payloadDigest: `sha256:${"0".repeat(64)}` }],
+      review: { inspections: [d2.inspection] },
     });
     assert.equal(badRes.ok, false);
     assert.equal(badRes.reason, "PAYLOAD_DIGEST");
@@ -783,4 +794,257 @@ test("E2E integration: bootstrap(policy-bundle/2) -> LocalSubject -> evaluate ->
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
+});
+
+test("B-EXT-04.3 regressions: strict Pass/Fail preconditions, policy/worktree binding, macOS alias, and raw vs structural identity", () => {
+  // 1. Strict Pass preconditions: each gap yields Inconclusive (never false Pass)
+  const passMutations = [
+    ["after=null", (d, i) => { i.after = null; }],
+    ["fresh=false", (d, i) => { i.after[0].fresh = false; }],
+    ["material.complete=false", (d) => { d.material.complete = false; }],
+    ["arch mismatch", (d, i) => { i.after[0].arch = "arm64"; }],
+    ["non-executable mode", (d, i) => { i.after[0].mode = "0644"; }],
+    ["non-regular kind", (d, i) => { i.after[0].kind = "symlink"; }],
+    ["started=false", (d, i) => {
+      d.fact.started = false;
+      d.payloadDigest = sha256PrefixedBytes(encodeBuildFact(d.fact));
+      i.payloadDigest = d.payloadDigest;
+    }],
+    ["host mismatch", (d, i) => {
+      d.fact.host = "linux/arm64";
+      d.payloadDigest = sha256PrefixedBytes(encodeBuildFact(d.fact));
+      i.payloadDigest = d.payloadDigest;
+    }],
+  ];
+  for (const [label, mutate] of passMutations) {
+    const h = makePlanAndHelpers();
+    const r = h.makeRequest("app");
+    const { delivery, inspection } = h.makeDelivery(r);
+    mutate(delivery, inspection);
+    const out = evaluateBuildSuccess({
+      plan: { rule: h.rule, method: h.method, requirement: h.requirement, subject: h.subject, stop: null, requests: [r] },
+      deliveries: [delivery],
+      review: { inspections: [inspection] },
+    });
+    assert.equal(out.report.outcome, "Inconclusive", `${label} must be Inconclusive`);
+  }
+
+  // 2. Strict Fail preconditions: unproven absence, infrastructure cause, single attempt, partial subject
+  {
+    const h = makePlanAndHelpers();
+    const r = h.makeRequest("app");
+    const { delivery, inspection } = h.makeDelivery(r, {
+      output: "absent",
+      cause: "required-output-missing",
+      inspComplete: true,
+      beforeCleanup: true,
+    });
+    inspection.after = null;
+    const out = evaluateBuildSuccess({
+      plan: { rule: h.rule, method: h.method, requirement: h.requirement, subject: h.subject, stop: null, requests: [r] },
+      deliveries: [delivery],
+      review: { inspections: [inspection] },
+    });
+    assert.equal(out.report.outcome, "Inconclusive");
+  }
+  {
+    const h = makePlanAndHelpers();
+    const r = h.makeRequest("app");
+    const { delivery, inspection } = h.makeDelivery(r, {
+      exitCode: 1,
+      wrapperExit: 1,
+      output: "not-inspected",
+      diagnostic: "network hiccup",
+      cause: "infrastructure",
+      inspComplete: false,
+      beforeCleanup: false,
+    });
+    const out = evaluateBuildSuccess({
+      plan: { rule: h.rule, method: h.method, requirement: h.requirement, subject: h.subject, stop: null, requests: [r] },
+      deliveries: [delivery],
+      review: { inspections: [inspection] },
+    });
+    assert.equal(out.report.outcome, "Inconclusive");
+  }
+  {
+    // Single attempt + duplicate delivery replay does NOT satisfy required-path-no-generator reproduction
+    const h = makePlanAndHelpers();
+    const r1 = h.makeRequest("app", 1, "req-1");
+    const d1 = h.makeDelivery(r1, {
+      exitCode: 1,
+      wrapperExit: 1,
+      output: "not-inspected",
+      diagnostic: "cmd/app missing",
+      cause: "required-path-no-generator",
+      inspComplete: false,
+      beforeCleanup: false,
+    });
+    const outSingle = evaluateBuildSuccess({
+      plan: { rule: h.rule, method: h.method, requirement: h.requirement, subject: h.subject, stop: null, requests: [r1] },
+      deliveries: [d1.delivery, d1.delivery],
+      review: { inspections: [d1.inspection, d1.inspection] },
+    });
+    assert.equal(outSingle.report.outcome, "Inconclusive");
+
+    // Two distinct attempts on full subject DO satisfy reproduction -> Fail
+    const r2 = h.makeRequest("app", 2, "req-2");
+    const d2 = h.makeDelivery(r2, {
+      exitCode: 1,
+      wrapperExit: 1,
+      output: "not-inspected",
+      diagnostic: "cmd/app missing",
+      cause: "required-path-no-generator",
+      inspComplete: false,
+      beforeCleanup: false,
+    });
+    const outTwo = evaluateBuildSuccess({
+      plan: { rule: h.rule, method: h.method, requirement: h.requirement, subject: h.subject, stop: null, requests: [r1, r2] },
+      deliveries: [d1.delivery, d2.delivery],
+      review: { inspections: [d1.inspection, d2.inspection] },
+    });
+    assert.equal(outTwo.report.outcome, "Fail");
+
+    // Partial subject (non-empty omissions) with 2 attempts -> Inconclusive
+    const hPartial = makePlanAndHelpers({ subject: makeSubjectV1({ omissions: ["unreadable:cmd/app"] }) });
+    const pr1 = hPartial.makeRequest("app", 1, "req-1");
+    const pr2 = hPartial.makeRequest("app", 2, "req-2");
+    const pd1 = hPartial.makeDelivery(pr1, { exitCode: 1, wrapperExit: 1, output: "not-inspected", diagnostic: "cmd/app missing", cause: "required-path-no-generator", inspComplete: false, beforeCleanup: false });
+    const pd2 = hPartial.makeDelivery(pr2, { exitCode: 1, wrapperExit: 1, output: "not-inspected", diagnostic: "cmd/app missing", cause: "required-path-no-generator", inspComplete: false, beforeCleanup: false });
+    const outPartial = evaluateBuildSuccess({
+      plan: { rule: hPartial.rule, method: hPartial.method, requirement: hPartial.requirement, subject: hPartial.subject, stop: null, requests: [pr1, pr2] },
+      deliveries: [pd1.delivery, pd2.delivery],
+      review: { inspections: [pd1.inspection, pd2.inspection] },
+    });
+    assert.equal(outPartial.report.outcome, "Inconclusive");
+  }
+
+  // 3. Worktree binding, macOS symlink alias, foreign root, stale worktree, policy obligation mismatch, existing latest preserved
+  const repo = makeTempGitRepo("sha256");
+  const other = makeTempGitRepo("sha1");
+  const aliasParent = fs.mkdtempSync(path.join(os.tmpdir(), "sqf-b043-alias-"));
+  const aliasPath = path.join(aliasParent, "repo-link");
+  fs.symlinkSync(repo, aliasPath);
+  try {
+    const localSubject = captureLocalSubject({ startDir: repo, productId: "synth-product" }).subject;
+    const bootstrap = makeBootstrapForSubject(localSubject);
+    const subject = projectToBuildSubjectV1(localSubject).subject;
+
+    // Positive via macOS symlink alias
+    const hOk = makePlanAndHelpers({
+      subject,
+      run: "run-alias-ok",
+      policyDigest: bootstrap.policyBundleDigest,
+      lockDigest: bootstrap.lockDigest,
+    });
+    const rOk = hOk.makeRequest("app", 1, "req-app");
+    const dOk = hOk.makeDelivery(rOk);
+    const okRes = evaluateAndPublishBuildSuccess({
+      worktreeRoot: aliasPath,
+      runId: "run-alias-ok",
+      bootstrap,
+      localSubject,
+      plan: { subject, method: hOk.method, rule: hOk.rule, requirement: hOk.requirement, requests: [rOk], stop: null },
+      deliveries: [dOk.delivery],
+      review: { inspections: [dOk.inspection] },
+      expectedAuthorizationRef: "synth-allow",
+      expectedPointVersion: "p1",
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.evaluation.report.outcome, "Pass");
+
+    // Reject authorizationRef mismatch while preserving previous latest
+    const badAuth = evaluateAndPublishBuildSuccess({
+      worktreeRoot: repo,
+      runId: "run-alias-ok",
+      bootstrap,
+      localSubject,
+      plan: { subject, method: hOk.method, rule: hOk.rule, requirement: hOk.requirement, requests: [rOk], stop: null },
+      deliveries: [dOk.delivery],
+      review: { inspections: [dOk.inspection] },
+      expectedAuthorizationRef: "different-auth",
+    });
+    assert.equal(badAuth.ok, false);
+    assert.equal(badAuth.reason, "authorization_ref_mismatch");
+    assert.equal(readLatestPointer(repo).pointer.runId, "run-alias-ok");
+
+    // Reject foreign root (no latest created in other repo!)
+    const foreignRoot = evaluateAndPublishBuildSuccess({
+      worktreeRoot: other,
+      runId: "run-alias-ok",
+      bootstrap,
+      localSubject,
+      plan: { subject, method: hOk.method, rule: hOk.rule, requirement: hOk.requirement, requests: [rOk], stop: null },
+      deliveries: [dOk.delivery],
+      review: { inspections: [dOk.inspection] },
+    });
+    assert.equal(foreignRoot.ok, false);
+    assert.equal(readLatestPointer(other).ok, false);
+
+    // Reject foreign provider, obligation, flags, runId, fullOid
+    const badCases = [
+      () => {
+        const h = makePlanAndHelpers({ subject, run: "run-x", policyDigest: bootstrap.policyBundleDigest, lockDigest: bootstrap.lockDigest, providerBinding: "other/go" });
+        const r = h.makeRequest("app", 1, "req-app");
+        const d = h.makeDelivery(r);
+        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, runId: "run-x", bootstrap, localSubject, plan: { subject, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
+      },
+      () => {
+        const h = makePlanAndHelpers({ subject, run: "run-x", policyDigest: bootstrap.policyBundleDigest, lockDigest: bootstrap.lockDigest });
+        const r = h.makeRequest("app", 1, "req-app", { flags: ["-v"] });
+        const d = h.makeDelivery(r);
+        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, runId: "run-x", bootstrap, localSubject, plan: { subject, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
+      },
+      () => {
+        const h = makePlanAndHelpers({ subject, run: "run-x", policyDigest: bootstrap.policyBundleDigest, lockDigest: bootstrap.lockDigest });
+        const r = h.makeRequest("app", 1, "req-app");
+        r.binding.obligationId = "o-other";
+        const d = h.makeDelivery(r);
+        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, runId: "run-x", bootstrap, localSubject, plan: { subject, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
+      },
+      () => {
+        const h = makePlanAndHelpers({ subject, run: "run-mismatch", policyDigest: bootstrap.policyBundleDigest, lockDigest: bootstrap.lockDigest });
+        const r = h.makeRequest("app", 1, "req-app");
+        const d = h.makeDelivery(r);
+        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, runId: "run-x", bootstrap, localSubject, plan: { subject, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
+      },
+      () => {
+        const badSubj = { ...subject, fullOid: "b".repeat(64) };
+        const h = makePlanAndHelpers({ subject: badSubj, run: "run-x", policyDigest: bootstrap.policyBundleDigest, lockDigest: bootstrap.lockDigest });
+        const r = h.makeRequest("app", 1, "req-app");
+        const d = h.makeDelivery(r);
+        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, runId: "run-x", bootstrap, localSubject, plan: { subject: badSubj, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
+      },
+    ];
+    for (const runBad of badCases) {
+      const res = runBad();
+      assert.equal(res.ok, false);
+      assert.equal(readLatestPointer(repo).pointer.runId, "run-alias-ok");
+    }
+
+    // Mutate go.mod after capture -> stale worktree rejected, previous latest preserved
+    fs.appendFileSync(path.join(repo, "go.mod"), "// drifted\n");
+    const staleRes = evaluateAndPublishBuildSuccess({
+      worktreeRoot: repo,
+      runId: "run-stale",
+      bootstrap,
+      localSubject,
+      plan: { subject, method: hOk.method, rule: hOk.rule, requirement: hOk.requirement, requests: [rOk], stop: null },
+      deliveries: [dOk.delivery],
+      review: { inspections: [dOk.inspection] },
+    });
+    assert.equal(staleRes.ok, false);
+    assert.equal(staleRes.reason, "stale_worktree_subject");
+    assert.equal(readLatestPointer(repo).pointer.runId, "run-alias-ok");
+  } finally {
+    fs.rmSync(aliasParent, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(other, { recursive: true, force: true });
+  }
+
+  // 4. Byte vs structural identity boundary (same fields, different key order/whitespace)
+  const rawA = utf8Encode('{"a":1,"b":"x"}');
+  const rawB = utf8Encode('{ "b": "x", "a": 1 }');
+  const cmp = compareByteAndStructuralDigest(rawA, rawB);
+  assert.equal(cmp.sameRawBytes, false);
+  assert.equal(cmp.sameStructure, true);
 });

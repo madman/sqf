@@ -149,22 +149,17 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
       );
     }
 
-    // 3. Independent anchor verification (catches byte tampering with recomputed internal digests
-    //    AND refuses imports that have no independent anchor confirmation at all).
+    // File hashes alone do not cover observedAt, origin or claim metadata.
     const fileAnchors = task.independentAnchor.expectedFileDigests;
-    const hasManifestAnchor = task.independentAnchor.manifestRawDigest !== null;
-    const hasAllFileAnchors =
-      fileAnchors !== undefined &&
-      manifest.files.length > 0 &&
-      manifest.files.every((f) => typeof fileAnchors[f.name] === "string" && fileAnchors[f.name]!.length > 0);
-    if (!hasManifestAnchor && !hasAllFileAnchors) {
+    const manifestAnchor = task.independentAnchor.manifestRawDigest;
+    if (!manifestAnchor) {
       return refuse(
         "ANCHOR_MISMATCH",
         "missing-independent-anchor",
-        "Independent confirmation (manifestRawDigest or expectedFileDigests for all declared files) is required",
+        "An independently pinned raw manifest digest is required for evidence reuse",
       );
     }
-    if (hasManifestAnchor && task.independentAnchor.manifestRawDigest !== rawManifestDigest) {
+    if (manifestAnchor !== rawManifestDigest) {
       return refuse(
         "ANCHOR_MISMATCH",
         "manifest-anchor-mismatch",

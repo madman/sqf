@@ -143,7 +143,7 @@ export const DEFAULT_BUILD_IMPORT_BUDGETS: BuildImportBudgets = {
 };
 
 export interface BuildImportIndependentAnchor {
-  /** Expected SHA-256 (`sha256:<64 hex>`) of exact raw manifest bytes before parsing, or null if not pinned. */
+  /** Expected SHA-256 (`sha256:<64 hex>`) of exact raw manifest bytes before parsing, or null for unpinned input, which is refused even with file digests. */
   readonly manifestRawDigest: string | null;
   /** Optional map of filename -> expected exact raw SHA-256 (`sha256:<64 hex>`). */
   readonly expectedFileDigests?: Readonly<Record<string, string>>;

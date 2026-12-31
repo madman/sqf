@@ -1182,3 +1182,26 @@ test("9. synthetic historical facts.json with fractional elapsedSeconds -> UNSUP
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("file digests cannot establish freshness without independently pinned manifest metadata", () => {
+  const repo = makeTempGitRepo();
+  try {
+    const f = makeFixture(repo);
+    const old = structuredClone(f.manifest);
+    old.origin.observedAt = "2026-12-31T10:00:00Z";
+    const oldBytes = encodeBuildImportManifest(old);
+    const oldDigest = sha256PrefixedBytes(oldBytes);
+    const check = (manifestBytes, manifestRawDigest) => evaluateBuildImport({
+      task: { ...f.task, independentAnchor: { ...f.task.independentAnchor, manifestRawDigest } },
+      manifestBytes,
+      roleBytes: f.roleBytes,
+      review: { inspections: f.inspections },
+    });
+    assert.equal(check(oldBytes, oldDigest).error?.reason, "material-expired");
+    assert.equal(check(f.manifestBytes, oldDigest).error?.reason, "manifest-anchor-mismatch");
+    assert.equal(check(f.manifestBytes, null).error?.reason, "missing-independent-anchor");
+    assert.equal(check(f.manifestBytes, f.manifestRawDigest).report?.outcome, "Pass");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

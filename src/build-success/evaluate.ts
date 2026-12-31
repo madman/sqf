@@ -324,32 +324,111 @@ export interface EvaluateBuildSuccessInput {
   readonly bootstrap?: BootstrapSuccess;
 }
 
-/**
- * Evaluate build.success from separated trusted inputs:
- * - plan (rule, method, requirement, subject, stop, requests)
- * - deliveries (provider fact, payloadDigest, material)
- * - review (independent artifact inspection / attribution)
- * - optional bootstrap (verified E-07/B-EXT-02 chain)
- */
-export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEvaluationOutput {
-  const { plan, deliveries, review, bootstrap } = input;
-  const { summary, uniqueDeliveries, conflictMessages } = verifyAndIndexDeliveries(
-    plan,
-    deliveries,
-    review,
-    bootstrap,
-  );
+export interface NormalizedBuildEvidenceItem {
+  readonly messageId: string;
+  readonly obligationId: string;
+  readonly payloadDigest: string;
+  readonly materialDigest: string;
+  readonly materialComplete: boolean;
+  readonly origin: string;
+  readonly subjectMatch: boolean;
+  readonly inConflict: boolean;
+  readonly actualTarget: string;
+  readonly contextDigest: string;
+  readonly runScopeKey: string;
+  readonly attemptNumber: number | null;
+  readonly host: string;
+  readonly started: boolean;
+  readonly terminalState: "exit" | "timeout";
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly timeout: boolean;
+  readonly wrapperExit: number;
+  readonly diagnostic: string | null;
+  readonly output: BuildDelivery["fact"]["output"];
+  readonly expectedOutputPath: string;
+  readonly expectedPlatform: string;
+  readonly expectedRequires: string;
+  readonly inspection: BuildInspection;
+}
 
-  const { applicability, activation, resolution, targets } = plan.requirement;
-  const expected = targets === null ? null : [...targets];
+export interface ScoreBuildEvidenceInput {
+  readonly applicability: BuildReport["applicability"];
+  readonly activation: BuildReport["activation"];
+  readonly resolution: BuildReport["resolution"];
+  readonly expectedTargets: readonly string[] | null;
+  readonly expectedHost: string;
+  readonly subjectStable: boolean;
+  readonly subjectOmissionsCount: number;
+  readonly stopReason: string | null;
+  readonly items: readonly NormalizedBuildEvidenceItem[];
+  readonly duplicates: readonly string[];
+  readonly conflicts: readonly string[];
+  readonly foreignSubjects: readonly string[];
+  readonly uniquePayloadDigests: readonly string[];
+  readonly defaultReconciliation?: string;
+}
+
+function isCompatibleExecutableFormat(platform: string, format: string): boolean {
+  const [expectedOs, expectedArch] = platform.split("/");
+  if (expectedOs === "linux") {
+    if (expectedArch === "amd64" || expectedArch === "arm64") {
+      return format === "ELF64";
+    }
+    return format === "ELF64" || format === "ELF32";
+  }
+  if (expectedOs === "darwin") {
+    return format.startsWith("Mach-O");
+  }
+  if (expectedOs === "windows") {
+    return format.startsWith("PE");
+  }
+  return false;
+}
+
+/**
+ * Pure shared B-EXT-04.4 scoring function for both direct verification and local import.
+ *
+ * Applies identical preconditions for Pass, Fail, Inconclusive, and Not Evaluated,
+ * never fabricating missing primary identifiers (attemptNumber may be null in imports).
+ */
+export function scoreBuildEvidenceItems(input: ScoreBuildEvidenceInput): BuildEvaluationOutput {
+  const {
+    applicability,
+    activation,
+    resolution,
+    expectedTargets,
+    expectedHost,
+    subjectStable,
+    subjectOmissionsCount,
+    stopReason,
+    items,
+    duplicates,
+    conflicts,
+    foreignSubjects,
+    uniquePayloadDigests,
+  } = input;
+
+  const expected = expectedTargets === null ? null : [...expectedTargets];
 
   const shouldNotEvaluate =
-    plan.stop !== null ||
+    stopReason !== null ||
     applicability !== "Applicable" ||
     activation !== "Active" ||
     resolution !== "Resolved";
 
   if (shouldNotEvaluate) {
+    const reconciliation =
+      stopReason ??
+      (applicability === "Not Applicable"
+        ? "no-obligation"
+        : applicability === "Unknown"
+          ? "unknown-target"
+          : resolution === "Unresolved"
+            ? "inventory-unbound"
+            : activation === "Inactive"
+              ? "inactive"
+              : (input.defaultReconciliation ?? "not-evaluated"));
     const report: BuildReport = {
       schema: "lab.build.report/1",
       applicability,
@@ -359,20 +438,20 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
       observed: [],
       missing: expected === null ? null : [...expected],
       unexpected: [],
-      duplicates: summary.duplicates,
-      conflicts: summary.conflicts,
+      duplicates: [...duplicates],
+      conflicts: [...conflicts],
       useRefs: [],
       productCompleteness: "undetermined",
-      reconciliation: defaultStopReason(plan),
+      reconciliation,
       evaluationState: "Not Evaluated",
     };
     return {
       uses: [],
       report,
-      duplicates: summary.duplicates,
-      conflicts: summary.conflicts,
-      foreignSubjects: summary.foreignSubjects,
-      uniquePayloadDigests: summary.uniquePayloadDigests,
+      duplicates: [...duplicates],
+      conflicts: [...conflicts],
+      foreignSubjects: [...foreignSubjects],
+      uniquePayloadDigests: [...uniquePayloadDigests],
     };
   }
 
@@ -384,73 +463,42 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
   let hasConflict = false;
   let hasNonUsable = false;
 
-  // Track distinct attempt numbers per (run, obligationId, pointVersion, target, contextDigest)
-  // for required-path-no-generator reproduction.
-  const noGenAttemptKey = (fact: BuildDelivery["fact"]): string =>
-    JSON.stringify([
-      fact.binding.run,
-      fact.binding.obligationId,
-      fact.binding.pointVersion,
-      fact.actualTarget,
-      fact.binding.contextDigest,
-    ]);
-  const hasConsistentFailureExecution = (fact: BuildDelivery["fact"]): boolean =>
-    fact.started &&
-    fact.host === plan.method.host &&
-    fact.terminalState === "exit" &&
-    !fact.timeout &&
-    fact.signal === null &&
-    fact.exitCode !== null &&
-    fact.exitCode !== 0;
+  const hasConsistentFailureExecution = (item: NormalizedBuildEvidenceItem): boolean =>
+    item.started &&
+    item.host === expectedHost &&
+    item.terminalState === "exit" &&
+    !item.timeout &&
+    item.signal === null &&
+    item.exitCode !== null &&
+    item.exitCode !== 0;
 
   const noGenAttemptsByScope = new Map<string, Set<number>>();
-  for (const item of uniqueDeliveries) {
-    const { fact } = item.delivery;
-    const insp = item.inspection;
+  for (const item of items) {
     if (
       item.subjectMatch &&
-      !conflictMessages.has(fact.messageId) &&
-      fact.output === "not-inspected" &&
-      insp.cause === "required-path-no-generator" &&
-      plan.subject.stable &&
-      plan.subject.omissions.length === 0 &&
-      hasConsistentFailureExecution(fact)
+      !item.inConflict &&
+      item.attemptNumber !== null &&
+      item.output === "not-inspected" &&
+      item.inspection.cause === "required-path-no-generator" &&
+      subjectStable &&
+      subjectOmissionsCount === 0 &&
+      hasConsistentFailureExecution(item)
     ) {
-      const scopeKey = noGenAttemptKey(fact);
-      const set = noGenAttemptsByScope.get(scopeKey) ?? new Set<number>();
-      set.add(fact.binding.attempt);
-      noGenAttemptsByScope.set(scopeKey, set);
+      const set = noGenAttemptsByScope.get(item.runScopeKey) ?? new Set<number>();
+      set.add(item.attemptNumber);
+      noGenAttemptsByScope.set(item.runScopeKey, set);
     }
   }
 
-  const isCompatibleExecutableFormat = (platform: string, format: string): boolean => {
-    const [expectedOs, expectedArch] = platform.split("/");
-    if (expectedOs === "linux") {
-      if (expectedArch === "amd64" || expectedArch === "arm64") {
-        return format === "ELF64";
-      }
-      return format === "ELF64" || format === "ELF32";
-    }
-    if (expectedOs === "darwin") {
-      return format.startsWith("Mach-O");
-    }
-    if (expectedOs === "windows") {
-      return format.startsWith("PE");
-    }
-    return false;
-  };
-
-  for (const [idx, item] of uniqueDeliveries.entries()) {
-    const { fact, payloadDigest, material } = item.delivery;
+  for (const [idx, item] of items.entries()) {
     const insp = item.inspection;
-    const req = item.request;
 
     let state: BuildUseState;
     let reason: string;
     let isFailureEvidence = false;
     let isPassEvidence = false;
 
-    if (conflictMessages.has(fact.messageId)) {
+    if (item.inConflict) {
       state = "conflict";
       reason = "message-conflict";
       hasConflict = true;
@@ -459,28 +507,28 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
       state = "rejected";
       reason = "subject-mismatch";
       hasNonUsable = true;
-    } else if (fact.output === "present") {
-      const expectedArch = req.context.platform.includes("/")
-        ? req.context.platform.split("/")[1]!
-        : req.context.platform;
-      const matches = insp.after !== null ? insp.after.filter((a) => a.path === req.context.output) : [];
+    } else if (item.output === "present") {
+      const expectedArch = item.expectedPlatform.includes("/")
+        ? item.expectedPlatform.split("/")[1]!
+        : item.expectedPlatform;
+      const matches = insp.after !== null ? insp.after.filter((a) => a.path === item.expectedOutputPath) : [];
       const artifact = matches.length === 1 ? matches[0]! : null;
       const modeInt = artifact !== null && /^[0-7]{3,4}$/.test(artifact.mode) ? Number.parseInt(artifact.mode, 8) : null;
       const isExecutable = modeInt !== null && (modeInt & 0o111) !== 0;
 
-      if (!fact.started) {
+      if (!item.started) {
         state = "insufficient";
         reason = "not-started";
         hasNonUsable = true;
-      } else if (fact.host !== plan.method.host) {
+      } else if (item.host !== expectedHost) {
         state = "insufficient";
         reason = "host-mismatch";
         hasNonUsable = true;
-      } else if (fact.terminalState !== "exit" || fact.timeout || fact.signal !== null || fact.exitCode !== 0 || fact.wrapperExit !== 0) {
+      } else if (item.terminalState !== "exit" || item.timeout || item.signal !== null || item.exitCode !== 0 || item.wrapperExit !== 0) {
         state = "insufficient";
         reason = "incomplete-execution";
         hasNonUsable = true;
-      } else if (!material.complete) {
+      } else if (!item.materialComplete) {
         state = "insufficient";
         reason = "incomplete-material";
         hasNonUsable = true;
@@ -500,11 +548,11 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
         state = "insufficient";
         reason = "output-kind-mismatch";
         hasNonUsable = true;
-      } else if (req.context.requires === "regular-executable" && !isExecutable) {
+      } else if (item.expectedRequires === "regular-executable" && !isExecutable) {
         state = "insufficient";
         reason = "output-mode-mismatch";
         hasNonUsable = true;
-      } else if (artifact.format.length === 0 || (req.context.requires === "regular-executable" && !isCompatibleExecutableFormat(req.context.platform, artifact.format))) {
+      } else if (artifact.format.length === 0 || (item.expectedRequires === "regular-executable" && !isCompatibleExecutableFormat(item.expectedPlatform, artifact.format))) {
         state = "insufficient";
         reason = "format-mismatch";
         hasNonUsable = true;
@@ -517,40 +565,40 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
         reason = "verified-output";
         isPassEvidence = true;
       }
-    } else if (fact.output === "absent") {
+    } else if (item.output === "absent") {
       const confirmedAbsent =
-        fact.started &&
-        fact.host === plan.method.host &&
-        fact.terminalState === "exit" &&
-        !fact.timeout &&
-        fact.signal === null &&
-        fact.exitCode === 0 &&
-        fact.wrapperExit === 0 &&
+        item.started &&
+        item.host === expectedHost &&
+        item.terminalState === "exit" &&
+        !item.timeout &&
+        item.signal === null &&
+        item.exitCode === 0 &&
+        item.wrapperExit === 0 &&
         insp.complete &&
         insp.beforeCleanup &&
         insp.after !== null &&
-        insp.after.every((a) => a.path !== req.context.output);
+        insp.after.every((a) => a.path !== item.expectedOutputPath);
       if (confirmedAbsent && insp.cause === "required-output-missing") {
         state = "usable";
         reason = insp.cause;
         isFailureEvidence = true;
       } else {
         state = "insufficient";
-        reason = !fact.started ? "not-started" : (insp.cause ?? "unproven-absence");
+        reason = !item.started ? "not-started" : (insp.cause ?? "unproven-absence");
         hasNonUsable = true;
       }
-    } else if (fact.output === "not-inspected") {
-      if (!hasConsistentFailureExecution(fact)) {
+    } else if (item.output === "not-inspected") {
+      if (!hasConsistentFailureExecution(item)) {
         state = "insufficient";
-        reason = !fact.started ? "not-started" : "inconsistent-execution";
+        reason = !item.started ? "not-started" : "inconsistent-execution";
         hasNonUsable = true;
       } else if (insp.cause === "source") {
         state = "usable";
         reason = insp.cause;
         isFailureEvidence = true;
       } else if (insp.cause === "required-path-no-generator") {
-        const attempts = noGenAttemptsByScope.get(noGenAttemptKey(fact));
-        const fullSubject = plan.subject.stable && plan.subject.omissions.length === 0;
+        const attempts = noGenAttemptsByScope.get(item.runScopeKey);
+        const fullSubject = subjectStable && subjectOmissionsCount === 0;
         if (fullSubject && attempts !== undefined && attempts.size >= 2) {
           state = "usable";
           reason = insp.cause;
@@ -562,20 +610,20 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
         }
       } else {
         state = "insufficient";
-        reason = fact.diagnostic ?? insp.cause ?? "insufficient-evidence";
+        reason = item.diagnostic ?? insp.cause ?? "insufficient-evidence";
         hasNonUsable = true;
       }
-    } else if (fact.output === "lost") {
+    } else if (item.output === "lost") {
       state = "insufficient";
       reason = "lost";
       hasNonUsable = true;
-    } else if (fact.output === "partial") {
+    } else if (item.output === "partial") {
       state = "insufficient";
       reason = "partial";
       hasNonUsable = true;
     } else {
       state = "insufficient";
-      reason = fact.diagnostic ?? insp.cause ?? "insufficient-evidence";
+      reason = item.diagnostic ?? insp.cause ?? "insufficient-evidence";
       hasNonUsable = true;
     }
 
@@ -583,13 +631,13 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
       schema: "lab.build.use/1",
       useId: `u${idx}`,
       claimRef: "build-output",
-      obligationId: fact.binding.obligationId,
-      messageId: fact.messageId,
-      payloadDigest,
-      materialRefs: [material.digest],
+      obligationId: item.obligationId,
+      messageId: item.messageId,
+      payloadDigest: item.payloadDigest,
+      materialRefs: [item.materialDigest],
       integrity: "verified",
-      assurance: fact.origin === "synthetic" ? "simulated" : "recorded",
-      freshness: fact.origin === "synthetic" ? "fixture-only" : "captured",
+      assurance: item.origin === "synthetic" ? "simulated" : "recorded",
+      freshness: item.origin === "synthetic" ? "fixture-only" : "captured",
       bindingChecks: {
         subject: item.subjectMatch,
         request: true,
@@ -600,12 +648,12 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
     uses.push(use);
 
     if (state !== "rejected") {
-      if (!observedSet.has(fact.actualTarget)) {
-        observedSet.add(fact.actualTarget);
-        observed.push(fact.actualTarget);
+      if (!observedSet.has(item.actualTarget)) {
+        observedSet.add(item.actualTarget);
+        observed.push(item.actualTarget);
       }
       if (isPassEvidence) {
-        usablePassTargets.add(fact.actualTarget);
+        usablePassTargets.add(item.actualTarget);
       }
       if (isFailureEvidence) {
         hasAttributedFailure = true;
@@ -652,8 +700,8 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
     observed,
     missing,
     unexpected,
-    duplicates: summary.duplicates,
-    conflicts: summary.conflicts,
+    duplicates: [...duplicates],
+    conflicts: [...conflicts],
     useRefs: uses.map((u) => u.useId),
     productCompleteness: "undetermined",
     reconciliation,
@@ -664,9 +712,80 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
   return {
     uses,
     report,
+    duplicates: [...duplicates],
+    conflicts: [...conflicts],
+    foreignSubjects: [...foreignSubjects],
+    uniquePayloadDigests: [...uniquePayloadDigests],
+  };
+}
+
+/**
+ * Evaluate build.success from separated trusted inputs:
+ * - plan (rule, method, requirement, subject, stop, requests)
+ * - deliveries (provider fact, payloadDigest, material)
+ * - review (independent artifact inspection / attribution)
+ * - optional bootstrap (verified E-07/B-EXT-02 chain)
+ */
+export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEvaluationOutput {
+  const { plan, deliveries, review, bootstrap } = input;
+  const { summary, uniqueDeliveries, conflictMessages } = verifyAndIndexDeliveries(
+    plan,
+    deliveries,
+    review,
+    bootstrap,
+  );
+
+  const normalizedItems: NormalizedBuildEvidenceItem[] = uniqueDeliveries.map((item) => {
+    const { fact, payloadDigest, material } = item.delivery;
+    return {
+      messageId: fact.messageId,
+      obligationId: fact.binding.obligationId,
+      payloadDigest,
+      materialDigest: material.digest,
+      materialComplete: material.complete,
+      origin: fact.origin,
+      subjectMatch: item.subjectMatch,
+      inConflict: conflictMessages.has(fact.messageId),
+      actualTarget: fact.actualTarget,
+      contextDigest: fact.binding.contextDigest,
+      runScopeKey: JSON.stringify([
+        fact.binding.run,
+        fact.binding.obligationId,
+        fact.binding.pointVersion,
+        fact.actualTarget,
+        fact.binding.contextDigest,
+      ]),
+      attemptNumber: fact.binding.attempt,
+      host: fact.host,
+      started: fact.started,
+      terminalState: fact.terminalState,
+      exitCode: fact.exitCode,
+      signal: fact.signal,
+      timeout: fact.timeout,
+      wrapperExit: fact.wrapperExit,
+      diagnostic: fact.diagnostic,
+      output: fact.output,
+      expectedOutputPath: item.request.context.output,
+      expectedPlatform: item.request.context.platform,
+      expectedRequires: item.request.context.requires,
+      inspection: item.inspection,
+    };
+  });
+
+  return scoreBuildEvidenceItems({
+    applicability: plan.requirement.applicability,
+    activation: plan.requirement.activation,
+    resolution: plan.requirement.resolution,
+    expectedTargets: plan.requirement.targets,
+    expectedHost: plan.method.host,
+    subjectStable: plan.subject.stable,
+    subjectOmissionsCount: plan.subject.omissions.length,
+    stopReason: plan.stop,
+    items: normalizedItems,
     duplicates: summary.duplicates,
     conflicts: summary.conflicts,
     foreignSubjects: summary.foreignSubjects,
     uniquePayloadDigests: summary.uniquePayloadDigests,
-  };
+    defaultReconciliation: defaultStopReason(plan),
+  });
 }

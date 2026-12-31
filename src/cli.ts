@@ -56,6 +56,8 @@ import { formatReportJson } from "./report/json.js";
 import { RouteDecodeError, decodeRouteInputBytes } from "./route/decode.js";
 import { formatRouteReportJson } from "./route/report.js";
 import { route } from "./route/route.js";
+import { formatSuggestTerminal } from "./suggest/format.js";
+import { runSuggest } from "./suggest/run.js";
 import {
   formatValidationResultJson,
   validateExternalFiles,
@@ -537,9 +539,44 @@ async function runCollectCi(args: readonly string[]): Promise<number> {
   return 2;
 }
 
+async function runSuggestCli(args: readonly string[]): Promise<number> {
+  if (args.length !== 1) {
+    writeStderr("usage: sqf suggest");
+    return 2;
+  }
+
+  let result;
+  try {
+    result = runSuggest({ startDir: process.cwd() });
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    writeStderr(`internal suggest error: ${detail}`);
+    return 1;
+  }
+
+  if (!result.ok) {
+    const detail = result.detail !== undefined ? `: ${result.detail}` : "";
+    writeStderr(`suggest failed (${result.reason})${detail}`);
+    return 1;
+  }
+
+  try {
+    await writeStdoutAll(formatSuggestTerminal(result));
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    writeStderr(`cannot write output: ${detail}`);
+    return 1;
+  }
+
+  return 0;
+}
+
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
   const command = args[0];
+  if (command === "suggest") {
+    return runSuggestCli(args);
+  }
   if (command === "collect-ci") {
     return runCollectCi(args);
   }
@@ -563,7 +600,7 @@ async function main(): Promise<number> {
     filePath.length === 0
   ) {
     writeStderr(
-      "usage: sqf <demo|reconcile|route> FILE | sqf import-ci --control CONTROL.json --case CASE.json | sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR | sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report REPORT.json --evidence DIR | sqf replay-ci DIR | sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256 | sqf collect-ci recover REQUEST_ID --source-sha256 SOURCE_COMPLETE_SHA256",
+      "usage: sqf <demo|reconcile|route> FILE | sqf suggest | sqf import-ci --control CONTROL.json --case CASE.json | sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR | sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report REPORT.json --evidence DIR | sqf replay-ci DIR | sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256 | sqf collect-ci recover REQUEST_ID --source-sha256 SOURCE_COMPLETE_SHA256",
     );
     return 2;
   }

@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { verifyAndPrepareBootstrap } from "../ext/bootstrap.js";
 import { captureLocalSubject } from "../local-subject/snapshot.js";
@@ -67,25 +68,40 @@ export function runSuggest(options: SuggestOptions): SuggestResult {
   let activation: SuggestActivationInfo;
   let bootstrapMarkers;
   if (options.bootstrap !== undefined) {
-    const bootRes = verifyAndPrepareBootstrap({
-      ...options.bootstrap,
-      contextDigest: options.bootstrap.contextDigest,
-      worktreeRoot: options.bootstrap.worktreeRoot ?? gitRoot,
-    });
-    if (!bootRes.ok) {
-      activation = {
+    const reject = (reason: string, detail?: string): SuggestResult => ({
+      ok: false,
+      reason: "activation_verification_failed",
+      detail: detail ? `${reason}: ${detail}` : reason,
+      activation: {
         status: "rejected",
         verified: false,
-        reason: bootRes.reason,
-        ...(bootRes.detail !== undefined ? { detail: bootRes.detail } : {}),
-      };
-      return {
-        ok: false,
-        reason: "activation_verification_failed",
-        detail: bootRes.detail ? `${bootRes.reason}: ${bootRes.detail}` : bootRes.reason,
-        activation,
-      };
+        reason,
+        ...(detail !== undefined ? { detail } : {}),
+      },
+    });
+    // The factory supplies authority. The current capture supplies the worktree.
+    const binding = options.bootstrap;
+    if (binding.worktreeRoot !== undefined) {
+      try {
+        if (realpathSync(binding.worktreeRoot) !== realpathSync(gitRoot)) {
+          return reject("worktree-root-mismatch");
+        }
+      } catch {
+        return reject("worktree-root-unavailable");
+      }
     }
+    if (binding.trust.expectedProduct !== subject.product.id) {
+      return reject("product-mismatch");
+    }
+    if (binding.contextDigest !== subject.manifestDigest) {
+      return reject("context-mismatch");
+    }
+    const bootRes = verifyAndPrepareBootstrap({
+      ...binding,
+      contextDigest: subject.manifestDigest,
+      worktreeRoot: gitRoot,
+    });
+    if (!bootRes.ok) return reject(bootRes.reason, bootRes.detail);
     activation = {
       status: "verified",
       verified: true,

@@ -9,11 +9,12 @@ import {
   rmSync,
   symlinkSync,
   writeFileSync,
+  realpathSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
-import { canonicalDigest } from "../dist/ext/canonical.js";
+import { canonicalDigest, resolveLocalLock, sha256Digest } from "../dist/ext/index.js";
 import {
   buildMarkerCatalog,
   discoverFromSubject,
@@ -420,7 +421,10 @@ test("D05: determinism, duplicates, conflict, foreign context, unstable capture,
 
 test("D06: failed bootstrap trust verification does not silently fall back to defaults", () => {
   withTempRepo("sha256", { "api/go.mod": "module example.invalid/s\n" }, (root) => {
+    const snap = captureLocalSubject({ startDir: root, productId: "example" });
+    assert.equal(snap.ok, true);
     const res = runSuggest({
+      productId: "example",
       startDir: root,
       bootstrap: {
         trust: {
@@ -440,13 +444,224 @@ test("D06: failed bootstrap trust verification does not silently fall back to de
         resolutionPolicyBytes: new TextEncoder().encode("{}"),
         catalogBytes: new TextEncoder().encode("{}"),
         blobs: new Map(),
-        contextDigest: `sha256:${"b".repeat(64)}`,
+        contextDigest: snap.subject.manifestDigest,
       },
     });
     assert.equal(res.ok, false);
     assert.equal(res.reason, "activation_verification_failed");
     assert.equal(res.activation?.status, "rejected");
     assert.equal(res.activation?.verified, false);
+    assert.equal(res.activation?.reason, "schema-bootstrap");
+  });
+});
+
+function makeValidBootstrapForSubject(subject, { product = "alpha", scope = "pilot" } = {}) {
+  const enc = (obj) => new TextEncoder().encode(JSON.stringify(obj, null, 2));
+  const prefix = "unit.test";
+  const authority = "unit-auth";
+  const adopter = "unit-owner";
+  const cap = { id: "check", point: "verification", contract: "1.0.0", method: "perf", methodRevision: "1.0.0" };
+  const art = new TextEncoder().encode("inert-unit-artifact\n");
+  const artDigest = sha256Digest(art);
+  const manifestBytes = enc({
+    schema: "manifest/1",
+    path: `${prefix}/verifier`,
+    revision: "1.0.0",
+    authority,
+    variants: [{ platform: "generic", digest: artDigest }],
+    capabilities: [cap],
+    dependencies: [],
+    requested: [],
+  });
+  const manifestDigest = sha256Digest(manifestBytes);
+  const blobs = new Map([
+    [artDigest, art],
+    [manifestDigest, manifestBytes],
+  ]);
+  const desiredBytes = enc({
+    schema: "desired/1",
+    scope,
+    platform: "generic",
+    roots: [{ path: `${prefix}/verifier`, revision: "1.0.0", capability: cap }],
+  });
+  const resolutionPolicyBytes = enc({
+    schema: "policy/1",
+    owners: [{ path: `${prefix}/verifier`, authority }],
+    sources: ["local:primary"],
+    maxNodes: 8,
+  });
+  const catalogBytes = enc({
+    schema: "catalog/1",
+    entries: [{ path: `${prefix}/verifier`, revision: "1.0.0", locator: "local:primary", manifestDigest }],
+  });
+  const lockRes = resolveLocalLock({
+    desiredBytes,
+    policyBytes: resolutionPolicyBytes,
+    catalogBytes,
+    blobs,
+  });
+  assert.equal(lockRes.ok, true);
+
+  const markers = [
+    {
+      schema: "marker/1",
+      type: `${prefix}/go-marker`,
+      revision: "1.0.0",
+      filename: "go.mod",
+      label: "Go",
+      operator: "regular-file-name",
+    },
+  ];
+  const policyBundle = {
+    schema: "policy-bundle/1",
+    path: `${prefix}/policy`,
+    revision: "1.0.0",
+    obligations: [
+      { id: "ob-1", target: "api", rps: "50", limitMs: "250", method: "perf", methodRevision: "1.0.0", rule: "demo.p95", ruleRevision: "1" },
+    ],
+  };
+  const pack = {
+    schema: "factory-pack/1",
+    path: `${prefix}/pack`,
+    revision: "1.0.0",
+    desired: lockRes.desiredDigest,
+    lock: lockRes.lockDigest,
+    markers: markers.map((m) => ({ type: m.type, revision: m.revision, digest: canonicalDigest(m) })),
+    policy: canonicalDigest(policyBundle),
+  };
+  const adoption = {
+    schema: "adoption/1",
+    id: "adopt-unit-1",
+    issuer: adopter,
+    policy: canonicalDigest(policyBundle),
+    pack: canonicalDigest(pack),
+    scope,
+    state: "adopted",
+  };
+  const bootstrap = {
+    schema: "bootstrap/1",
+    factory: "unit-factory",
+    pack: canonicalDigest(pack),
+    adoption: canonicalDigest(adoption),
+    scope,
+    mode: "locked",
+    acquisition: "offline",
+    execution: "core-only",
+    language: "uk",
+    allowLocal: ["language"],
+  };
+  const activation = {
+    schema: "activation/1",
+    id: `act-${product}`,
+    adoption: canonicalDigest(adoption),
+    product,
+    scope,
+    state: "active",
+  };
+  return {
+    trust: {
+      trustedBootstrapDigest: canonicalDigest(bootstrap),
+      authorizedAdopters: [adopter],
+      expectedProduct: product,
+      expectedScope: scope,
+      expectedActivationId: activation.id,
+    },
+    bootstrapBytes: enc(bootstrap),
+    packBytes: enc(pack),
+    policyBundleBytes: enc(policyBundle),
+    markersBytes: enc(markers),
+    adoptionBytes: enc(adoption),
+    activationBytes: enc(activation),
+    desiredBytes,
+    resolutionPolicyBytes,
+    catalogBytes,
+    blobs,
+    contextDigest: subject.manifestDigest,
+  };
+}
+
+test("D06.1: valid bootstrap binds to current subject (including macOS realpath alias) and rejects mismatches while preserving latest", () => {
+  withTempRepo("sha256", { "go.mod": "module example.invalid/alpha\n" }, (root) => {
+    withTempRepo("sha256", { "go.mod": "module example.invalid/other\n" }, (otherRoot) => {
+      // Plain run without binding stays unconfirmed and establishes prior latest.
+      const prior = runSuggest({ startDir: root, productId: "alpha", runId: "prior-unconfirmed" });
+      assert.equal(prior.ok, true);
+      assert.equal(prior.report.activation.status, "unconfirmed");
+      assert.equal(prior.report.activation.verified, false);
+      assert.equal(prior.report.activation.reason, "no_factory_binding");
+
+      // Valid bootstrap using realpathSync alias (e.g. /private/var/... vs /var/... on macOS).
+      const snap = captureLocalSubject({ startDir: root, productId: "alpha" });
+      assert.equal(snap.ok, true);
+      const validBinding = makeValidBootstrapForSubject(snap.subject, { product: "alpha" });
+      const okRes = runSuggest({
+        startDir: root,
+        productId: "alpha",
+        runId: "verified-alpha",
+        bootstrap: { ...validBinding, worktreeRoot: realpathSync(root) },
+      });
+      assert.equal(okRes.ok, true, okRes.ok ? "" : `${okRes.reason}: ${okRes.detail}`);
+      assert.equal(okRes.report.activation.status, "verified");
+      assert.equal(okRes.report.activation.verified, true);
+      assert.equal(okRes.report.activation.product, okRes.report.subject.productId);
+      assert.equal(okRes.report.subject.manifestDigest, validBinding.contextDigest);
+      assert.equal(okRes.report.catalog.origin, "bootstrap-verified");
+      assert.equal(verifyLatest(root).pointer.runId, "verified-alpha");
+
+      // Regression 1: other-product must be rejected and preserve latest.
+      const otherProd = runSuggest({
+        startDir: root,
+        productId: "beta",
+        runId: "reject-product",
+        bootstrap: validBinding,
+      });
+      assert.equal(otherProd.ok, false);
+      assert.equal(otherProd.activation?.verified, false);
+      assert.equal(otherProd.activation?.reason, "product-mismatch");
+      assert.equal(verifyLatest(root).pointer.runId, "verified-alpha");
+
+      // Regression 2: foreign-root must be rejected even if otherRoot has no bad lock, and preserve latest.
+      const foreignRoot = runSuggest({
+        startDir: root,
+        productId: "alpha",
+        runId: "reject-root",
+        bootstrap: { ...validBinding, worktreeRoot: otherRoot },
+      });
+      assert.equal(foreignRoot.ok, false);
+      assert.equal(foreignRoot.activation?.verified, false);
+      assert.equal(foreignRoot.activation?.reason, "worktree-root-mismatch");
+      assert.equal(verifyLatest(root).pointer.runId, "verified-alpha");
+
+      // Regression 3: stale-context after tree modification must be rejected and preserve latest.
+      writeFileSync(join(root, "added.txt"), "drift\n");
+      const staleCtx = runSuggest({
+        startDir: root,
+        productId: "alpha",
+        runId: "reject-stale",
+        bootstrap: validBinding,
+      });
+      assert.equal(staleCtx.ok, false);
+      assert.equal(staleCtx.activation?.verified, false);
+      assert.equal(staleCtx.activation?.reason, "context-mismatch");
+      assert.equal(verifyLatest(root).pointer.runId, "verified-alpha");
+
+      // Regression 4: invalid local .sqf/lock.json in current worktree must be rejected (even with matching contextDigest).
+      mkdirSync(join(root, ".sqf"), { recursive: true });
+      writeFileSync(join(root, ".sqf", "lock.json"), "{}\n");
+      const snapAfterLock = captureLocalSubject({ startDir: root, productId: "alpha" });
+      assert.equal(snapAfterLock.ok, true);
+      const lockBinding = makeValidBootstrapForSubject(snapAfterLock.subject, { product: "alpha" });
+      const badLock = runSuggest({
+        startDir: root,
+        productId: "alpha",
+        runId: "reject-lock",
+        bootstrap: lockBinding,
+      });
+      assert.equal(badLock.ok, false);
+      assert.equal(badLock.activation?.verified, false);
+      assert.equal(badLock.activation?.reason, "local-lock");
+      assert.equal(verifyLatest(root).pointer.runId, "verified-alpha");
+    });
   });
 });
 

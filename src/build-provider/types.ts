@@ -165,6 +165,12 @@ export interface ProviderReceipt {
   readonly containmentState: ProviderContainmentState;
   readonly rawOutputDigest: string;
   readonly rawOutputSize: number;
+  /** Host-constructed wire envelope digest/size (distinct from exact raw Wasm output bytes). */
+  readonly wireOutputDigest: string | null;
+  readonly wireOutputSize: number | null;
+  /** Extracted material payload digest/size (distinct from both raw Wasm bytes and wire envelope). */
+  readonly materialDigest: string | null;
+  readonly materialSize: number | null;
   readonly structuralDigest: string | null;
   readonly subjectBeforeDigest: string;
   readonly subjectAfterDigest: string | null;
@@ -288,6 +294,18 @@ export interface RunBuildProviderInput {
   readonly expectedAuthorizationRef: string;
   /** Independent expected point version. */
   readonly expectedPointVersion: string;
+  /** Optional independent expected capability binding (never derived from provider manifest). */
+  readonly expectedCapability?: {
+    readonly id: string;
+    readonly point: "discovery" | "verification";
+    readonly contract: "1.0.0";
+    readonly method: string;
+    readonly methodRevision: string;
+  };
+  /** Optional trusted authorization owner anchor. */
+  readonly expectedAuthorizationOwner?: string;
+  /** Test-only flag required to allow `overrideRawOutputBytes` (forbidden on normal path). */
+  readonly allowTestWireOverride?: boolean;
   /** Optional caller deadline (earliest of deadline, auth.expiresAtMs, wall budget wins). */
   readonly deadlineMs?: number;
   readonly signal?: AbortSignal;

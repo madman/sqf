@@ -16,9 +16,9 @@
  */
 
 import type { BootstrapSuccess } from "../ext/bootstrap.js";
-import { parseStrictExtJsonBytes } from "../ext/canonical.js";
+import { canonicalDigest, parseStrictExtJsonBytes } from "../ext/canonical.js";
 import { validateManifest } from "../ext/validate.js";
-import type { ExtensionManifest, RequestedRight } from "../ext/types.js";
+import type { CapabilitySpec, ExtensionManifest, RequestedRight } from "../ext/types.js";
 import { sha256PrefixedBytes } from "../build-success/json.js";
 import type { BuildRequest, TrustedBuildPlan } from "../build-success/types.js";
 import { getWasmRuntime, type WasmModuleLike } from "./wasm-runtime.js";
@@ -50,6 +50,132 @@ export type BoundaryCheckResult =
 function hasOnlyReadSnapshot(rights: readonly RequestedRight[]): boolean {
   if (rights.length !== 1) return false;
   return rights[0] === ALLOWED_PROVIDER_RIGHT;
+}
+
+/**
+ * Explicit pinned capability adapter for the narrow `wasm-snapshot-local/1` profile.
+ * Never derived from the provider manifest under verification.
+ * Maps the semver E-03 capability (`build@1.0.0`) to the build.success method (`G-BUILD@lab/1`).
+ */
+export const DEFAULT_EXPECTED_BUILD_CAPABILITY: CapabilitySpec = {
+  id: "build-check",
+  point: "verification",
+  contract: "1.0.0",
+  method: "build",
+  methodRevision: "1.0.0",
+};
+
+function readUleb128(bytes: Uint8Array, offset: number): { readonly value: number; readonly next: number } | null {
+  let result = 0;
+  let shift = 0;
+  let pos = offset;
+  while (pos < bytes.byteLength) {
+    const byte = bytes[pos]!;
+    pos += 1;
+    result |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) {
+      return { value: result >>> 0, next: pos };
+    }
+    shift += 7;
+    if (shift > 35) return null;
+  }
+  return null;
+}
+
+/**
+ * Inspect the WebAssembly binary Memory section (id=5) and verify:
+ * - At most 1 memory section declaring 1 linear memory.
+ * - `flags & 0x01` is set (explicit maximum pages MUST be declared).
+ * - `maxPages * 65536 <= maxMemoryBytes`.
+ */
+export function verifyWasmDeclaredMemoryLimit(
+  wasmBytes: Uint8Array,
+  maxMemoryBytes: number,
+): { readonly ok: true; readonly minPages: number; readonly maxPages: number } | { readonly ok: false; readonly reason: string; readonly detail: string } {
+  if (wasmBytes.byteLength < 8) {
+    return { ok: false, reason: "invalid_wasm_binary", detail: "wasm header truncated" };
+  }
+  const maxAllowedPages = Math.floor(maxMemoryBytes / 65536);
+  if (maxAllowedPages < 1) {
+    return { ok: false, reason: "memory_budget_too_small", detail: `maxMemoryBytes ${maxMemoryBytes} < 65536` };
+  }
+
+  let pos = 8;
+  let foundMemory = false;
+  let minPages = 0;
+  let maxPages = 0;
+
+  while (pos < wasmBytes.byteLength) {
+    const secId = wasmBytes[pos]!;
+    pos += 1;
+    const sizeInfo = readUleb128(wasmBytes, pos);
+    if (!sizeInfo) {
+      return { ok: false, reason: "invalid_wasm_binary", detail: "invalid section length" };
+    }
+    pos = sizeInfo.next;
+    const secEnd = pos + sizeInfo.value;
+    if (secEnd > wasmBytes.byteLength) {
+      return { ok: false, reason: "invalid_wasm_binary", detail: "section exceeds binary length" };
+    }
+
+    if (secId === 5) {
+      if (foundMemory) {
+        return { ok: false, reason: "wasm_memory_limit_invalid", detail: "multiple memory sections forbidden" };
+      }
+      const countInfo = readUleb128(wasmBytes, pos);
+      if (!countInfo || countInfo.value !== 1) {
+        return { ok: false, reason: "wasm_memory_limit_invalid", detail: "expected exactly 1 linear memory" };
+      }
+      let p = countInfo.next;
+      if (p >= secEnd) {
+        return { ok: false, reason: "wasm_memory_limit_invalid", detail: "truncated memory limits" };
+      }
+      const flags = wasmBytes[p]!;
+      p += 1;
+      const minInfo = readUleb128(wasmBytes, p);
+      if (!minInfo) {
+        return { ok: false, reason: "wasm_memory_limit_invalid", detail: "invalid memory min pages" };
+      }
+      minPages = minInfo.value;
+      p = minInfo.next;
+      if ((flags & 0x01) === 0) {
+        return {
+          ok: false,
+          reason: "wasm_memory_limit_invalid",
+          detail: "WebAssembly linear memory must declare an explicit maximum page count",
+        };
+      }
+      const maxInfo = readUleb128(wasmBytes, p);
+      if (!maxInfo) {
+        return { ok: false, reason: "wasm_memory_limit_invalid", detail: "invalid memory max pages" };
+      }
+      maxPages = maxInfo.value;
+      if (maxPages < minPages || maxPages > maxAllowedPages) {
+        return {
+          ok: false,
+          reason: "wasm_memory_limit_invalid",
+          detail: `declared maxPages=${maxPages} exceeds allowed maxAllowedPages=${maxAllowedPages}`,
+        };
+      }
+      foundMemory = true;
+    }
+    pos = secEnd;
+  }
+
+  if (!foundMemory) {
+    return { ok: false, reason: "wasm_memory_limit_invalid", detail: "missing memory section" };
+  }
+  return { ok: true, minPages, maxPages };
+}
+
+function capabilityMatches(a: CapabilitySpec, b: CapabilitySpec): boolean {
+  return (
+    a.id === b.id &&
+    a.point === b.point &&
+    a.contract === b.contract &&
+    a.method === b.method &&
+    a.methodRevision === b.methodRevision
+  );
 }
 
 function fail(reason: string, detail: string): BoundaryCheckResult {
@@ -226,6 +352,8 @@ export async function verifyProviderBoundary(params: {
   readonly authorization: ProviderAuthorization;
   readonly expectedAuthorizationRef: string;
   readonly expectedPointVersion: string;
+  readonly expectedCapability?: CapabilitySpec;
+  readonly expectedAuthorizationOwner?: string;
   readonly inputBytes: Uint8Array;
   readonly nowMs: number;
   readonly callerDeadlineMs?: number;
@@ -247,6 +375,18 @@ export async function verifyProviderBoundary(params: {
   }
   if (typeof auth.owner !== "string" || auth.owner.length === 0) {
     return fail("missing_authorization_owner", "authorization owner must be non-empty");
+  }
+  if (params.expectedAuthorizationOwner !== undefined && auth.owner !== params.expectedAuthorizationOwner) {
+    return fail(
+      "authorization_owner_mismatch",
+      `authorization owner "${auth.owner}" !== expected "${params.expectedAuthorizationOwner}"`,
+    );
+  }
+  if (canonicalDigest(params.bootstrap.policyBundle) !== params.bootstrap.policyBundleDigest) {
+    return fail("policy_changed_before_start", "bootstrap.policyBundle digest no longer matches policyBundleDigest");
+  }
+  if (canonicalDigest(params.bootstrap.lock) !== params.bootstrap.lockDigest) {
+    return fail("lock_changed_before_start", "bootstrap.lock digest no longer matches lockDigest");
   }
   if (auth.purpose !== "build.success") {
     return fail("authorization_purpose_mismatch", `expected build.success, got ${auth.purpose}`);
@@ -298,6 +438,16 @@ export async function verifyProviderBoundary(params: {
     return fail(
       "authorization_artifact_mismatch",
       `authorization pins ${auth.providerArtifactDigest}, lock/bytes are ${traced.trace.artifactDigest}`,
+    );
+  }
+
+  // 3b. Verify capability binding against independent expected capability
+  //     (never derived from the provider manifest under verification).
+  const expectedCap = params.expectedCapability ?? DEFAULT_EXPECTED_BUILD_CAPABILITY;
+  if (!traced.trace.manifest.capabilities.some((c) => capabilityMatches(c, expectedCap))) {
+    return fail(
+      "capability_mismatch",
+      `provider manifest capabilities do not include required ${expectedCap.id}@${expectedCap.contract} (${expectedCap.point}, ${expectedCap.method}@${expectedCap.methodRevision})`,
     );
   }
 
@@ -362,10 +512,10 @@ export async function verifyProviderBoundary(params: {
     return fail("wasm_abi_mismatch", "WebAssembly module must export memory and run(i32)->i32");
   }
 
-  // Also ensure provider artifact doesn't exceed profile memory ceiling (64 KiB pages).
-  const maxPages = Math.floor(maxMemoryBytes / 65536);
-  if (maxPages < 1) {
-    return fail("memory_budget_too_small", `maxMemoryBytes ${maxMemoryBytes} < 1 WebAssembly page (65536)`);
+  // Verify actual declared WebAssembly linear memory maximum page limit before launch.
+  const memLimit = verifyWasmDeclaredMemoryLimit(verifiedWasmBytes, maxMemoryBytes);
+  if (!memLimit.ok) {
+    return fail(memLimit.reason, memLimit.detail);
   }
 
   const negativeChecks: readonly ProviderBoundaryNegativeCheck[] = [

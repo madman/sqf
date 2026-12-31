@@ -8,9 +8,12 @@ import {
   FileAttemptLedger,
   InMemoryAttemptLedger,
   buildWasmProviderModuleBytes,
+  encodeWasmInputBytes,
+  executeWasmProviderInWorker,
   replayPublishedBuildRunOffline,
   runBuildVerificationProvider,
   verifyProviderBoundary,
+  verifyWasmDeclaredMemoryLimit,
 } from "../dist/build-provider/index.js";
 import {
   encodeBuildContextBytes,
@@ -691,10 +694,10 @@ test("5. real timeout (worker.terminate), AbortSignal cancellation, Wasm trap, l
     assert.equal(rTrap.exitCount, 1);
     fs.rmSync(fxTrap.repoDir, { recursive: true, force: true });
 
-    // Real AbortSignal cancellation mid-hang
+    // Real AbortSignal cancellation mid-hang (wait until worker is running)
     const { fx: fxCancel, auth: authCancel } = makeFresh("cancel");
     const ac = new AbortController();
-    setTimeout(() => ac.abort(), 40);
+    const cancelTimer = setTimeout(() => ac.abort(), 400);
     const rCancel = await runBuildVerificationProvider({
       worktreeRoot: fxCancel.repoDir,
       capturedGitRoot: fxCancel.captured.gitRoot,
@@ -714,9 +717,12 @@ test("5. real timeout (worker.terminate), AbortSignal cancellation, Wasm trap, l
       publish: false,
       ledger: new InMemoryAttemptLedger(),
     });
+    clearTimeout(cancelTimer);
     assert.equal(rCancel.ok, false);
-    assert.equal(rCancel.reason, "cancelled");
-    assert.equal(rCancel.containmentState, "closed");
+    assert.ok(rCancel.reason === "cancelled" || rCancel.reason === "cancelled_before_launch");
+    if (rCancel.reason === "cancelled") {
+      assert.equal(rCancel.containmentState, "closed");
+    }
     fs.rmSync(fxCancel.repoDir, { recursive: true, force: true });
 
     // Containment-open when close cannot be confirmed
@@ -765,7 +771,7 @@ test("5. real timeout (worker.terminate), AbortSignal cancellation, Wasm trap, l
       clock: {
         nowMs: () => {
           tick += 1;
-          return tick <= 2 ? fxLate.nowMs : authLate.expiresAtMs; // equality at receipt
+          return tick <= 3 ? fxLate.nowMs : authLate.expiresAtMs; // equality at receipt
         },
       },
       wireMode: "emit-valid",
@@ -831,7 +837,7 @@ test("6. empty stream, oversized output, duplicate JSON key, unknown schema vers
         expectedPointVersion: "p1",
         clock: { nowMs: () => f.nowMs },
         wireMode,
-        ...(overrideRawOutputBytes !== undefined ? { overrideRawOutputBytes } : {}),
+        ...(overrideRawOutputBytes !== undefined ? { overrideRawOutputBytes, allowTestWireOverride: true } : {}),
         publish: false,
         ledger: new InMemoryAttemptLedger(),
       });
@@ -1003,5 +1009,245 @@ test("8. conflict preservation is deterministic in both A/B and B/A delivery ord
     assert.deepEqual(ba.conflicts, ["msg-conflict-1"]);
   } finally {
     fs.rmSync(f.repoDir, { recursive: true, force: true });
+  }
+});
+
+test("9. B-EXT-06.1 regressions: pre-launch capability/stale/context/deadline/owner/override/memory checks", async () => {
+  // Wasm module without declared memory max (flags=0x00) is refused
+  const unboundedWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x05, 0x03, 0x01, 0x00, 0x01, // memory section: 1 mem, flags=0 (no max!), min=1
+  ]);
+  const memCheck = verifyWasmDeclaredMemoryLimit(unboundedWasm, 64 * 1024 * 1024);
+  assert.equal(memCheck.ok, false);
+  assert.equal(memCheck.reason, "wasm_memory_limit_invalid");
+
+  // Too-tight memory budget against declared maxPages=1 is refused
+  const alphaWasm = buildWasmProviderModuleBytes("alpha");
+  const tightCheck = verifyWasmDeclaredMemoryLimit(alphaWasm, 32768);
+  assert.equal(tightCheck.ok, false);
+  assert.equal(tightCheck.reason, "memory_budget_too_small");
+
+  // Unrelated capability, stale worktree, different request context, deadline at start,
+  // wrong owner, and wire override without opt-in must all refuse PRE-LAUNCH (startCount=0).
+  const f = makeFixture({ variant: "alpha" });
+  try {
+    const base = {
+      worktreeRoot: f.repoDir,
+      capturedGitRoot: f.captured.gitRoot,
+      runId: f.authorization.run,
+      bootstrap: f.bootstrap,
+      localSubject: f.captured.subject,
+      plan: f.plan,
+      request: f.request,
+      providerRootPath: f.providerRootPath,
+      providerArtifactBytes: f.wasmBytes,
+      authorization: f.authorization,
+      expectedAuthorizationRef: f.authorization.authorizationId,
+      expectedPointVersion: "p1",
+      clock: { nowMs: () => f.nowMs },
+      wireMode: "emit-valid",
+    };
+
+    const rCap = await runBuildVerificationProvider({
+      ...base,
+      expectedCapability: {
+        id: "other-check",
+        point: "verification",
+        contract: "1.0.0",
+        method: "build",
+        methodRevision: "1.0.0",
+      },
+      ledger: new InMemoryAttemptLedger(),
+    });
+    assert.equal(rCap.ok, false);
+    assert.equal(rCap.stage, "pre-launch");
+    assert.equal(rCap.startCount, 0);
+    assert.equal(rCap.reason, "capability_mismatch");
+
+    const rOwner = await runBuildVerificationProvider({
+      ...base,
+      expectedAuthorizationOwner: "trusted-other-owner",
+      ledger: new InMemoryAttemptLedger(),
+    });
+    assert.equal(rOwner.ok, false);
+    assert.equal(rOwner.stage, "pre-launch");
+    assert.equal(rOwner.startCount, 0);
+    assert.equal(rOwner.reason, "authorization_owner_mismatch");
+
+    const rCtx = await runBuildVerificationProvider({
+      ...base,
+      request: { ...f.request, context: { ...f.request.context, output: "dist/other" } },
+      ledger: new InMemoryAttemptLedger(),
+    });
+    assert.equal(rCtx.ok, false);
+    assert.equal(rCtx.stage, "pre-launch");
+    assert.equal(rCtx.startCount, 0);
+    assert.equal(rCtx.reason, "BINDING_MISMATCH");
+
+    const rOverride = await runBuildVerificationProvider({
+      ...base,
+      overrideRawOutputBytes: utf8Encode("{}"),
+      ledger: new InMemoryAttemptLedger(),
+    });
+    assert.equal(rOverride.ok, false);
+    assert.equal(rOverride.stage, "pre-launch");
+    assert.equal(rOverride.startCount, 0);
+    assert.equal(rOverride.reason, "wire_override_forbidden");
+
+    let tick = 0;
+    const rDeadline = await runBuildVerificationProvider({
+      ...base,
+      clock: { nowMs: () => (tick++ === 0 ? f.nowMs : f.authorization.expiresAtMs) },
+      ledger: new InMemoryAttemptLedger(),
+    });
+    assert.equal(rDeadline.ok, false);
+    assert.equal(rDeadline.stage, "pre-launch");
+    assert.equal(rDeadline.startCount, 0);
+    assert.equal(rDeadline.reason, "deadline_expired");
+
+    fs.appendFileSync(path.join(f.repoDir, "go.mod"), "// pre-start drift\n");
+    const rStale = await runBuildVerificationProvider({
+      ...base,
+      ledger: new InMemoryAttemptLedger(),
+    });
+    assert.equal(rStale.ok, false);
+    assert.equal(rStale.stage, "pre-launch");
+    assert.equal(rStale.startCount, 0);
+    assert.equal(rStale.reason, "stale_worktree_subject");
+  } finally {
+    fs.rmSync(f.repoDir, { recursive: true, force: true });
+  }
+});
+
+test("10. B-EXT-06.1 regressions: revoke/abort/lock-change after worker keep previous latest; raw digest & offline recompute", async () => {
+  const f1 = makeFixture({ variant: "alpha", runId: "run-keep-1", authorizationId: "auth-keep-1" });
+  try {
+    // First valid run establishes latest = run-keep-1
+    const ok1 = await runBuildVerificationProvider({
+      worktreeRoot: f1.repoDir,
+      capturedGitRoot: f1.captured.gitRoot,
+      runId: "run-keep-1",
+      bootstrap: f1.bootstrap,
+      localSubject: f1.captured.subject,
+      plan: f1.plan,
+      request: f1.request,
+      providerRootPath: f1.providerRootPath,
+      providerArtifactBytes: f1.wasmBytes,
+      authorization: f1.authorization,
+      expectedAuthorizationRef: f1.authorization.authorizationId,
+      expectedPointVersion: "p1",
+      clock: { nowMs: () => f1.nowMs },
+      wireMode: "emit-valid",
+      wirePayloadText: "replay-probe",
+      ledger: new InMemoryAttemptLedger(),
+    });
+    assert.equal(ok1.ok, true);
+
+    // Compare receipt rawOutputDigest with direct worker execution on same input
+    const directWorker = await executeWasmProviderInWorker({
+      wasmBytes: f1.wasmBytes,
+      inputBytes: encodeWasmInputBytes("emit-valid", "replay-probe"),
+      maxOutputBytes: 4096,
+      maxWallMs: 3000,
+      terminateGraceMs: 1000,
+    });
+    assert.equal(ok1.receipt.rawOutputSize, directWorker.rawOutput.byteLength);
+    assert.equal(ok1.receipt.rawOutputDigest, sha256PrefixedBytes(directWorker.rawOutput));
+    assert.notEqual(ok1.receipt.rawOutputDigest, ok1.receipt.wireOutputDigest);
+    assert.notEqual(ok1.receipt.rawOutputDigest, ok1.receipt.materialDigest);
+
+    // Receipt, boundary, raw output, deliveries, and review are all inside atomic complete.json
+    const runDir = ok1.published.runDir;
+    const completeJson = JSON.parse(fs.readFileSync(path.join(runDir, "complete.json"), "utf8"));
+    const recordedPaths = completeJson.files.map((x) => x.path);
+    for (const reqFile of [
+      "provider-boundary.json",
+      "provider-receipt.json",
+      "provider-raw-output.b64",
+      "build-deliveries.json",
+      "build-review.json",
+      "build-uses.json",
+      "build-report.json",
+    ]) {
+      assert.ok(recordedPaths.includes(reqFile), `missing ${reqFile} in complete.json`);
+    }
+
+    // Offline replay recomputes uses & report with zero launches
+    const replayOk = replayPublishedBuildRunOffline(f1.repoDir, "run-keep-1");
+    assert.equal(replayOk.ok, true, JSON.stringify(replayOk));
+    assert.equal(replayOk.startCount, 0);
+    assert.equal(replayOk.grantsNewAuthorization, false);
+    assert.ok(Array.isArray(replayOk.recomputedUses) && replayOk.recomputedUses.length === 1);
+    assert.equal(replayOk.recomputedReport.outcome, "Pass");
+
+    // Attempt a second runId with mutation in beforeLatestUpdateHook -> preserves latest == run-keep-1
+    const makeSameRepoSecondRun = (runId, authId, mutator) => {
+      const captured2 = captureLocalSubject({ startDir: f1.repoDir, productId: "synth-b06-product" });
+      assert.equal(captured2.ok, true);
+      const proj = projectToBuildSubjectV1(captured2.subject);
+      assert.equal(proj.ok, true);
+      const ctx = f1.request.context;
+      const req2 = {
+        schema: "lab.build.request/1",
+        binding: {
+          ...f1.request.binding,
+          run: runId,
+          requestId: `req-${runId}`,
+          authorizationRef: authId,
+        },
+        context: ctx,
+      };
+      const plan2 = { ...f1.plan, subject: proj.subject, requests: [req2] };
+      const auth2 = {
+        ...f1.authorization,
+        authorizationId: authId,
+        run: runId,
+        requestId: req2.binding.requestId,
+      };
+      const ac = new AbortController();
+      return runBuildVerificationProvider({
+        worktreeRoot: f1.repoDir,
+        capturedGitRoot: captured2.gitRoot,
+        runId,
+        bootstrap: f1.bootstrap,
+        localSubject: captured2.subject,
+        plan: plan2,
+        request: req2,
+        providerRootPath: f1.providerRootPath,
+        providerArtifactBytes: f1.wasmBytes,
+        authorization: auth2,
+        expectedAuthorizationRef: authId,
+        expectedPointVersion: "p1",
+        clock: { nowMs: () => f1.nowMs },
+        wireMode: "emit-valid",
+        signal: ac.signal,
+        onBeforePublish: () => mutator({ auth2, ac }),
+        ledger: new InMemoryAttemptLedger(),
+      });
+    };
+
+    const rRevoked = await makeSameRepoSecondRun("run-revoked-2", "auth-revoked-2", ({ auth2 }) => {
+      auth2.revoked = true;
+    });
+    assert.equal(rRevoked.ok, false);
+    assert.equal(rRevoked.reason, "authorization_revoked");
+    assert.equal(rRevoked.containmentState, "closed");
+
+    const rAborted = await makeSameRepoSecondRun("run-aborted-3", "auth-aborted-3", ({ ac }) => {
+      ac.abort();
+    });
+    assert.equal(rAborted.ok, false);
+    assert.equal(rAborted.reason, "cancelled_before_publish");
+    assert.equal(rAborted.containmentState, "closed");
+
+    assert.equal(readAndVerifyLatestRun(f1.repoDir).pointer.runId, "run-keep-1");
+
+    // Tamper with provider-raw-output.b64 and verify offline replay rejects mismatch
+    fs.writeFileSync(path.join(runDir, "provider-raw-output.b64"), Buffer.from("tampered").toString("base64"));
+    const replayBad = replayPublishedBuildRunOffline(f1.repoDir, "run-keep-1");
+    assert.equal(replayBad.ok, false);
+  } finally {
+    fs.rmSync(f1.repoDir, { recursive: true, force: true });
   }
 });

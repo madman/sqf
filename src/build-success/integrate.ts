@@ -39,6 +39,8 @@ export interface PublishBuildSuccessRunInput {
   readonly expectedAuthorizationRef: string;
   /** Independent expected point version (never derived from fact/request). */
   readonly expectedPointVersion: string;
+  /** Optional caller-supplied extra files included atomically in the same complete.json (cannot override core keys). */
+  readonly additionalExtraFiles?: Readonly<Record<string, Uint8Array>>;
   readonly beforeLatestUpdateHook?: (runDir: string) => void;
 }
 
@@ -209,6 +211,19 @@ export function evaluateAndPublishBuildSuccess(
     "build-uses.json": utf8Encode(`[${evaluation.uses.map((u) => new TextDecoder().decode(encodeBuildUse(u))).join(",")}]`),
     "build-report.json": encodeBuildReport(evaluation.report),
   };
+
+  if (input.additionalExtraFiles !== undefined) {
+    for (const [k, v] of Object.entries(input.additionalExtraFiles)) {
+      if (Object.prototype.hasOwnProperty.call(extraFiles, k) || k === "subject.json" || k === "complete.json") {
+        return {
+          ok: false,
+          reason: "reserved_extra_file_key",
+          detail: `additionalExtraFiles cannot override reserved file "${k}"`,
+        };
+      }
+      extraFiles[k] = v;
+    }
+  }
 
   const published = publishLocalRun({
     worktreeRoot: capturedRootReal,

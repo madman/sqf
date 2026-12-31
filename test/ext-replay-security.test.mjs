@@ -10,8 +10,10 @@ import {
   bindWorkToEvent,
   buildReplayExtraFiles,
   canonicalDigest,
+  canonicalJsonBytes,
   parseStrictExtJsonBytes,
   readSafeRegularFile,
+  replayFromFiles,
   replayFromRunDir,
   replayLocalLock,
   resolveLocalLock,
@@ -153,7 +155,7 @@ test("R01 & S03: B-EXT-01 integration, unchanged manifestDigest, and autonomous 
       trust: {
         trustedBootstrapDigest: b.trustedBootstrapDigest,
         authorizedAdopters: [b.adopter],
-        expectedProduct: b.product,
+        expectedProduct: b.product, expectedActivationId: "act-widget-x",
         expectedScope: b.scope,
       },
       bootstrapBytes: enc(b.bootstrap),
@@ -320,7 +322,7 @@ test("R03: missing or corrupted saved replay materials fail deterministically", 
     assert.equal(snap.ok, true);
     const b = makeIndependentBundle();
     const boot = verifyAndPrepareBootstrap({
-      trust: { trustedBootstrapDigest: b.trustedBootstrapDigest, authorizedAdopters: [b.adopter], expectedProduct: b.product, expectedScope: b.scope },
+      trust: { trustedBootstrapDigest: b.trustedBootstrapDigest, authorizedAdopters: [b.adopter], expectedProduct: b.product, expectedActivationId: "act-widget-x", expectedScope: b.scope },
       bootstrapBytes: enc(b.bootstrap),
       packBytes: enc(b.pack),
       policyBundleBytes: enc(b.policyBundle),
@@ -411,6 +413,187 @@ test("S02: symlink substitution rejected and failed publish preserves previous l
     const latest = readAndVerifyLatestRun(repoDir);
     assert.equal(latest.ok, true);
     assert.equal(latest.pointer.runId, "good-1");
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("R04: enforces Subject/product/manifestDigest/event-work bindings and rejects invalid Subject", () => {
+  const repoA = initTempGitRepo("sqf-ext-r04-a-");
+  const repoB = initTempGitRepo("sqf-ext-r04-b-");
+  try {
+    writeFileSync(join(repoB, "extra.txt"), "different content\n");
+    const snapA = captureLocalSubject({ startDir: repoA, productId: "widget-x" });
+    const snapB = captureLocalSubject({ startDir: repoB, productId: "other-y" });
+    assert.equal(snapA.ok, true);
+    assert.equal(snapB.ok, true);
+
+    const b = makeIndependentBundle();
+    const boot = verifyAndPrepareBootstrap({
+      trust: {
+        trustedBootstrapDigest: b.trustedBootstrapDigest,
+        authorizedAdopters: [b.adopter],
+        expectedProduct: b.product,
+        expectedActivationId: "act-widget-x",
+        expectedScope: b.scope,
+      },
+      bootstrapBytes: enc(b.bootstrap),
+      packBytes: enc(b.pack),
+      policyBundleBytes: enc(b.policyBundle),
+      markersBytes: enc(b.markers),
+      adoptionBytes: enc(b.adoption),
+      activationBytes: enc(b.activation),
+      desiredBytes: b.desiredBytes,
+      resolutionPolicyBytes: b.resolutionPolicyBytes,
+      catalogBytes: b.catalogBytes,
+      blobs: b.blobs,
+      contextDigest: snapA.subject.manifestDigest,
+    });
+    assert.equal(boot.ok, true);
+
+    const store = new LockHistoryStore();
+    const ev = store.commit({ expectedPrevious: null, resolved: b.resolved, action: "create", actor: "op", reason: "init" });
+    assert.equal(ev.ok, true);
+    boot.objects.set(ev.eventDigest, store.getObject(ev.eventDigest));
+    const workRes = bindWorkToEvent({ job: "j-bind", eventDigest: ev.eventDigest, lockDigest: boot.lockDigest });
+    assert.equal(workRes.ok, true);
+
+    // Valid bundle baseline
+    const validBuilt = buildReplayExtraFiles({ subject: snapA.subject, bootstrap: boot, eventDigest: ev.eventDigest, work: workRes.work });
+    assert.equal(validBuilt.ok, true);
+    const baseFiles = () => new Map([...Object.entries(validBuilt.result.extraFiles), ["subject.json", enc(snapA.subject)]]);
+    const validReplay = replayFromFiles(baseFiles());
+    assert.equal(validReplay.ok, true);
+    assert.equal(validReplay.historicalOnly, true);
+    assert.equal(validReplay.assessmentStatus, "not-assessed");
+
+    // 1. Foreign Subject paired with widget-x bootstrap
+    const foreignBuild = buildReplayExtraFiles({ subject: snapB.subject, bootstrap: boot, eventDigest: ev.eventDigest, work: workRes.work });
+    assert.equal(foreignBuild.ok, false);
+    assert.equal(foreignBuild.reason, "subject-binding-mismatch");
+
+    // 2. Same product, different manifest cannot reuse old context
+    const diffManifest = buildReplayExtraFiles({ subject: { ...snapB.subject, product: snapA.subject.product }, bootstrap: boot, eventDigest: ev.eventDigest, work: workRes.work });
+    assert.equal(diffManifest.ok, false);
+    assert.equal(diffManifest.reason, "subject-binding-mismatch");
+
+    // 3. Mismatched eventDigest vs work.event
+    const badEvent = buildReplayExtraFiles({ subject: snapA.subject, bootstrap: boot, eventDigest: `sha256:${"f".repeat(64)}`, work: workRes.work });
+    assert.equal(badEvent.ok, false);
+    assert.equal(badEvent.reason, "work-binding-mismatch");
+
+    // 4. Invalid Subject schema / non-array entries
+    const badSubject = buildReplayExtraFiles({ subject: { ...snapA.subject, entries: null }, bootstrap: boot, eventDigest: ev.eventDigest, work: workRes.work });
+    assert.equal(badSubject.ok, false);
+    assert.equal(badSubject.reason, "subject-binding-mismatch");
+
+    // 5. Tampered manifestDigest inside ext-replay.json
+    const fTamperedManifest = baseFiles();
+    const m1 = JSON.parse(Buffer.from(fTamperedManifest.get("ext-replay.json")));
+    m1.manifestDigest = snapB.subject.manifestDigest;
+    fTamperedManifest.set("ext-replay.json", canonicalJsonBytes(m1));
+    const rTamperedManifest = replayFromFiles(fTamperedManifest);
+    assert.equal(rTamperedManifest.ok, false);
+    assert.equal(rTamperedManifest.reason, "subject-binding-mismatch");
+
+    // 6. Foreign product inside subject.json even after subjectDigest is refreshed
+    const fRefreshed = baseFiles();
+    const otherSubjectBytes = enc({ ...snapA.subject, product: snapB.subject.product });
+    const m2 = JSON.parse(Buffer.from(fRefreshed.get("ext-replay.json")));
+    m2.subjectDigest = sha256Digest(otherSubjectBytes);
+    fRefreshed.set("subject.json", otherSubjectBytes);
+    fRefreshed.set("ext-replay.json", canonicalJsonBytes(m2));
+    const rRefreshed = replayFromFiles(fRefreshed);
+    assert.equal(rRefreshed.ok, false);
+    assert.equal(rRefreshed.reason, "subject-binding-mismatch");
+  } finally {
+    rmSync(repoA, { recursive: true, force: true });
+    rmSync(repoB, { recursive: true, force: true });
+  }
+});
+
+test("R05: LockHistoryStore isolates internal buffers from external mutations", () => {
+  const b = makeIndependentBundle();
+  const store = new LockHistoryStore();
+  const ev = store.commit({ expectedPrevious: null, resolved: b.resolved, action: "create", actor: "op", reason: "iso" });
+  assert.equal(ev.ok, true);
+
+  const lockId = b.resolved.lockDigest;
+
+  // Mutate original resolved object buffer
+  b.resolved.objects.get(lockId)[0] ^= 0xff;
+  assert.equal(replayLocalLock(lockId, store.snapshotObjects()).ok, true);
+
+  // Mutate buffer returned by getObject
+  store.getObject(lockId)[0] ^= 0xff;
+  assert.equal(replayLocalLock(lockId, store.snapshotObjects()).ok, true);
+
+  // Mutate buffer inside snapshotObjects
+  store.snapshotObjects().get(lockId)[0] ^= 0xff;
+  assert.equal(replayLocalLock(lockId, store.snapshotObjects()).ok, true);
+});
+
+test("S04: supports Unicode paths in Subject and enforces large Subject size bound in replayFromRunDir", () => {
+  const repoDir = initTempGitRepo("sqf-ext-s04-");
+  try {
+    writeFileSync(join(repoDir, "документ.txt"), "привіт\n");
+    const snap = captureLocalSubject({ startDir: repoDir, productId: "widget-x" });
+    assert.equal(snap.ok, true);
+    assert.ok(snap.subject.entries.some((e) => e.path === "документ.txt"));
+
+    const b = makeIndependentBundle();
+    const boot = verifyAndPrepareBootstrap({
+      trust: {
+        trustedBootstrapDigest: b.trustedBootstrapDigest,
+        authorizedAdopters: [b.adopter],
+        expectedProduct: b.product,
+        expectedActivationId: "act-widget-x",
+        expectedScope: b.scope,
+      },
+      bootstrapBytes: enc(b.bootstrap),
+      packBytes: enc(b.pack),
+      policyBundleBytes: enc(b.policyBundle),
+      markersBytes: enc(b.markers),
+      adoptionBytes: enc(b.adoption),
+      activationBytes: enc(b.activation),
+      desiredBytes: b.desiredBytes,
+      resolutionPolicyBytes: b.resolutionPolicyBytes,
+      catalogBytes: b.catalogBytes,
+      blobs: b.blobs,
+      contextDigest: snap.subject.manifestDigest,
+    });
+    assert.equal(boot.ok, true);
+
+    const store = new LockHistoryStore();
+    const ev = store.commit({ expectedPrevious: null, resolved: b.resolved, action: "create", actor: "op", reason: "unicode" });
+    assert.equal(ev.ok, true);
+    boot.objects.set(ev.eventDigest, store.getObject(ev.eventDigest));
+    const workRes = bindWorkToEvent({ job: "j-unicode", eventDigest: ev.eventDigest, lockDigest: boot.lockDigest });
+    assert.equal(workRes.ok, true);
+
+    const built = buildReplayExtraFiles({ subject: snap.subject, bootstrap: boot, eventDigest: ev.eventDigest, work: workRes.work });
+    assert.equal(built.ok, true);
+
+    const pub = publishLocalRun({ worktreeRoot: repoDir, runId: "unicode-run", subject: snap.subject, extraFiles: built.result.extraFiles });
+    assert.equal(pub.ok, true);
+
+    const replayed = replayFromRunDir(pub.runDir);
+    assert.equal(replayed.ok, true);
+    assert.equal(replayed.historicalOnly, true);
+
+    // Oversized subject.json (> 16 MiB) is rejected by replayFromRunDir.
+    const hugeDir = mkdtempSync(join(tmpdir(), "sqf-ext-huge-"));
+    try {
+      for (const [k, v] of Object.entries(built.result.extraFiles)) {
+        writeFileSync(join(hugeDir, k), v);
+      }
+      writeFileSync(join(hugeDir, "subject.json"), Buffer.alloc(16 * 1024 * 1024 + 1, 0x20));
+      const hugeRes = replayFromRunDir(hugeDir);
+      assert.equal(hugeRes.ok, false);
+      assert.equal(hugeRes.reason, "subject.json_size_exceeded");
+    } finally {
+      rmSync(hugeDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
   }

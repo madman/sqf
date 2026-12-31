@@ -150,6 +150,7 @@ function callBootstrap(f, product, overrides = {}) {
       trustedBootstrapDigest: f.trustedBootstrapDigest,
       authorizedAdopters: [f.adopter],
       expectedProduct: product,
+      expectedActivationId: act?.id ?? null,
       expectedScope: f.scope,
       ...overrides.trust,
     },
@@ -323,3 +324,73 @@ test("A06: allows permitted language profile override and rejects weakening atte
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("A07: requires independent expectedActivationId and validates contextDigest and planDigest format", () => {
+  const f = makeFactory();
+
+  // Null expectedActivationId (no mandate) must fail even with matching product/scope/adoption.
+  const rNull = callBootstrap(f, "svc-one", { trust: { expectedActivationId: null } });
+  assert.equal(rNull.ok, false);
+  assert.equal(rNull.reason, "activation");
+
+  // Missing (undefined) expectedActivationId must fail.
+  const rUndef = callBootstrap(f, "svc-one", { trust: { expectedActivationId: undefined } });
+  assert.equal(rUndef.ok, false);
+  assert.equal(rUndef.reason, "activation");
+
+  // Different activation ID with identical product/scope/adoption must fail.
+  const altActivation = { ...f.activations.get("svc-one"), id: "act-impostor" };
+  const rDiff = callBootstrap(f, "svc-one", { activationBytes: enc(altActivation) });
+  assert.equal(rDiff.ok, false);
+  assert.equal(rDiff.reason, "activation");
+
+  // Invalid contextDigest format rejected up front.
+  const rBadCtx = verifyAndPrepareBootstrap({
+    trust: {
+      trustedBootstrapDigest: f.trustedBootstrapDigest,
+      authorizedAdopters: [f.adopter],
+      expectedProduct: "svc-one",
+      expectedActivationId: "act-svc-one",
+      expectedScope: f.scope,
+    },
+    bootstrapBytes: enc(f.bootstrap),
+    packBytes: enc(f.pack),
+    policyBundleBytes: enc(f.policyBundle),
+    markersBytes: enc(f.markers),
+    adoptionBytes: enc(f.adoption),
+    activationBytes: enc(f.activations.get("svc-one")),
+    desiredBytes: f.desiredBytes,
+    resolutionPolicyBytes: f.resolutionPolicyBytes,
+    catalogBytes: f.catalogBytes,
+    blobs: f.blobs,
+    contextDigest: "not-a-digest",
+  });
+  assert.equal(rBadCtx.ok, false);
+  assert.equal(rBadCtx.reason, "invalid-context");
+
+  // Invalid planDigest format rejected up front.
+  const rBadPlan = verifyAndPrepareBootstrap({
+    trust: {
+      trustedBootstrapDigest: f.trustedBootstrapDigest,
+      authorizedAdopters: [f.adopter],
+      expectedProduct: "svc-one",
+      expectedActivationId: "act-svc-one",
+      expectedScope: f.scope,
+    },
+    bootstrapBytes: enc(f.bootstrap),
+    packBytes: enc(f.pack),
+    policyBundleBytes: enc(f.policyBundle),
+    markersBytes: enc(f.markers),
+    adoptionBytes: enc(f.adoption),
+    activationBytes: enc(f.activations.get("svc-one")),
+    desiredBytes: f.desiredBytes,
+    resolutionPolicyBytes: f.resolutionPolicyBytes,
+    catalogBytes: f.catalogBytes,
+    blobs: f.blobs,
+    contextDigest: f.contextDigest,
+    planDigest: "invalid",
+  });
+  assert.equal(rBadPlan.ok, false);
+  assert.equal(rBadPlan.reason, "invalid-plan");
+});
+

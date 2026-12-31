@@ -242,8 +242,8 @@ export interface BootstrapTrustAnchor {
   readonly expectedProduct: string;
   /** Scope identity from the external trusted binding. */
   readonly expectedScope: string;
-  /** Optional explicit activation ID pinned by the factory operator. */
-  readonly expectedActivationId?: string;
+  /** Activation ID authorized outside the product by the factory operator. */
+  readonly expectedActivationId: string | null;
 }
 
 export interface ExtReplayManifest {

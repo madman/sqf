@@ -4,6 +4,7 @@ import {
   canonicalDigest,
   canonicalJsonBytes,
   compareAscii,
+  isDigest,
   parseStrictExtJsonBytes,
   readSafeRegularFile,
 } from "./canonical.js";
@@ -61,7 +62,11 @@ export interface BootstrapInput {
   readonly blobs: ReadonlyMap<string, Uint8Array>;
   /** Optional product worktree root (checked read-only for optional .sqf/lock.json & .sqf/config.yaml). */
   readonly worktreeRoot?: string;
-  /** Context digest (e.g., LocalSubject digest) to bind into effective/1. */
+  /**
+   * Context digest bound into effective/1.
+   * For this local profile, this MUST be the captured LocalSubject's `manifestDigest`
+   * (enforced by `buildReplayExtraFiles` and `replayFromFiles`).
+   */
   readonly contextDigest: string;
   /** Optional plan digest to bind into effective/1; defaults to canonical digest of obligations. */
   readonly planDigest?: string;
@@ -176,6 +181,10 @@ function readLocalOverrides(
  * - Criticality stays "Unknown"; baseline and decision stay null.
  */
 export function verifyAndPrepareBootstrap(input: BootstrapInput): BootstrapResult {
+  if (typeof input.contextDigest !== "string" || !isDigest(input.contextDigest)) return fail("invalid-context");
+  if (input.planDigest !== undefined && (typeof input.planDigest !== "string" || !isDigest(input.planDigest))) {
+    return fail("invalid-plan");
+  }
   const bParsed = parseStrictExtJsonBytes(input.bootstrapBytes);
   if (!bParsed.ok) return bParsed;
   const bVal = validateBootstrap(bParsed.value);
@@ -241,8 +250,7 @@ export function verifyAndPrepareBootstrap(input: BootstrapInput): BootstrapResul
     activation.state !== "active" ||
     activation.adoption !== adoptionDigest ||
     activation.product !== input.trust.expectedProduct ||
-    (input.trust.expectedActivationId !== undefined &&
-      activation.id !== input.trust.expectedActivationId)
+    activation.id !== input.trust.expectedActivationId
   ) {
     return fail("activation", activation.id);
   }

@@ -512,11 +512,12 @@ export class LockHistoryStore {
   }
 
   getObject(digest: string): Uint8Array | undefined {
-    return this.objects.get(digest);
+    const bytes = this.objects.get(digest);
+    return bytes === undefined ? undefined : new Uint8Array(bytes);
   }
 
   snapshotObjects(): Map<string, Uint8Array> {
-    return new Map(this.objects);
+    return new Map(Array.from(this.objects, ([key, value]) => [key, new Uint8Array(value)] as const));
   }
 
   commit(params: {
@@ -586,7 +587,7 @@ export class LockHistoryStore {
       if (prev !== undefined && canonicalJsonString(Buffer.from(prev).toString("base64")) !== canonicalJsonString(Buffer.from(b).toString("base64"))) {
         return fail("store-conflict", k);
       }
-      stagedObjects.set(k, b);
+      stagedObjects.set(k, new Uint8Array(b));
     }
     stagedObjects.set(ev.eventDigest, ev.bytes);
 

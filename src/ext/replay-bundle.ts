@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { readBoundedFileNoFollow } from "../collect-ci/storage.js";
+import { computeManifestDigest } from "../local-subject/snapshot.js";
 import type { LocalSubject } from "../local-subject/types.js";
 import { sha256Hex } from "../replay-ci/checks.js";
 import {
@@ -38,6 +39,22 @@ function objectFileName(digest: string): string {
   return `${OBJECT_PREFIX}${digest.slice(7)}`;
 }
 
+// Local profile: context is the captured manifest. Historical consistency
+// does not authorize the caller to perform a new assessment.
+function matchesSubject(bytes: Uint8Array, digest: string, effective: EffectiveContext): boolean {
+  const parsed = parseStrictExtJsonBytes(bytes, {asciiOnly: false, maxBytes: MAX_REPLAY_FILE_BYTES});
+  if (!parsed.ok || !isPlainJsonObject(parsed.value)) return false;
+  try {
+    const s = JSON.parse(new TextDecoder().decode(bytes)) as LocalSubject;
+    return s.schema === "sqf-local-subject/1" && s.product?.id === effective.product &&
+      s.manifestDigest === digest && effective.context === digest &&
+      Array.isArray(s.entries) && Array.isArray(s.omissions) && Array.isArray(s.exclusions) &&
+      computeManifestDigest(s.entries, s.omissions, s.exclusions) === digest;
+  } catch {
+    return false;
+  }
+}
+
 export interface BuiltReplayFiles {
   readonly manifest: ExtReplayManifest;
   /** Flat map of filename -> bytes compatible with publishLocalRun({ extraFiles }). */
@@ -58,6 +75,10 @@ export function buildReplayExtraFiles(params: {
   const subjectBytes = new TextEncoder().encode(JSON.stringify(params.subject));
   const subjectDigest = sha256Digest(subjectBytes);
 
+  if (!matchesSubject(subjectBytes, params.subject.manifestDigest, params.bootstrap.effective)) {
+    return fail("subject-binding-mismatch");
+  }
+  if (params.eventDigest !== params.work.event) return fail("work-binding-mismatch");
   const objectMap = new Map<string, Uint8Array>(params.bootstrap.objects);
   if (!objectMap.has(params.eventDigest)) {
     return fail("missing-bytes", params.eventDigest);
@@ -210,6 +231,9 @@ export function replayFromFiles(files: ReadonlyMap<string, Uint8Array>): Offline
   if (!effVal.ok) return effVal;
   if (canonicalDigest(effVal.value) !== manifest.effectiveDigest) {
     return fail("effective-digest-mismatch");
+  }
+  if (!matchesSubject(subjectBytes, manifest.manifestDigest, effVal.value)) {
+    return fail("subject-binding-mismatch");
   }
   if (effVal.value.lock !== manifest.lockDigest) {
     return fail("effective-lock-mismatch");

@@ -173,12 +173,46 @@ export interface PolicyObligation {
   readonly ruleRevision: "1";
 }
 
+export interface BuildSuccessPolicyObligation {
+  readonly id: string;
+  readonly target: string;
+  readonly method: string;
+  readonly methodRevision: string;
+  readonly rule: "build.success";
+  readonly ruleRevision: string;
+  readonly platform: string;
+  readonly cgo: 0 | 1;
+  readonly tags: readonly string[];
+  readonly flags: readonly string[];
+  readonly toolchain: string;
+  readonly moduleDigest: string;
+  readonly network: string;
+  readonly cache: string;
+  readonly boundary: string;
+  readonly path: string;
+  readonly output: string;
+  readonly requires: string;
+  readonly limitSeconds: number;
+  readonly providerBinding: string;
+}
+
+export type PolicyObligationV2 = PolicyObligation | BuildSuccessPolicyObligation;
+
 export interface PolicyBundleSpec {
   readonly schema: "policy-bundle/1";
   readonly path: string;
   readonly revision: string;
   readonly obligations: readonly PolicyObligation[];
 }
+
+export interface PolicyBundleV2Spec {
+  readonly schema: "policy-bundle/2";
+  readonly path: string;
+  readonly revision: string;
+  readonly obligations: readonly PolicyObligationV2[];
+}
+
+export type AnyPolicyBundleSpec = PolicyBundleSpec | PolicyBundleV2Spec;
 
 export interface AdoptionSpec {
   readonly schema: "adoption/1";

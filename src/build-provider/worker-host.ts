@@ -28,6 +28,8 @@ export interface WorkerExecInput {
   readonly maxWallMs: number;
   readonly terminateGraceMs: number;
   readonly signal?: AbortSignal;
+  readonly isRevoked?: () => boolean;
+  readonly onSpawn?: () => void;
   readonly simulateTerminateFailure?: boolean;
   readonly simulateResponseDelayMs?: number;
 }
@@ -72,6 +74,7 @@ export async function executeWasmProviderInWorker(
     let terminalDetail: string | undefined;
     let rawOutput: Uint8Array = new Uint8Array(0);
     let timer: NodeJS.Timeout | undefined;
+    let revocationTimer: NodeJS.Timeout | undefined;
     let graceTimer: NodeJS.Timeout | undefined;
 
     // Pass cloned buffers so caller cannot mutate verified bytes in flight.
@@ -88,6 +91,7 @@ export async function executeWasmProviderInWorker(
     });
 
     const cleanupListeners = () => {
+      if (revocationTimer !== undefined) clearInterval(revocationTimer);
       if (timer !== undefined) clearTimeout(timer);
       if (graceTimer !== undefined) clearTimeout(graceTimer);
       input.signal?.removeEventListener("abort", onAbort);
@@ -101,6 +105,7 @@ export async function executeWasmProviderInWorker(
     };
 
     const initiateStop = (reason: ProviderTerminalReason, detail?: string) => {
+      if (settled || graceTimer !== undefined) return;
       if (terminalReason === null) {
         terminalReason = reason;
         terminalDetail = detail;
@@ -181,7 +186,16 @@ export async function executeWasmProviderInWorker(
 
     input.signal?.addEventListener("abort", onAbort, { once: true });
 
+    // The synthetic profile exposes revocation via the host's live mandate.
+    if (input.isRevoked) {
+      revocationTimer = setInterval(() => {
+        if (terminalReason === null && input.isRevoked?.()) {
+          initiateStop("revoked", "mandate revoked during execution");
+        }
+      }, 10);
+    }
     timer = setTimeout(() => {
+      if (input.isRevoked?.()) return initiateStop("revoked", "mandate revoked during execution");
       initiateStop("timeout", `exceeded effective wall budget (${input.maxWallMs}ms)`);
     }, Math.max(0, input.maxWallMs));
 
@@ -229,5 +243,10 @@ export async function executeWasmProviderInWorker(
         ...(terminalDetail !== undefined ? { detail: terminalDetail } : {}),
       });
     });
+    try {
+      input.onSpawn?.();
+    } catch {
+      initiateStop("worker-error", "failed to record worker start");
+    }
   });
 }

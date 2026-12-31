@@ -1251,3 +1251,63 @@ test("10. B-EXT-06.1 regressions: revoke/abort/lock-change after worker keep pre
     fs.rmSync(f1.repoDir, { recursive: true, force: true });
   }
 });
+
+for (const scenario of ["deadline during claim", "revocation during claim", "revocation while running"]) {
+  test(scenario, async () => {
+    const f = makeFixture();
+    const ledger = new InMemoryAttemptLedger();
+    const active = scenario === "revocation while running";
+    let timer;
+    try {
+      const claim = ledger.claimAtomic.bind(ledger);
+      ledger.claimAtomic = (args) => {
+        const result = claim(args);
+        if (result.ok && scenario === "deadline during claim") f.nowMs = f.authorization.expiresAtMs;
+        if (result.ok && scenario === "revocation during claim") f.authorization.revoked = true;
+        return result;
+      };
+      if (active) {
+        f.authorization.maxWallMs = 1500;
+        const start = ledger.incrementStart.bind(ledger);
+        ledger.incrementStart = (id) => {
+          timer = setTimeout(() => { f.authorization.revoked = true; }, 100);
+          return start(id);
+        };
+      }
+      const res = await runBuildVerificationProvider({
+        worktreeRoot: f.repoDir,
+        capturedGitRoot: f.captured.gitRoot,
+        runId: f.authorization.run,
+        bootstrap: f.bootstrap,
+        localSubject: f.captured.subject,
+        plan: f.plan,
+        request: f.request,
+        providerRootPath: f.providerRootPath,
+        providerArtifactBytes: f.wasmBytes,
+        authorization: f.authorization,
+        expectedAuthorizationRef: f.authorization.authorizationId,
+        expectedPointVersion: "p1",
+        clock: { nowMs: () => f.nowMs },
+        wireMode: active ? "hang" : "emit-valid",
+        ledger,
+      });
+      assert.equal(res.ok, false);
+      assert.equal(readAndVerifyLatestRun(f.repoDir).ok, false);
+      assert.equal(ledger.getState(f.authorization.authorizationId),
+        scenario === "deadline during claim" ? "timeout" : "revoked");
+      if (active) {
+        assert.equal(res.startCount, 1);
+        assert.equal(res.exitCount, 1);
+        assert.equal(res.containmentState, "closed");
+        assert.equal(res.receipt.terminalReason, "revoked");
+      } else {
+        assert.equal(res.stage, "pre-launch");
+        assert.equal(res.startCount, 0);
+        assert.equal(res.bytesTransferred, 0);
+      }
+    } finally {
+      clearTimeout(timer);
+      fs.rmSync(f.repoDir, { recursive: true, force: true });
+    }
+  });
+}

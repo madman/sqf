@@ -535,11 +535,30 @@ export async function runBuildVerificationProvider(
 
   // 8. Execute the exact verified Wasm bytes inside the dedicated managed worker.
   const startedAtMs = clock.nowMs();
-  const startCount = input.ledger.incrementStart(input.authorization.authorizationId);
-  input.ledger.markState(input.authorization.authorizationId, "started");
+  // Claiming can involve synchronous disk I/O. Keep a spent claim on refusal.
+  const authId = input.authorization.authorizationId;
+  if (input.authorization.revoked) {
+    input.ledger.markState(authId, "revoked");
+    return preLaunchRefusal(input, "authorization_revoked", "revoked during claim");
+  }
+  if (input.signal?.aborted) {
+    input.ledger.markState(authId, "aborted");
+    return preLaunchRefusal(input, "cancelled_before_launch", "cancelled during claim");
+  }
+  if (startedAtMs < input.authorization.issuedAtMs ||
+      startedAtMs >= Math.min(boundaryCheck.effectiveDeadlineMs, input.authorization.expiresAtMs)) {
+    input.ledger.markState(authId, "timeout");
+    return preLaunchRefusal(input, "deadline_expired", "outside authorization window after claim");
+  }
+  let startCount = 0;
 
   const remainingWallMs = Math.max(0, boundaryCheck.effectiveDeadlineMs - startedAtMs);
   const exec = await executeWasmProviderInWorker({
+    isRevoked: () => input.authorization.revoked,
+    onSpawn: () => {
+      startCount = input.ledger.incrementStart(authId);
+      input.ledger.markState(authId, "started");
+    },
     wasmBytes: boundaryCheck.verifiedWasmBytes,
     inputBytes,
     maxOutputBytes: boundaryCheck.boundary.budgets.maxOutputBytes,
@@ -668,7 +687,7 @@ export async function runBuildVerificationProvider(
         ? "timeout"
         : exec.terminalReason === "cancelled"
           ? "aborted"
-          : "failed";
+          : exec.terminalReason === "revoked" ? "revoked" : "failed";
     input.ledger.markState(input.authorization.authorizationId, state, exec.detail);
     return makeFailure(
       "execution",

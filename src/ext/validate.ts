@@ -15,9 +15,11 @@ import {
 } from "./canonical.js";
 import type { JsonValue } from "../json/parse.js";
 import type {
+  AnyPolicyBundleSpec,
   ActivationSpec,
   AdoptionSpec,
   BootstrapSpec,
+  BuildSuccessPolicyObligation,
   CapabilitySpec,
   CatalogEntry,
   CatalogSpec,
@@ -40,7 +42,9 @@ import type {
   MarkerRule,
   OwnerBinding,
   PolicyBundleSpec,
+  PolicyBundleV2Spec,
   PolicyObligation,
+  PolicyObligationV2,
   RequestedRight,
   ResolutionPolicy,
   SourceRecord,
@@ -519,7 +523,157 @@ export function validateFactoryPack(value: JsonValue): ValidateResult<FactoryPac
   };
 }
 
-export function validatePolicyBundle(value: JsonValue): ValidateResult<PolicyBundleSpec> {
+const RULE_REVISION_RE = /^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[a-z0-9.-]+)?)?$/;
+const SLASH_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._\x2f-]{0,127}$/;
+const PLATFORM_PAIR_RE = /^[a-z0-9_-]+\/[a-z0-9_-]+$/;
+const SAFE_REL_POSIX_PATH_RE = /^[A-Za-z0-9._-]+(?:\x2f[A-Za-z0-9._-]+)*$/;
+
+function isSafeRelPosixPath(value: string): boolean {
+  if (value.length === 0 || value.length > 240) return false;
+  if (!SAFE_REL_POSIX_PATH_RE.test(value)) return false;
+  return value.split("/").every((seg) => seg !== "." && seg !== "..");
+}
+
+function validateDemoP95Obligation(item: JsonValue): PolicyObligation | null {
+  if (
+    !isPlainJsonObject(item) ||
+    !hasExactKeys(item, ["id", "target", "rps", "limitMs", "method", "methodRevision", "rule", "ruleRevision"])
+  ) {
+    return null;
+  }
+  const id = expectStringField(item, "id");
+  const target = expectStringField(item, "target");
+  const rps = expectStringField(item, "rps");
+  const limitMs = expectStringField(item, "limitMs");
+  const method = expectStringField(item, "method");
+  const methodRevision = expectStringField(item, "methodRevision");
+  const rule = expectStringField(item, "rule");
+  const ruleRevision = expectStringField(item, "ruleRevision");
+  if (
+    id === null || !isSimpleId(id) ||
+    target === null || !isSimpleId(target) ||
+    rps === null || !DECIMAL_POS_RE.test(rps) ||
+    limitMs === null || (limitMs !== "Unknown" && !DECIMAL_NONNEG_RE.test(limitMs)) ||
+    method === null || !isSimpleId(method) ||
+    methodRevision === null || !isSemver(methodRevision) ||
+    rule !== "demo.p95" ||
+    ruleRevision !== "1"
+  ) {
+    return null;
+  }
+  return { id, target, rps, limitMs, method, methodRevision, rule, ruleRevision };
+}
+
+function validateBuildSuccessObligation(item: JsonValue): BuildSuccessPolicyObligation | null {
+  if (
+    !isPlainJsonObject(item) ||
+    !hasExactKeys(item, [
+      "id",
+      "target",
+      "method",
+      "methodRevision",
+      "rule",
+      "ruleRevision",
+      "platform",
+      "cgo",
+      "tags",
+      "flags",
+      "toolchain",
+      "moduleDigest",
+      "network",
+      "cache",
+      "boundary",
+      "path",
+      "output",
+      "requires",
+      "limitSeconds",
+      "providerBinding",
+    ])
+  ) {
+    return null;
+  }
+  const id = expectStringField(item, "id");
+  const target = expectStringField(item, "target");
+  const method = expectStringField(item, "method");
+  const methodRevision = expectStringField(item, "methodRevision");
+  const rule = expectStringField(item, "rule");
+  const ruleRevision = expectStringField(item, "ruleRevision");
+  const platform = expectStringField(item, "platform");
+  const cgo = expectIntField(item, "cgo", 0n, 1n);
+  const rawTags = expectArrayField(item, "tags");
+  const rawFlags = expectArrayField(item, "flags");
+  const toolchain = expectStringField(item, "toolchain");
+  const moduleDigest = expectStringField(item, "moduleDigest");
+  const network = expectStringField(item, "network");
+  const cache = expectStringField(item, "cache");
+  const boundary = expectStringField(item, "boundary");
+  const path = expectStringField(item, "path");
+  const output = expectStringField(item, "output");
+  const requires = expectStringField(item, "requires");
+  const limitSeconds = expectIntField(item, "limitSeconds", 1n, 86400n);
+  const providerBinding = expectStringField(item, "providerBinding");
+
+  if (
+    id === null || !isSimpleId(id) ||
+    target === null || !isSimpleId(target) ||
+    method === null || !isSimpleId(method) ||
+    methodRevision === null || !SLASH_ID_RE.test(methodRevision) ||
+    rule !== "build.success" ||
+    ruleRevision === null || !RULE_REVISION_RE.test(ruleRevision) ||
+    platform === null || !PLATFORM_PAIR_RE.test(platform) ||
+    (cgo !== 0 && cgo !== 1) ||
+    rawTags === null || rawTags.length > 64 ||
+    rawFlags === null || rawFlags.length > 64 ||
+    toolchain === null || toolchain.length === 0 || toolchain.length > 128 ||
+    moduleDigest === null || !isDigest(moduleDigest) ||
+    network === null || network.length === 0 || network.length > 64 ||
+    cache === null || cache.length === 0 || cache.length > 64 ||
+    boundary === null || boundary.length === 0 || boundary.length > 64 ||
+    path === null || !isSafeRelPosixPath(path) ||
+    output === null || !isSafeRelPosixPath(output) ||
+    requires === null || requires.length === 0 || requires.length > 64 ||
+    limitSeconds === null ||
+    providerBinding === null || !SLASH_ID_RE.test(providerBinding)
+  ) {
+    return null;
+  }
+
+  const tags: string[] = [];
+  for (const t of rawTags) {
+    if (typeof t !== "string" || t.length === 0 || t.length > 64) return null;
+    tags.push(t);
+  }
+  const flags: string[] = [];
+  for (const f of rawFlags) {
+    if (typeof f !== "string" || f.length === 0 || f.length > 128) return null;
+    flags.push(f);
+  }
+
+  return {
+    id,
+    target,
+    method,
+    methodRevision,
+    rule,
+    ruleRevision,
+    platform,
+    cgo,
+    tags,
+    flags,
+    toolchain,
+    moduleDigest,
+    network,
+    cache,
+    boundary,
+    path,
+    output,
+    requires,
+    limitSeconds,
+    providerBinding,
+  };
+}
+
+export function validatePolicyBundleV1(value: JsonValue): ValidateResult<PolicyBundleSpec> {
   if (!isPlainJsonObject(value)) return fail("schema-policy-bundle");
   if (!hasExactKeys(value, ["schema", "path", "revision", "obligations"])) return fail("schema-policy-bundle");
   if (expectStringField(value, "schema") !== "policy-bundle/1") return fail("schema-policy-bundle");
@@ -535,36 +689,53 @@ export function validatePolicyBundle(value: JsonValue): ValidateResult<PolicyBun
   }
   const obligations: PolicyObligation[] = [];
   for (const item of rawObligations) {
-    if (
-      !isPlainJsonObject(item) ||
-      !hasExactKeys(item, ["id", "target", "rps", "limitMs", "method", "methodRevision", "rule", "ruleRevision"])
-    ) {
-      return fail("schema-policy-bundle");
-    }
-    const id = expectStringField(item, "id");
-    const target = expectStringField(item, "target");
-    const rps = expectStringField(item, "rps");
-    const limitMs = expectStringField(item, "limitMs");
-    const method = expectStringField(item, "method");
-    const methodRevision = expectStringField(item, "methodRevision");
-    const rule = expectStringField(item, "rule");
-    const ruleRevision = expectStringField(item, "ruleRevision");
-    if (
-      id === null || !isSimpleId(id) ||
-      target === null || !isSimpleId(target) ||
-      rps === null || !DECIMAL_POS_RE.test(rps) ||
-      limitMs === null || (limitMs !== "Unknown" && !DECIMAL_NONNEG_RE.test(limitMs)) ||
-      method === null || !isSimpleId(method) ||
-      methodRevision === null || !isSemver(methodRevision) ||
-      rule !== "demo.p95" ||
-      ruleRevision !== "1"
-    ) {
-      return fail("schema-policy-bundle");
-    }
-    obligations.push({ id, target, rps, limitMs, method, methodRevision, rule, ruleRevision });
+    const ob = validateDemoP95Obligation(item);
+    if (ob === null) return fail("schema-policy-bundle");
+    obligations.push(ob);
   }
   if (!hasUniqueCanonicalItems(obligations)) return fail("schema-policy-bundle");
   return { ok: true, value: { schema: "policy-bundle/1", path, revision, obligations } };
+}
+
+export function validatePolicyBundleV2(value: JsonValue): ValidateResult<PolicyBundleV2Spec> {
+  if (!isPlainJsonObject(value)) return fail("schema-policy-bundle");
+  if (!hasExactKeys(value, ["schema", "path", "revision", "obligations"])) return fail("schema-policy-bundle");
+  if (expectStringField(value, "schema") !== "policy-bundle/2") return fail("schema-policy-bundle");
+  const path = expectStringField(value, "path");
+  const revision = expectStringField(value, "revision");
+  const rawObligations = expectArrayField(value, "obligations");
+  if (
+    path === null || !isPathId(path) ||
+    revision === null || !isSemver(revision) ||
+    rawObligations === null || rawObligations.length < 1 || rawObligations.length > 32
+  ) {
+    return fail("schema-policy-bundle");
+  }
+  const obligations: PolicyObligationV2[] = [];
+  const seenIds = new Set<string>();
+  for (const item of rawObligations) {
+    if (!isPlainJsonObject(item)) return fail("schema-policy-bundle");
+    const rule = expectStringField(item, "rule");
+    const ob =
+      rule === "demo.p95"
+        ? validateDemoP95Obligation(item)
+        : rule === "build.success"
+          ? validateBuildSuccessObligation(item)
+          : null;
+    if (ob === null || seenIds.has(ob.id)) return fail("schema-policy-bundle");
+    seenIds.add(ob.id);
+    obligations.push(ob);
+  }
+  if (!hasUniqueCanonicalItems(obligations)) return fail("schema-policy-bundle");
+  return { ok: true, value: { schema: "policy-bundle/2", path, revision, obligations } };
+}
+
+export function validatePolicyBundle(value: JsonValue): ValidateResult<AnyPolicyBundleSpec> {
+  if (!isPlainJsonObject(value)) return fail("schema-policy-bundle");
+  const schema = expectStringField(value, "schema");
+  if (schema === "policy-bundle/1") return validatePolicyBundleV1(value);
+  if (schema === "policy-bundle/2") return validatePolicyBundleV2(value);
+  return fail("schema-policy-bundle");
 }
 
 export function validateAdoption(value: JsonValue): ValidateResult<AdoptionSpec> {

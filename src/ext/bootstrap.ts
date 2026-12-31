@@ -10,6 +10,7 @@ import {
 } from "./canonical.js";
 import { replayLocalLock, resolveLocalLock } from "./lock.js";
 import type {
+  AnyPolicyBundleSpec,
   ActivationSpec,
   AdoptionSpec,
   BootstrapSpec,
@@ -21,7 +22,6 @@ import type {
   LanguageSource,
   LockRecord,
   MarkerRule,
-  PolicyBundleSpec,
   SupportedLanguage,
 } from "./types.js";
 import {
@@ -47,7 +47,7 @@ export interface BootstrapInput {
   readonly bootstrapBytes: Uint8Array;
   /** Raw bytes of factory-pack/1. */
   readonly packBytes: Uint8Array;
-  /** Raw bytes of policy-bundle/1 (quality policy, separate from resolution policy/1). */
+  /** Raw bytes of policy-bundle/1 or policy-bundle/2 (quality policy, separate from resolution policy/1). */
   readonly policyBundleBytes: Uint8Array;
   /** Raw bytes of marker/1[] array. */
   readonly markersBytes: Uint8Array;
@@ -80,7 +80,7 @@ export interface BootstrapSuccess {
   readonly bootstrapDigest: string;
   readonly pack: FactoryPackSpec;
   readonly packDigest: string;
-  readonly policyBundle: PolicyBundleSpec;
+  readonly policyBundle: AnyPolicyBundleSpec;
   readonly policyBundleDigest: string;
   readonly adoption: AdoptionSpec;
   readonly adoptionDigest: string;

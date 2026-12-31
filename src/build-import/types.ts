@@ -149,6 +149,11 @@ export interface BuildImportIndependentAnchor {
   readonly expectedFileDigests?: Readonly<Record<string, string>>;
 }
 
+export interface TrustedObligationBinding {
+  readonly obligationId: string;
+  readonly target: string;
+}
+
 export interface TrustedImportTask {
   /** Local import event identity (distinct from original run/request/attempt/provider). */
   readonly importId: string;
@@ -165,6 +170,8 @@ export interface TrustedImportTask {
   readonly independentAnchor: BuildImportIndependentAnchor;
   readonly plan: TrustedBuildPlan;
   readonly expectedTargets: readonly string[] | null;
+  /** Independent trusted obligation -> target mapping (required when bootstrap is not supplied). */
+  readonly expectedObligations?: readonly TrustedObligationBinding[];
   readonly expectedBaseOid: string | null;
   readonly expectedScope: string;
   readonly expectedPolicyDigest: string;

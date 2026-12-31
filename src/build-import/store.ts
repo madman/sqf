@@ -22,6 +22,8 @@ import {
   sha256PrefixedBytes,
   utf8Encode,
 } from "../build-success/json.js";
+import { toBuildSubjectV2 } from "../build-success/subject-adapter.js";
+import type { IndependentBuildReview } from "../build-success/types.js";
 import {
   readBoundedFileNoFollow,
 } from "../collect-ci/storage.js";
@@ -30,13 +32,15 @@ import {
   readAndVerifyLatestRun,
   verifyPublishedRunDir,
 } from "../local-subject/publish.js";
+import { captureLocalSubject } from "../local-subject/snapshot.js";
 import type { LocalSubject, PublishRunResult } from "../local-subject/types.js";
-import { encodeBuildImportReplayBundle } from "./evaluate.js";
+import { encodeBuildImportReplayBundle, evaluateBuildImport } from "./evaluate.js";
 import {
   BUILD_IMPORT_REPLAY_BUNDLE_SCHEMA,
   type BuildImportReplayBundle,
   type BuildImportResult,
   type BuildImportSuccess,
+  type TrustedImportTask,
 } from "./types.js";
 
 const MAX_REPLAY_FILE_BYTES = 16 * 1024 * 1024;
@@ -50,6 +54,14 @@ export interface PublishBuildImportRunInput {
   readonly result: BuildImportResult;
   readonly lockDigest: string;
   readonly planDigest: string;
+  /** Verified independent import task bound to this publication. */
+  readonly task: TrustedImportTask;
+  /** Exact raw manifest bytes used to recompute and verify result before publish. */
+  readonly manifestBytes: Uint8Array;
+  /** Exact raw role-keyed bytes used to recompute and verify result before publish. */
+  readonly roleBytes: Readonly<Record<string, Uint8Array>>;
+  /** Independent artifact inspections used to recompute and verify result before publish. */
+  readonly review: IndependentBuildReview;
   readonly beforeLatestUpdateHook?: (runDir: string) => void;
 }
 
@@ -88,7 +100,99 @@ export function publishBuildImportRun(
     return { ok: false, reason: "worktree_root_mismatch" };
   }
 
-  const res: BuildImportSuccess = input.result;
+  // Re-capture and verify the live worktree root, stability, and full Subject snapshot.
+  const recaptured = captureLocalSubject({
+    startDir: input.worktreeRoot,
+    productId: input.localSubject.product.id,
+  });
+  if (!recaptured.ok) {
+    return {
+      ok: false,
+      reason: "worktree_recapture_failed",
+      detail: recaptured.reason,
+    };
+  }
+  let recapturedRootReal: string;
+  try {
+    recapturedRootReal = realpathSync(recaptured.gitRoot);
+  } catch {
+    return { ok: false, reason: "worktree_root_unavailable" };
+  }
+  if (recapturedRootReal !== capturedRootReal) {
+    return { ok: false, reason: "worktree_root_mismatch" };
+  }
+  if (!recaptured.subject.stable) {
+    return { ok: false, reason: "unstable_worktree" };
+  }
+  const recapturedV2Json = JSON.stringify(toBuildSubjectV2(recaptured.subject));
+  const localV2Json = JSON.stringify(toBuildSubjectV2(input.localSubject));
+  const expectedV2Json = JSON.stringify(input.task.expectedSubjectV2);
+  if (recapturedV2Json !== localV2Json || recapturedV2Json !== expectedV2Json) {
+    return {
+      ok: false,
+      reason: "stale_worktree_subject",
+      detail: "Live worktree does not match captured LocalSubject and task.expectedSubjectV2",
+    };
+  }
+
+  // Verify lockDigest and planDigest strictly against independent task/bootstrap inputs.
+  if (input.lockDigest !== input.task.expectedLockDigest) {
+    return {
+      ok: false,
+      reason: "lock_digest_mismatch",
+      detail: "input.lockDigest does not match task.expectedLockDigest",
+    };
+  }
+  if (input.task.bootstrap !== undefined && input.lockDigest !== input.task.bootstrap.lockDigest) {
+    return {
+      ok: false,
+      reason: "lock_digest_mismatch",
+      detail: "input.lockDigest does not match bootstrap.lockDigest",
+    };
+  }
+  const expectedPlanDigest = canonicalBuildDigest(input.task.plan);
+  if (input.planDigest !== expectedPlanDigest) {
+    return {
+      ok: false,
+      reason: "plan_digest_mismatch",
+      detail: "input.planDigest does not match canonical digest of task.plan",
+    };
+  }
+
+  // Recompute evaluation independently from raw bytes and verify caller-supplied result matches.
+  const recomputed = evaluateBuildImport({
+    task: input.task,
+    manifestBytes: input.manifestBytes,
+    roleBytes: input.roleBytes,
+    review: input.review,
+  });
+  if (!recomputed.ok) {
+    return {
+      ok: false,
+      reason: "recomputed_import_refused",
+      detail: `${recomputed.error.code}: ${recomputed.error.reason}`,
+    };
+  }
+
+  const supplied = input.result;
+  if (
+    canonicalBuildDigest(supplied.report) !== canonicalBuildDigest(recomputed.report) ||
+    canonicalBuildDigest(supplied.uses) !== canonicalBuildDigest(recomputed.uses) ||
+    canonicalBuildDigest(supplied.scope) !== canonicalBuildDigest(recomputed.scope) ||
+    canonicalBuildDigest(supplied.origin) !== canonicalBuildDigest(recomputed.origin) ||
+    canonicalBuildDigest(supplied.conflicts) !== canonicalBuildDigest(recomputed.conflicts) ||
+    canonicalBuildDigest(supplied.duplicates) !== canonicalBuildDigest(recomputed.duplicates) ||
+    canonicalBuildDigest(supplied.capabilityGap) !== canonicalBuildDigest(recomputed.capabilityGap) ||
+    canonicalBuildDigest(supplied.replayBundle) !== canonicalBuildDigest(recomputed.replayBundle)
+  ) {
+    return {
+      ok: false,
+      reason: "result_tampered_before_publish",
+      detail: "Supplied result differs from independently recomputed import evaluation",
+    };
+  }
+
+  const res: BuildImportSuccess = recomputed;
   const bundleBytes = encodeBuildImportReplayBundle(res.replayBundle);
   const bundleDigest = sha256PrefixedBytes(bundleBytes);
 

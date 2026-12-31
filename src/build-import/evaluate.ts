@@ -26,6 +26,7 @@ import {
   utf8Encode,
 } from "../build-success/json.js";
 import type { BuildInspection } from "../build-success/types.js";
+import type { BuildSuccessPolicyObligation } from "../ext/types.js";
 import { computeImportClaimDigest, decodeBuildImportManifestBytes } from "./codec.js";
 import {
   BuildImportError,
@@ -140,11 +141,30 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
       );
     }
 
-    // 3. Independent anchor verification (catches byte tampering with recomputed internal digests).
-    if (
-      task.independentAnchor.manifestRawDigest !== null &&
-      task.independentAnchor.manifestRawDigest !== rawManifestDigest
-    ) {
+    if (manifest.importedAt !== task.importedAt) {
+      return refuse(
+        "INVALID_TIMESTAMP",
+        "imported-at-mismatch",
+        `manifest.importedAt "${manifest.importedAt}" !== task.importedAt "${task.importedAt}"`,
+      );
+    }
+
+    // 3. Independent anchor verification (catches byte tampering with recomputed internal digests
+    //    AND refuses imports that have no independent anchor confirmation at all).
+    const fileAnchors = task.independentAnchor.expectedFileDigests;
+    const hasManifestAnchor = task.independentAnchor.manifestRawDigest !== null;
+    const hasAllFileAnchors =
+      fileAnchors !== undefined &&
+      manifest.files.length > 0 &&
+      manifest.files.every((f) => typeof fileAnchors[f.name] === "string" && fileAnchors[f.name]!.length > 0);
+    if (!hasManifestAnchor && !hasAllFileAnchors) {
+      return refuse(
+        "ANCHOR_MISMATCH",
+        "missing-independent-anchor",
+        "Independent confirmation (manifestRawDigest or expectedFileDigests for all declared files) is required",
+      );
+    }
+    if (hasManifestAnchor && task.independentAnchor.manifestRawDigest !== rawManifestDigest) {
       return refuse(
         "ANCHOR_MISMATCH",
         "manifest-anchor-mismatch",
@@ -169,6 +189,7 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
 
     const fileFingerprints: BuildImportFileFingerprint[] = [];
     const verifiedMaterialDigests = new Set<string>();
+    const filesByDigest = new Map<string, BuildImportFileFingerprint[]>();
     let totalBytes = 0;
 
     for (const file of manifest.files) {
@@ -209,7 +230,7 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
           `File "${file.name}" raw SHA-256 mismatch against manifest`,
         );
       }
-      const anchorDigest = task.independentAnchor.expectedFileDigests?.[file.name];
+      const anchorDigest = fileAnchors?.[file.name];
       if (anchorDigest !== undefined && anchorDigest !== actualRawDigest) {
         return refuse(
           "ANCHOR_MISMATCH",
@@ -221,22 +242,43 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
       let structuralDigest: string | null = null;
       if (file.mediaType === "application/json" || file.role === "facts" || file.role === "provenance") {
         // Parse JSON files strictly from the exact verified bytes (no BOM, no dup keys, fatal UTF-8).
-        const parsed = parseStrictBuildJsonBytes(bytes, {
-          maxBytes: budgets.maxFileBytes,
-          maxDepth: budgets.maxDepth,
-        });
-        structuralDigest = canonicalBuildDigest(parsed);
+        // Do NOT weaken the global strict parser; classify fractional numbers in historical facts
+        // as a specialized typed refusal while preserving exact raw bytes & rawDigest.
+        try {
+          const parsed = parseStrictBuildJsonBytes(bytes, {
+            maxBytes: budgets.maxFileBytes,
+            maxDepth: budgets.maxDepth,
+          });
+          structuralDigest = canonicalBuildDigest(parsed);
+        } catch (parseErr) {
+          const errMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+          if (file.role === "facts") {
+            const rawText = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+            if (/"elapsedSeconds"\s*:\s*-?\d+\.\d+/.test(rawText) || /:\s*-?\d+\.\d+/.test(rawText)) {
+              return refuse(
+                "UNSUPPORTED_HISTORICAL_FORMAT",
+                "historical-facts-fractional-number",
+                `File "${file.name}" contains a fractional JSON number unsupported by strict integer profile; rawDigest=${actualRawDigest}`,
+              );
+            }
+          }
+          throw new BuildImportError("INVALID_JSON", `File "${file.name}": ${errMsg}`);
+        }
       }
 
-      fileFingerprints.push({
+      const fp: BuildImportFileFingerprint = {
         role: file.role,
         name: file.name,
         mediaType: file.mediaType,
         size: bytes.byteLength,
         rawDigest: actualRawDigest,
         structuralDigest,
-      });
+      };
+      fileFingerprints.push(fp);
       verifiedMaterialDigests.add(actualRawDigest);
+      const list = filesByDigest.get(actualRawDigest) ?? [];
+      list.push(fp);
+      filesByDigest.set(actualRawDigest, list);
     }
 
     // 5. Verify pre-read independent task & bootstrap bindings.
@@ -255,6 +297,13 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
     }
 
     const observedAtMs = parseUtcTimestampMs(manifest.origin.observedAt, "manifest.origin.observedAt");
+    if (observedAtMs > importedAtMs) {
+      return refuse(
+        "INVALID_TIMESTAMP",
+        "observed-after-import",
+        "manifest.origin.observedAt is later than task.importedAt",
+      );
+    }
     if (evaluatedAtMs < observedAtMs) {
       return refuse(
         "FRESHNESS_EXPIRED",
@@ -269,6 +318,50 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
           "FRESHNESS_EXPIRED",
           "material-expired",
           `Material age ${ageSeconds}s exceeds maxAgeSeconds ${task.maxAgeSeconds}s`,
+        );
+      }
+    }
+
+    // Verify full inventory consistency between expectedTargets and plan.requirement.targets.
+    if (JSON.stringify(task.expectedTargets) !== JSON.stringify(task.plan.requirement.targets)) {
+      return refuse(
+        "BINDING_MISMATCH",
+        "inventory-mismatch",
+        "task.expectedTargets does not match task.plan.requirement.targets",
+      );
+    }
+
+    // Verify Subject V1 projection in plan matches full Subject V2 snapshot.
+    if (task.expectedSubjectV2.headState === "unborn" && task.plan.subject.fullOid.length > 0) {
+      return refuse(
+        "SUBJECT_MISMATCH",
+        "unborn-subject-projection-mismatch",
+        "Cannot bind an unborn expectedSubjectV2 to a lab.build.subject/1 with a fabricated OID",
+      );
+    }
+    if (task.expectedSubjectV2.headState === "commit" && task.expectedSubjectV2.headOid !== null) {
+      const expectedProjected = {
+        schema: "lab.build.subject/1" as const,
+        productId: task.expectedSubjectV2.product.id,
+        objectFormat: task.expectedSubjectV2.objectFormat,
+        fullOid: task.expectedSubjectV2.headOid,
+        manifestDigest: task.expectedSubjectV2.manifestDigest,
+        stable: task.expectedSubjectV2.stable,
+        omissions: task.expectedSubjectV2.omissions.map((o) => `${o.reason}:${o.path}`),
+        exclusions: task.expectedSubjectV2.exclusions.map((ex) => `${ex.reason}:${ex.path}`),
+        actualChanges: task.expectedSubjectV2.entries
+          .filter((e) => e.state !== "tracked")
+          .map((e) => `${e.state}:${e.path}`),
+      };
+      if (
+        !Buffer.from(encodeBuildSubject(expectedProjected)).equals(
+          Buffer.from(encodeBuildSubject(task.plan.subject)),
+        )
+      ) {
+        return refuse(
+          "SUBJECT_MISMATCH",
+          "plan-subject-mismatch",
+          "plan.subject does not match full projection of expectedSubjectV2",
         );
       }
     }
@@ -334,6 +427,7 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
     }
 
     let bootstrapChecked: boolean | null = null;
+    const activatedObligationsById = new Map<string, BuildSuccessPolicyObligation>();
     if (task.bootstrap !== undefined) {
       const bs = task.bootstrap;
       if (bs.policyBundle.schema !== "policy-bundle/2") {
@@ -351,12 +445,36 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
       if (task.expectedLockDigest !== bs.lockDigest) {
         return refuse("BOOTSTRAP_MISMATCH", "bootstrap-lock-mismatch", "expectedLockDigest !== bootstrap lockDigest");
       }
+      for (const ob of bs.policyBundle.obligations) {
+        if (ob.rule === "build.success") {
+          activatedObligationsById.set(ob.id, ob);
+        }
+      }
+      if (activatedObligationsById.size === 0) {
+        return refuse("BOOTSTRAP_MISMATCH", "bootstrap-no-build-obligations", "policy-bundle/2 contains no build.success obligations");
+      }
       bootstrapChecked = true;
     }
 
-    // Verify provenance references exist and match origin digest binding.
+    const trustedObligationsById = new Map<string, string>();
+    if (task.expectedObligations !== undefined) {
+      for (const ob of task.expectedObligations) {
+        trustedObligationsById.set(ob.obligationId, ob.target);
+      }
+    }
+
+    // Verify provenance references exist and EVERY ref resolves to a verified file digest.
     if (manifest.origin.provenanceRefs.length === 0) {
       return refuse("BINDING_MISMATCH", "missing-provenance", "manifest.origin.provenanceRefs must be non-empty");
+    }
+    for (const pref of manifest.origin.provenanceRefs) {
+      if (!verifiedMaterialDigests.has(pref)) {
+        return refuse(
+          "BINDING_MISMATCH",
+          "unresolved-provenance-ref",
+          `manifest.origin.provenanceRefs entry "${pref}" does not resolve to any verified imported file`,
+        );
+      }
     }
 
     const expectedSubjectDigest = sha256PrefixedBytes(encodeBuildSubject(task.plan.subject));
@@ -369,6 +487,82 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
     const duplicates: string[] = [];
 
     for (const [i, claim] of manifest.claims.entries()) {
+      if (claim.target !== claim.actualTarget) {
+        return refuse(
+          "BINDING_MISMATCH",
+          "claim-target-mismatch",
+          `claims[${i}]: claim.target "${claim.target}" !== claim.actualTarget "${claim.actualTarget}"`,
+        );
+      }
+      if (claim.target !== manifest.scope.target) {
+        return refuse(
+          "BINDING_MISMATCH",
+          "claim-scope-target-mismatch",
+          `claims[${i}]: claim.target "${claim.target}" !== manifest.scope.target "${manifest.scope.target}"`,
+        );
+      }
+      if (
+        task.expectedTargets !== null &&
+        !task.expectedTargets.includes(claim.target)
+      ) {
+        return refuse(
+          "BINDING_MISMATCH",
+          "foreign-target",
+          `claims[${i}]: target "${claim.target}" is not in expected targets`,
+        );
+      }
+      if (task.bootstrap !== undefined) {
+        const ob = activatedObligationsById.get(claim.obligationId);
+        if (!ob) {
+          return refuse(
+            "BOOTSTRAP_MISMATCH",
+            "unknown-obligation",
+            `claims[${i}]: obligationId "${claim.obligationId}" is not an activated build.success obligation in policy-bundle/2`,
+          );
+        }
+        if (
+          ob.target !== claim.target ||
+          ob.rule !== task.plan.rule.ruleId ||
+          ob.ruleRevision !== task.plan.rule.revision ||
+          ob.method !== task.plan.method.methodId ||
+          ob.methodRevision !== task.plan.method.revision ||
+          ob.platform !== claim.actualContext.platform ||
+          ob.cgo !== claim.actualContext.cgo ||
+          JSON.stringify(ob.tags) !== JSON.stringify(claim.actualContext.tags) ||
+          JSON.stringify(ob.flags) !== JSON.stringify(claim.actualContext.flags) ||
+          ob.toolchain !== claim.actualContext.toolchain ||
+          ob.moduleDigest !== claim.actualContext.moduleDigest ||
+          ob.network !== claim.actualContext.network ||
+          ob.cache !== claim.actualContext.cache ||
+          ob.boundary !== claim.actualContext.boundary ||
+          ob.path !== claim.actualContext.path ||
+          ob.output !== claim.actualContext.output ||
+          ob.requires !== claim.actualContext.requires ||
+          ob.limitSeconds !== claim.actualContext.limitSeconds
+        ) {
+          return refuse(
+            "BOOTSTRAP_MISMATCH",
+            "obligation-binding-mismatch",
+            `claims[${i}]: claim does not match activated policy-bundle/2 obligation "${ob.id}"`,
+          );
+        }
+      } else if (task.expectedObligations !== undefined) {
+        const boundTarget = trustedObligationsById.get(claim.obligationId);
+        if (boundTarget === undefined || boundTarget !== claim.target) {
+          return refuse(
+            "BINDING_MISMATCH",
+            "wrong-obligation",
+            `claims[${i}]: obligationId "${claim.obligationId}" is not bound to target "${claim.target}"`,
+          );
+        }
+      } else {
+        return refuse(
+          "BINDING_MISMATCH",
+          "missing-obligation-binding",
+          "Trusted bootstrap (policy-bundle/2) or expectedObligations mapping is required",
+        );
+      }
+
       if (claim.methodRevision !== task.plan.method.revision) {
         return refuse("BINDING_MISMATCH", "claim-method-revision-mismatch", `claims[${i}]: methodRevision mismatch`);
       }
@@ -381,6 +575,16 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
           "claim-material-unverified",
           `claims[${i}]: materialRef ${claim.materialRef} does not match any verified imported file`,
         );
+      }
+      if (claim.output === "present") {
+        const matchingFiles = filesByDigest.get(claim.materialRef) ?? [];
+        if (!matchingFiles.some((fp) => fp.role === "artifact")) {
+          return refuse(
+            "ROLE_MISMATCH",
+            "present-output-requires-artifact-role",
+            `claims[${i}]: present output materialRef must reference a verified file with role "artifact"`,
+          );
+        }
       }
 
       const claimDigest = computeImportClaimDigest(claim);
@@ -438,12 +642,19 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
         }
         const insp = inspByDigest.get(claimDigest)!;
         if (claim.output === "present" && insp.after !== null) {
+          const artifactFiles = (filesByDigest.get(claim.materialRef) ?? []).filter((fp) => fp.role === "artifact");
+          const artifactFile = artifactFiles[0];
           const matches = insp.after.filter((a) => a.path === task.expectedContext.output);
-          if (matches.length !== 1 || matches[0]!.digest !== claim.materialRef) {
+          if (
+            !artifactFile ||
+            matches.length !== 1 ||
+            matches[0]!.digest !== claim.materialRef ||
+            matches[0]!.size !== artifactFile.size
+          ) {
             return refuse(
               "DIGEST_MISMATCH",
-              "inspection-artifact-digest-mismatch",
-              `claim "${claim.claimId}": observed artifact digest does not match materialRef`,
+              "inspection-artifact-mismatch",
+              `claim "${claim.claimId}": observed artifact digest or size does not match verified artifact bytes`,
             );
           }
         }

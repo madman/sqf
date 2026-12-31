@@ -15,13 +15,22 @@ import {
   replayBuildImportFromStore,
 } from "../dist/build-import/index.js";
 import {
+  canonicalBuildDigest,
   encodeBuildRule,
   encodeBuildSubject,
+  parseStrictBuildJsonBytes,
   projectToBuildSubjectV1,
   sha256PrefixedBytes,
   toBuildSubjectV2,
   utf8Encode,
 } from "../dist/build-success/index.js";
+import {
+  canonicalDigest,
+  canonicalJsonBytes,
+  resolveLocalLock,
+  sha256Digest,
+  verifyAndPrepareBootstrap,
+} from "../dist/ext/index.js";
 import {
   captureLocalSubject,
   readLatestPointer,
@@ -280,6 +289,9 @@ function makeFixture(repoDir, overrides = {}) {
       requests: [],
     },
     expectedTargets: requirement.targets,
+    expectedObligations: overrides.expectedObligations ?? [
+      { obligationId: "ob-build-app", target: "app" },
+    ],
     expectedBaseOid: subjV2.headOid,
     expectedScope: "repo",
     expectedPolicyDigest: policyDigest,
@@ -307,7 +319,7 @@ function makeFixture(repoDir, overrides = {}) {
     task,
     makeClaim,
     makeInspection,
-    planDigest: sha256PrefixedBytes(utf8Encode(JSON.stringify(task.plan))),
+    planDigest: canonicalBuildDigest(task.plan),
     lockDigest,
   };
 }
@@ -469,8 +481,14 @@ test("4. refusals: dirty tree at same HEAD, foreign target/method/policy/purpose
     assert.equal(dirtyCap.ok, true);
     assert.equal(dirtyCap.subject.headOid, baseFixture.subjV2.headOid); // Same HEAD OID!
     assert.notEqual(dirtyCap.subject.manifestDigest, baseFixture.subjV2.manifestDigest);
+    const dirtyProj = projectToBuildSubjectV1(dirtyCap.subject);
+    assert.equal(dirtyProj.ok, true);
     const dirtyRes = evaluateBuildImport({
-      task: { ...baseFixture.task, expectedSubjectV2: toBuildSubjectV2(dirtyCap.subject) },
+      task: {
+        ...baseFixture.task,
+        expectedSubjectV2: toBuildSubjectV2(dirtyCap.subject),
+        plan: { ...baseFixture.task.plan, subject: dirtyProj.subject },
+      },
       manifestBytes: baseFixture.manifestBytes,
       roleBytes: baseFixture.roleBytes,
       review: { inspections: baseFixture.inspections },
@@ -735,6 +753,10 @@ test("7. B-EXT-01 store publish, offline replay without original source, and lat
       result: res,
       lockDigest: f.lockDigest,
       planDigest: f.planDigest,
+      task: f.task,
+      manifestBytes: loaded.manifestBytes,
+      roleBytes: loaded.roleBytes,
+      review: { inspections: f.inspections },
     });
     assert.equal(pub.ok, true);
     assert.equal(pub.historicalOnly, true);
@@ -759,6 +781,10 @@ test("7. B-EXT-01 store publish, offline replay without original source, and lat
       result: refused,
       lockDigest: f.lockDigest,
       planDigest: f.planDigest,
+      task: f.task,
+      manifestBytes: loaded.manifestBytes,
+      roleBytes: loaded.roleBytes,
+      review: { inspections: f.inspections },
     });
     assert.equal(pubRefused.ok, false);
     const latestAfter = readLatestPointer(repo);
@@ -776,5 +802,383 @@ test("7. B-EXT-01 store publish, offline replay without original source, and lat
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(impDir, { recursive: true, force: true });
+  }
+});
+
+test("8. end-to-end verified bootstrap (policy-bundle/2) -> import -> publish -> offline replay", () => {
+  const repo = makeTempGitRepo();
+  const enc = (o) => canonicalJsonBytes(o);
+  try {
+    const cap = captureLocalSubject({ startDir: repo, productId: "example-app" });
+    assert.equal(cap.ok, true);
+    const localSubject = cap.subject;
+    const subjV2 = toBuildSubjectV2(localSubject);
+    const projected = projectToBuildSubjectV1(localSubject);
+    assert.equal(projected.ok, true);
+    const subjV1 = projected.subject;
+    const subjectDigest = sha256PrefixedBytes(encodeBuildSubject(subjV1));
+
+    const rule = makeRule();
+    const method = makeMethod();
+    const context = makeContext({ path: "cmd/app" });
+
+    // Build real B-EXT-02 lock & bootstrap with policy-bundle/2
+    const extArtifactBytes = new TextEncoder().encode("synth-ext-artifact");
+    const extArtifactDigest = sha256Digest(extArtifactBytes);
+    const extManifest = {
+      schema: "manifest/1",
+      path: "example.invalid/ext/build",
+      revision: "1.0.0",
+      authority: "owner-build",
+      variants: [{ platform: "darwin-amd64", digest: extArtifactDigest }],
+      capabilities: [
+        {
+          id: "cap-build",
+          point: "verification",
+          contract: "1.0.0",
+          method: "build-check",
+          methodRevision: "1.0.0",
+        },
+      ],
+      dependencies: [],
+      requested: ["readSnapshot"],
+    };
+    const extManifestBytes = enc(extManifest);
+    const extManifestDigest = sha256Digest(extManifestBytes);
+    const desired = {
+      schema: "desired/1",
+      scope: "repo",
+      platform: "darwin-amd64",
+      roots: [{ path: extManifest.path, revision: extManifest.revision, capability: extManifest.capabilities[0] }],
+    };
+    const policy = {
+      schema: "policy/1",
+      owners: [{ path: extManifest.path, authority: "owner-build" }],
+      sources: ["local:factory"],
+      maxNodes: 8,
+    };
+    const catalog = {
+      schema: "catalog/1",
+      entries: [{ path: extManifest.path, revision: extManifest.revision, locator: "local:factory", manifestDigest: extManifestDigest }],
+    };
+    const blobs = new Map([
+      [extManifestDigest, extManifestBytes],
+      [extArtifactDigest, extArtifactBytes],
+    ]);
+    const lockRes = resolveLocalLock({
+      desiredBytes: enc(desired),
+      policyBytes: enc(policy),
+      catalogBytes: enc(catalog),
+      blobs,
+    });
+    assert.equal(lockRes.ok, true);
+
+    const policyBundleV2 = {
+      schema: "policy-bundle/2",
+      path: "example.invalid/policies/build",
+      revision: "1.0.0",
+      obligations: [
+        {
+          id: "ob-build-app",
+          target: "app",
+          method: method.methodId,
+          methodRevision: method.revision,
+          rule: "build.success",
+          ruleRevision: rule.revision,
+          platform: context.platform,
+          cgo: context.cgo,
+          tags: context.tags,
+          flags: context.flags,
+          toolchain: context.toolchain,
+          moduleDigest: context.moduleDigest,
+          network: context.network,
+          cache: context.cache,
+          boundary: context.boundary,
+          path: context.path,
+          output: context.output,
+          requires: context.requires,
+          limitSeconds: context.limitSeconds,
+          providerBinding: "recorded-provider",
+        },
+      ],
+    };
+    const policyBundleDigest = canonicalDigest(policyBundleV2);
+    const markerRule = {
+      schema: "marker/1",
+      type: "example.invalid/marker/go",
+      revision: "1.0.0",
+      filename: "go.mod",
+      label: "go-module",
+      operator: "regular-file-name",
+    };
+    const pack = {
+      schema: "factory-pack/1",
+      path: "example.invalid/packs/build",
+      revision: "1.0.0",
+      desired: lockRes.desiredDigest,
+      lock: lockRes.lockDigest,
+      markers: [{ type: markerRule.type, revision: markerRule.revision, digest: canonicalDigest(markerRule) }],
+      policy: policyBundleDigest,
+    };
+    const packDigest = canonicalDigest(pack);
+    const adoption = {
+      schema: "adoption/1",
+      id: "adopt-1",
+      issuer: "factory-owner",
+      policy: policyBundleDigest,
+      pack: packDigest,
+      scope: "repo",
+      state: "adopted",
+    };
+    const adoptionDigest = canonicalDigest(adoption);
+    const activation = {
+      schema: "activation/1",
+      id: "act-1",
+      adoption: adoptionDigest,
+      product: subjV2.product.id,
+      scope: "repo",
+      state: "active",
+    };
+    const bootstrapSpec = {
+      schema: "bootstrap/1",
+      factory: "factory-owner",
+      pack: packDigest,
+      adoption: adoptionDigest,
+      scope: "repo",
+      mode: "locked",
+      acquisition: "offline",
+      execution: "core-only",
+      language: "uk",
+      allowLocal: ["language"],
+    };
+    const trust = {
+      trustedBootstrapDigest: canonicalDigest(bootstrapSpec),
+      authorizedAdopters: ["factory-owner"],
+      expectedProduct: subjV2.product.id,
+      expectedScope: "repo",
+      expectedActivationId: activation.id,
+    };
+    const bootstrapRes = verifyAndPrepareBootstrap({
+      trust,
+      bootstrapBytes: enc(bootstrapSpec),
+      packBytes: enc(pack),
+      policyBundleBytes: enc(policyBundleV2),
+      markersBytes: enc([markerRule]),
+      adoptionBytes: enc(adoption),
+      activationBytes: enc(activation),
+      desiredBytes: enc(desired),
+      resolutionPolicyBytes: enc(policy),
+      catalogBytes: enc(catalog),
+      blobs,
+      contextDigest: subjV2.manifestDigest,
+    });
+    assert.equal(bootstrapRes.ok, true, bootstrapRes.ok ? "" : `${bootstrapRes.reason}: ${bootstrapRes.detail ?? ""}`);
+
+    const artifactBytes = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]);
+    const artifactDigest = sha256PrefixedBytes(artifactBytes);
+    const factsBytes = utf8Encode(JSON.stringify({ tool: "go", version: "1.24.0", target: "app" }));
+    const factsDigest = sha256PrefixedBytes(factsBytes);
+
+    const claim = {
+      claimId: "c1",
+      messageId: "m-bs-1",
+      obligationId: "ob-build-app",
+      target: "app",
+      actualSubject: subjectDigest,
+      actualTarget: "app",
+      actualContext: context,
+      host: method.host,
+      methodRevision: method.revision,
+      started: true,
+      terminalState: "exit",
+      exitCode: 0,
+      signal: null,
+      timeout: false,
+      wrapperExit: 0,
+      diagnostic: null,
+      output: "present",
+      materialRef: artifactDigest,
+      materialComplete: true,
+      originRef: { run: null, requestId: null, attempt: null, provider: null },
+    };
+
+    const manifest = {
+      schema: BUILD_IMPORT_MANIFEST_SCHEMA,
+      importId: "imp-bs-001",
+      importedAt: "2026-12-31T12:00:00Z",
+      purpose: "verification-reuse",
+      origin: {
+        originId: "hist-bs",
+        originDigest: sha256PrefixedBytes(utf8Encode("hist-bs-origin")),
+        tool: "go",
+        toolVersion: "1.24.0",
+        host: method.host,
+        provenanceRefs: [factsDigest],
+        observedAt: "2026-12-31T11:30:00Z",
+        redactions: [],
+        losses: [],
+        originBindings: { run: null, requestId: null, attempt: null, provider: null },
+      },
+      scope: {
+        productId: subjV2.product.id,
+        objectFormat: subjV2.objectFormat,
+        headState: subjV2.headState,
+        headOid: subjV2.headOid,
+        manifestDigest: subjV2.manifestDigest,
+        baseOid: subjV2.headOid,
+        target: "app",
+        scope: "repo",
+        ruleId: rule.ruleId,
+        ruleRevision: rule.revision,
+        methodId: method.methodId,
+        methodRevision: method.revision,
+        policyDigest: bootstrapRes.policyBundleDigest,
+        lockDigest: bootstrapRes.lockDigest,
+      },
+      files: [
+        { role: "facts", name: "facts.json", mediaType: "application/json", size: factsBytes.byteLength, sha256: factsDigest },
+        { role: "artifact", name: "app.bin", mediaType: "application/octet-stream", size: artifactBytes.byteLength, sha256: artifactDigest },
+      ],
+      claims: [claim],
+    };
+
+    const manifestBytes = encodeBuildImportManifest(manifest);
+    const roleBytes = { "facts.json": factsBytes, "app.bin": artifactBytes };
+    const plan = {
+      rule,
+      method,
+      requirement: {
+        schema: "lab.build.requirement/1",
+        requirementId: "req-build-app",
+        definitionDigest: sha256PrefixedBytes(encodeBuildRule(rule)),
+        policyDigest: bootstrapRes.policyBundleDigest,
+        scope: "repo",
+        applicability: "Applicable",
+        activation: "Active",
+        resolution: "Resolved",
+        targets: ["app"],
+      },
+      subject: subjV1,
+      stop: null,
+      requests: [],
+    };
+    const task = {
+      importId: manifest.importId,
+      importedAt: "2026-12-31T12:00:00Z",
+      evaluatedAt: "2026-12-31T12:05:00Z",
+      allowedPurposes: ["verification-reuse"],
+      freshRunRequired: false,
+      maxAgeSeconds: 3600,
+      providerAvailable: false,
+      independentAnchor: {
+        manifestRawDigest: sha256PrefixedBytes(manifestBytes),
+        expectedFileDigests: { "facts.json": factsDigest, "app.bin": artifactDigest },
+      },
+      plan,
+      expectedTargets: ["app"],
+      expectedBaseOid: subjV2.headOid,
+      expectedScope: "repo",
+      expectedPolicyDigest: bootstrapRes.policyBundleDigest,
+      expectedLockDigest: bootstrapRes.lockDigest,
+      expectedSubjectV2: subjV2,
+      expectedContext: context,
+      bootstrap: bootstrapRes,
+    };
+    const review = {
+      inspections: [
+        {
+          schema: "lab.build.inspection/1",
+          payloadDigest: computeImportClaimDigest(claim),
+          before: [],
+          after: [
+            {
+              path: context.output,
+              kind: "regular",
+              mode: "0755",
+              size: artifactBytes.byteLength,
+              digest: artifactDigest,
+              fresh: true,
+              format: "ELF64",
+              arch: "amd64",
+              goMetadata: "go1.24.0",
+            },
+          ],
+          complete: true,
+          beforeCleanup: true,
+          cause: null,
+        },
+      ],
+    };
+
+    const res = evaluateBuildImport({ task, manifestBytes, roleBytes, review });
+    assert.equal(res.ok, true);
+    assert.equal(res.bindingChecks.bootstrap, true);
+    assert.equal(res.report.outcome, "Pass");
+
+    const pub = publishBuildImportRun({
+      worktreeRoot: repo,
+      capturedGitRoot: cap.gitRoot,
+      runId: "bs-import-run-1",
+      localSubject,
+      result: res,
+      lockDigest: bootstrapRes.lockDigest,
+      planDigest: canonicalBuildDigest(plan),
+      task,
+      manifestBytes,
+      roleBytes,
+      review,
+    });
+    assert.equal(pub.ok, true);
+    const replayed = replayBuildImportFromStore(pub.published.runDir);
+    assert.equal(replayed.ok, true);
+    assert.equal(replayed.reportDigestMatches, true);
+    assert.equal(replayed.evaluation.report.outcome, "Pass");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("9. synthetic historical facts.json with fractional elapsedSeconds -> UNSUPPORTED_HISTORICAL_FORMAT without weakening global parser", () => {
+  const repo = makeTempGitRepo();
+  try {
+    const f = makeFixture(repo);
+    const histFactsBytes = utf8Encode('{"tool":"go","version":"1.24.0","elapsedSeconds":1.234}');
+    const histFactsDigest = sha256PrefixedBytes(histFactsBytes);
+
+    // Global strict JSON parser must remain strict and reject floating-point numbers.
+    assert.throws(() => parseStrictBuildJsonBytes(histFactsBytes));
+
+    const manifest = {
+      ...f.manifest,
+      origin: { ...f.manifest.origin, provenanceRefs: [histFactsDigest] },
+      files: f.manifest.files.map((x) =>
+        x.name === "facts.json"
+          ? { ...x, size: histFactsBytes.byteLength, sha256: histFactsDigest }
+          : x,
+      ),
+    };
+    const manifestBytes = encodeBuildImportManifest(manifest);
+    const res = evaluateBuildImport({
+      task: {
+        ...f.task,
+        independentAnchor: {
+          manifestRawDigest: sha256PrefixedBytes(manifestBytes),
+          expectedFileDigests: {
+            "facts.json": histFactsDigest,
+            "app.bin": f.artifactDigest,
+          },
+        },
+      },
+      manifestBytes,
+      roleBytes: { ...f.roleBytes, "facts.json": histFactsBytes },
+      review: { inspections: f.inspections },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error.code, "UNSUPPORTED_HISTORICAL_FORMAT");
+    assert.equal(res.error.reason, "historical-facts-fractional-number");
+    assert.ok(res.error.detail?.includes(histFactsDigest));
+    assert.equal("outcome" in res, false);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });

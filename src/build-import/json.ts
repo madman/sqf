@@ -38,7 +38,8 @@ export type BuildImportErrorCode =
   | "MISSING_INSPECTION"
   | "DUPLICATE_INSPECTION"
   | "STORE_ERROR"
-  | "REPLAY_ERROR";
+  | "REPLAY_ERROR"
+  | "UNSUPPORTED_HISTORICAL_FORMAT";
 
 export class BuildImportError extends Error {
   readonly code: BuildImportErrorCode;

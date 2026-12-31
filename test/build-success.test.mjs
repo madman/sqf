@@ -745,12 +745,15 @@ test("E2E integration: bootstrap(policy-bundle/2) -> LocalSubject -> evaluate ->
     // First valid publish
     const pub1 = evaluateAndPublishBuildSuccess({
       worktreeRoot: repoDir,
+      capturedGitRoot: cap.gitRoot,
       runId: "b042-run-1",
       bootstrap: boot,
       localSubject: cap.subject,
       plan,
       deliveries: [d.delivery],
       review: { inspections: [d.inspection] },
+      expectedAuthorizationRef: "synth-allow",
+      expectedPointVersion: "p1",
     });
     assert.equal(pub1.ok, true);
     assert.equal(pub1.historicalOnly, true);
@@ -778,12 +781,15 @@ test("E2E integration: bootstrap(policy-bundle/2) -> LocalSubject -> evaluate ->
     const plan2 = { rule: h2.rule, method: h2.method, requirement: h2.requirement, subject: h2.subject, stop: null, requests: [req2] };
     const badRes = evaluateAndPublishBuildSuccess({
       worktreeRoot: repoDir,
+      capturedGitRoot: cap.gitRoot,
       runId: "b042-run-2",
       bootstrap: boot,
       localSubject: cap.subject,
       plan: plan2,
       deliveries: [{ ...d2.delivery, payloadDigest: `sha256:${"0".repeat(64)}` }],
       review: { inspections: [d2.inspection] },
+      expectedAuthorizationRef: "synth-allow",
+      expectedPointVersion: "p1",
     });
     assert.equal(badRes.ok, false);
     assert.equal(badRes.reason, "PAYLOAD_DIGEST");
@@ -925,7 +931,8 @@ test("B-EXT-04.3 regressions: strict Pass/Fail preconditions, policy/worktree bi
   const aliasPath = path.join(aliasParent, "repo-link");
   fs.symlinkSync(repo, aliasPath);
   try {
-    const localSubject = captureLocalSubject({ startDir: repo, productId: "synth-product" }).subject;
+    const capRepo = captureLocalSubject({ startDir: repo, productId: "synth-product" });
+    const localSubject = capRepo.subject;
     const bootstrap = makeBootstrapForSubject(localSubject);
     const subject = projectToBuildSubjectV1(localSubject).subject;
 
@@ -940,6 +947,7 @@ test("B-EXT-04.3 regressions: strict Pass/Fail preconditions, policy/worktree bi
     const dOk = hOk.makeDelivery(rOk);
     const okRes = evaluateAndPublishBuildSuccess({
       worktreeRoot: aliasPath,
+      capturedGitRoot: capRepo.gitRoot,
       runId: "run-alias-ok",
       bootstrap,
       localSubject,
@@ -952,9 +960,56 @@ test("B-EXT-04.3 regressions: strict Pass/Fail preconditions, policy/worktree bi
     assert.equal(okRes.ok, true);
     assert.equal(okRes.evaluation.report.outcome, "Pass");
 
+    // Reject missing required bindings while preserving previous latest
+    for (const [label, omit] of [
+      ["missing_captured_git_root", { capturedGitRoot: "" }],
+      ["missing_expected_authorization_ref", { expectedAuthorizationRef: "" }],
+      ["missing_expected_point_version", { expectedPointVersion: "" }],
+    ]) {
+      const miss = evaluateAndPublishBuildSuccess({
+        worktreeRoot: repo,
+        capturedGitRoot: capRepo.gitRoot,
+        runId: "run-alias-ok",
+        bootstrap,
+        localSubject,
+        plan: { subject, method: hOk.method, rule: hOk.rule, requirement: hOk.requirement, requests: [rOk], stop: null },
+        deliveries: [dOk.delivery],
+        review: { inspections: [dOk.inspection] },
+        expectedAuthorizationRef: "synth-allow",
+        expectedPointVersion: "p1",
+        ...omit,
+      });
+      assert.equal(miss.ok, false, label);
+      assert.equal(miss.reason, label);
+      assert.equal(readLatestPointer(repo).pointer.runId, "run-alias-ok");
+    }
+
+    // Reject identical clone in a different directory
+    const cloneDir = fs.mkdtempSync(path.join(os.tmpdir(), "sqf-b044-clone-"));
+    try {
+      fs.cpSync(repo, cloneDir, { recursive: true, force: true });
+      const cloneRes = evaluateAndPublishBuildSuccess({
+        worktreeRoot: cloneDir,
+        capturedGitRoot: capRepo.gitRoot,
+        runId: "run-alias-ok",
+        bootstrap,
+        localSubject,
+        plan: { subject, method: hOk.method, rule: hOk.rule, requirement: hOk.requirement, requests: [rOk], stop: null },
+        deliveries: [dOk.delivery],
+        review: { inspections: [dOk.inspection] },
+        expectedAuthorizationRef: "synth-allow",
+        expectedPointVersion: "p1",
+      });
+      assert.equal(cloneRes.ok, false);
+      assert.equal(cloneRes.reason, "worktree_root_mismatch");
+    } finally {
+      fs.rmSync(cloneDir, { recursive: true, force: true });
+    }
+
     // Reject authorizationRef mismatch while preserving previous latest
     const badAuth = evaluateAndPublishBuildSuccess({
       worktreeRoot: repo,
+      capturedGitRoot: capRepo.gitRoot,
       runId: "run-alias-ok",
       bootstrap,
       localSubject,
@@ -962,6 +1017,7 @@ test("B-EXT-04.3 regressions: strict Pass/Fail preconditions, policy/worktree bi
       deliveries: [dOk.delivery],
       review: { inspections: [dOk.inspection] },
       expectedAuthorizationRef: "different-auth",
+      expectedPointVersion: "p1",
     });
     assert.equal(badAuth.ok, false);
     assert.equal(badAuth.reason, "authorization_ref_mismatch");
@@ -970,49 +1026,59 @@ test("B-EXT-04.3 regressions: strict Pass/Fail preconditions, policy/worktree bi
     // Reject foreign root (no latest created in other repo!)
     const foreignRoot = evaluateAndPublishBuildSuccess({
       worktreeRoot: other,
+      capturedGitRoot: capRepo.gitRoot,
       runId: "run-alias-ok",
       bootstrap,
       localSubject,
       plan: { subject, method: hOk.method, rule: hOk.rule, requirement: hOk.requirement, requests: [rOk], stop: null },
       deliveries: [dOk.delivery],
       review: { inspections: [dOk.inspection] },
+      expectedAuthorizationRef: "synth-allow",
+      expectedPointVersion: "p1",
     });
     assert.equal(foreignRoot.ok, false);
     assert.equal(readLatestPointer(other).ok, false);
 
-    // Reject foreign provider, obligation, flags, runId, fullOid
+    // Reject foreign provider, obligation, flags, runId, fullOid, unstable projection
     const badCases = [
       () => {
         const h = makePlanAndHelpers({ subject, run: "run-x", policyDigest: bootstrap.policyBundleDigest, lockDigest: bootstrap.lockDigest, providerBinding: "other/go" });
         const r = h.makeRequest("app", 1, "req-app");
         const d = h.makeDelivery(r);
-        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, runId: "run-x", bootstrap, localSubject, plan: { subject, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
+        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, capturedGitRoot: capRepo.gitRoot, expectedAuthorizationRef: "synth-allow", expectedPointVersion: "p1", runId: "run-x", bootstrap, localSubject, plan: { subject, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
       },
       () => {
         const h = makePlanAndHelpers({ subject, run: "run-x", policyDigest: bootstrap.policyBundleDigest, lockDigest: bootstrap.lockDigest });
         const r = h.makeRequest("app", 1, "req-app", { flags: ["-v"] });
         const d = h.makeDelivery(r);
-        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, runId: "run-x", bootstrap, localSubject, plan: { subject, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
+        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, capturedGitRoot: capRepo.gitRoot, expectedAuthorizationRef: "synth-allow", expectedPointVersion: "p1", runId: "run-x", bootstrap, localSubject, plan: { subject, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
       },
       () => {
         const h = makePlanAndHelpers({ subject, run: "run-x", policyDigest: bootstrap.policyBundleDigest, lockDigest: bootstrap.lockDigest });
         const r = h.makeRequest("app", 1, "req-app");
         r.binding.obligationId = "o-other";
         const d = h.makeDelivery(r);
-        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, runId: "run-x", bootstrap, localSubject, plan: { subject, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
+        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, capturedGitRoot: capRepo.gitRoot, expectedAuthorizationRef: "synth-allow", expectedPointVersion: "p1", runId: "run-x", bootstrap, localSubject, plan: { subject, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
       },
       () => {
         const h = makePlanAndHelpers({ subject, run: "run-mismatch", policyDigest: bootstrap.policyBundleDigest, lockDigest: bootstrap.lockDigest });
         const r = h.makeRequest("app", 1, "req-app");
         const d = h.makeDelivery(r);
-        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, runId: "run-x", bootstrap, localSubject, plan: { subject, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
+        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, capturedGitRoot: capRepo.gitRoot, expectedAuthorizationRef: "synth-allow", expectedPointVersion: "p1", runId: "run-x", bootstrap, localSubject, plan: { subject, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
       },
       () => {
         const badSubj = { ...subject, fullOid: "b".repeat(64) };
         const h = makePlanAndHelpers({ subject: badSubj, run: "run-x", policyDigest: bootstrap.policyBundleDigest, lockDigest: bootstrap.lockDigest });
         const r = h.makeRequest("app", 1, "req-app");
         const d = h.makeDelivery(r);
-        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, runId: "run-x", bootstrap, localSubject, plan: { subject: badSubj, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
+        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, capturedGitRoot: capRepo.gitRoot, expectedAuthorizationRef: "synth-allow", expectedPointVersion: "p1", runId: "run-x", bootstrap, localSubject, plan: { subject: badSubj, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
+      },
+      () => {
+        const unstableSubj = { ...subject, stable: false };
+        const h = makePlanAndHelpers({ subject: unstableSubj, run: "run-x", policyDigest: bootstrap.policyBundleDigest, lockDigest: bootstrap.lockDigest });
+        const r = h.makeRequest("app", 1, "req-app");
+        const d = h.makeDelivery(r);
+        return evaluateAndPublishBuildSuccess({ worktreeRoot: repo, capturedGitRoot: capRepo.gitRoot, expectedAuthorizationRef: "synth-allow", expectedPointVersion: "p1", runId: "run-x", bootstrap, localSubject, plan: { subject: unstableSubj, method: h.method, rule: h.rule, requirement: h.requirement, requests: [r], stop: null }, deliveries: [d.delivery], review: { inspections: [d.inspection] } });
       },
     ];
     for (const runBad of badCases) {
@@ -1025,6 +1091,9 @@ test("B-EXT-04.3 regressions: strict Pass/Fail preconditions, policy/worktree bi
     fs.appendFileSync(path.join(repo, "go.mod"), "// drifted\n");
     const staleRes = evaluateAndPublishBuildSuccess({
       worktreeRoot: repo,
+      capturedGitRoot: capRepo.gitRoot,
+      expectedAuthorizationRef: "synth-allow",
+      expectedPointVersion: "p1",
       runId: "run-stale",
       bootstrap,
       localSubject,
@@ -1047,4 +1116,48 @@ test("B-EXT-04.3 regressions: strict Pass/Fail preconditions, policy/worktree bi
   const cmp = compareByteAndStructuralDigest(rawA, rawB);
   assert.equal(cmp.sameRawBytes, false);
   assert.equal(cmp.sameStructure, true);
+
+  // 5. B-EXT-04.4 evaluation regressions: PE on Linux, same attempt Q17, unstarted B02
+  {
+    const h = makePlanAndHelpers();
+    const r = h.makeRequest("app");
+    const { delivery, inspection } = h.makeDelivery(r);
+    inspection.after[0].format = "PE32+";
+    const out = evaluateBuildSuccess({
+      plan: { rule: h.rule, method: h.method, requirement: h.requirement, subject: h.subject, stop: null, requests: [r] },
+      deliveries: [delivery],
+      review: { inspections: [inspection] },
+    });
+    assert.equal(out.report.outcome, "Inconclusive");
+    assert.equal(out.uses[0].reason, "format-mismatch");
+  }
+  {
+    const h = makePlanAndHelpers();
+    const r1 = h.makeRequest("app", 1, "req-1");
+    const r2 = h.makeRequest("app", 1, "req-2");
+    const d1 = h.makeDelivery(r1, { messageId: "msg-1", exitCode: 1, wrapperExit: 1, output: "not-inspected", diagnostic: "cmd/app missing", cause: "required-path-no-generator", inspComplete: false, beforeCleanup: false });
+    const d2 = h.makeDelivery(r2, { messageId: "msg-2", exitCode: 1, wrapperExit: 1, output: "not-inspected", diagnostic: "cmd/app missing", cause: "required-path-no-generator", inspComplete: false, beforeCleanup: false });
+    const out = evaluateBuildSuccess({
+      plan: { rule: h.rule, method: h.method, requirement: h.requirement, subject: h.subject, stop: null, requests: [r1, r2] },
+      deliveries: [d1.delivery, d2.delivery],
+      review: { inspections: [d1.inspection, d2.inspection] },
+    });
+    assert.equal(out.report.outcome, "Inconclusive");
+    assert.equal(out.uses[0].reason, "unreproduced-missing-path");
+  }
+  {
+    const h = makePlanAndHelpers();
+    const r = h.makeRequest("app");
+    const d = h.makeDelivery(r, { exitCode: 1, wrapperExit: 1, output: "not-inspected", diagnostic: "main.go:2:23 syntax", cause: "source", inspComplete: false, beforeCleanup: false });
+    d.delivery.fact.started = false;
+    d.delivery.payloadDigest = sha256PrefixedBytes(encodeBuildFact(d.delivery.fact));
+    d.inspection.payloadDigest = d.delivery.payloadDigest;
+    const out = evaluateBuildSuccess({
+      plan: { rule: h.rule, method: h.method, requirement: h.requirement, subject: h.subject, stop: null, requests: [r] },
+      deliveries: [d.delivery],
+      review: { inspections: [d.inspection] },
+    });
+    assert.equal(out.report.outcome, "Inconclusive");
+    assert.equal(out.uses[0].reason, "not-started");
+  }
 });

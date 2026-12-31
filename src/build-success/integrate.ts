@@ -14,10 +14,10 @@ import { canonicalJsonBytes } from "../ext/canonical.js";
 import { captureLocalSubject } from "../local-subject/snapshot.js";
 import { publishLocalRun, readAndVerifyLatestRun } from "../local-subject/publish.js";
 import type { LocalSubject, PublishRunResult } from "../local-subject/types.js";
-import { encodeBuildReport, encodeBuildSubjectV2, encodeBuildUse } from "./codec.js";
+import { encodeBuildReport, encodeBuildSubject, encodeBuildSubjectV2, encodeBuildUse } from "./codec.js";
 import { evaluateBuildSuccess } from "./evaluate.js";
 import { BuildContractError, canonicalBuildDigest, utf8Encode } from "./json.js";
-import { toBuildSubjectV2 } from "./subject-adapter.js";
+import { projectToBuildSubjectV1, toBuildSubjectV2 } from "./subject-adapter.js";
 import type {
   BuildDelivery,
   BuildEvaluationOutput,
@@ -27,14 +27,18 @@ import type {
 
 export interface PublishBuildSuccessRunInput {
   readonly worktreeRoot: string;
+  /** Original gitRoot returned by captureLocalSubject (kept out of portable files). */
+  readonly capturedGitRoot: string;
   readonly runId: string;
   readonly bootstrap: BootstrapSuccess;
   readonly localSubject: LocalSubject;
   readonly plan: TrustedBuildPlan;
   readonly deliveries: readonly BuildDelivery[];
   readonly review: IndependentBuildReview;
-  readonly expectedAuthorizationRef?: string;
-  readonly expectedPointVersion?: string;
+  /** Independent expected authorization grant identifier (never derived from fact/request). */
+  readonly expectedAuthorizationRef: string;
+  /** Independent expected point version (never derived from fact/request). */
+  readonly expectedPointVersion: string;
   readonly beforeLatestUpdateHook?: (runDir: string) => void;
 }
 
@@ -56,7 +60,18 @@ export type PublishBuildSuccessRunResult =
 export function evaluateAndPublishBuildSuccess(
   input: PublishBuildSuccessRunInput,
 ): PublishBuildSuccessRunResult {
-  // Re-capture and verify the live worktree root (with realpath normalization for macOS aliases).
+  if (typeof input.capturedGitRoot !== "string" || input.capturedGitRoot.length === 0) {
+    return { ok: false, reason: "missing_captured_git_root" };
+  }
+  if (typeof input.expectedAuthorizationRef !== "string" || input.expectedAuthorizationRef.length === 0) {
+    return { ok: false, reason: "missing_expected_authorization_ref" };
+  }
+  if (typeof input.expectedPointVersion !== "string" || input.expectedPointVersion.length === 0) {
+    return { ok: false, reason: "missing_expected_point_version" };
+  }
+
+  // Re-capture and verify the live worktree root against the original capture.gitRoot
+  // (using realpathSync so macOS aliases of the same root pass while clones are rejected).
   const recaptured = captureLocalSubject({
     startDir: input.worktreeRoot,
     productId: input.localSubject.product.id,
@@ -68,15 +83,17 @@ export function evaluateAndPublishBuildSuccess(
       detail: recaptured.reason,
     };
   }
-  let expectedRootReal: string;
-  let actualRootReal: string;
+  let capturedRootReal: string;
+  let worktreeRootReal: string;
+  let recapturedRootReal: string;
   try {
-    expectedRootReal = realpathSync(input.worktreeRoot);
-    actualRootReal = realpathSync(recaptured.gitRoot);
+    capturedRootReal = realpathSync(input.capturedGitRoot);
+    worktreeRootReal = realpathSync(input.worktreeRoot);
+    recapturedRootReal = realpathSync(recaptured.gitRoot);
   } catch {
     return { ok: false, reason: "worktree_root_unavailable" };
   }
-  if (actualRootReal !== expectedRootReal) {
+  if (worktreeRootReal !== capturedRootReal || recapturedRootReal !== capturedRootReal) {
     return { ok: false, reason: "worktree_root_mismatch" };
   }
   if (!recaptured.subject.stable) {
@@ -111,20 +128,25 @@ export function evaluateAndPublishBuildSuccess(
       detail: `${input.localSubject.manifestDigest} !== ${input.bootstrap.effective.context}`,
     };
   }
-  if (
-    input.plan.subject.productId !== input.localSubject.product.id ||
-    input.plan.subject.objectFormat !== input.localSubject.objectFormat ||
-    input.plan.subject.manifestDigest !== input.localSubject.manifestDigest ||
-    (input.localSubject.headState === "commit" && input.plan.subject.fullOid !== input.localSubject.headOid)
-  ) {
+
+  // Compare full lab.build.subject/1 projection (including stable, omissions, exclusions, actualChanges).
+  const projected = projectToBuildSubjectV1(recaptured.subject);
+  if (!projected.ok) {
+    return {
+      ok: false,
+      reason: projected.reason,
+      detail: projected.detail,
+    };
+  }
+  if (!Buffer.from(encodeBuildSubject(projected.subject)).equals(Buffer.from(encodeBuildSubject(input.plan.subject)))) {
     return {
       ok: false,
       reason: "plan_subject_mismatch",
-      detail: "Plan subject does not match captured LocalSubject (product, objectFormat, fullOid, or manifestDigest)",
+      detail: "Plan subject does not match full lab.build.subject/1 projection of captured LocalSubject",
     };
   }
 
-  // Bind runId and optional independent authorization/pointVersion pins to every request.
+  // Bind runId, authorizationRef, and pointVersion to every request.
   for (const [i, req] of input.plan.requests.entries()) {
     if (req.binding.run !== input.runId) {
       return {
@@ -133,20 +155,14 @@ export function evaluateAndPublishBuildSuccess(
         detail: `requests[${i}].binding.run "${req.binding.run}" !== runId "${input.runId}"`,
       };
     }
-    if (
-      input.expectedAuthorizationRef !== undefined &&
-      req.binding.authorizationRef !== input.expectedAuthorizationRef
-    ) {
+    if (req.binding.authorizationRef !== input.expectedAuthorizationRef) {
       return {
         ok: false,
         reason: "authorization_ref_mismatch",
         detail: `requests[${i}].binding.authorizationRef mismatch`,
       };
     }
-    if (
-      input.expectedPointVersion !== undefined &&
-      req.binding.pointVersion !== input.expectedPointVersion
-    ) {
+    if (req.binding.pointVersion !== input.expectedPointVersion) {
       return {
         ok: false,
         reason: "point_version_mismatch",
@@ -195,7 +211,7 @@ export function evaluateAndPublishBuildSuccess(
   };
 
   const published = publishLocalRun({
-    worktreeRoot: expectedRootReal,
+    worktreeRoot: capturedRootReal,
     runId: input.runId,
     subject: input.localSubject,
     extraFiles,
@@ -211,7 +227,7 @@ export function evaluateAndPublishBuildSuccess(
     };
   }
 
-  const verified = readAndVerifyLatestRun(expectedRootReal);
+  const verified = readAndVerifyLatestRun(capturedRootReal);
   if (!verified.ok || verified.pointer.runId !== input.runId) {
     return {
       ok: false,

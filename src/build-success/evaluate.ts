@@ -384,8 +384,26 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
   let hasConflict = false;
   let hasNonUsable = false;
 
-  // Track distinct (target, requestId, attempt) reproductions for required-path-no-generator.
-  const noGenAttemptsByTarget = new Map<string, Set<string>>();
+  // Track distinct attempt numbers per (run, obligationId, pointVersion, target, contextDigest)
+  // for required-path-no-generator reproduction.
+  const noGenAttemptKey = (fact: BuildDelivery["fact"]): string =>
+    JSON.stringify([
+      fact.binding.run,
+      fact.binding.obligationId,
+      fact.binding.pointVersion,
+      fact.actualTarget,
+      fact.binding.contextDigest,
+    ]);
+  const hasConsistentFailureExecution = (fact: BuildDelivery["fact"]): boolean =>
+    fact.started &&
+    fact.host === plan.method.host &&
+    fact.terminalState === "exit" &&
+    !fact.timeout &&
+    fact.signal === null &&
+    fact.exitCode !== null &&
+    fact.exitCode !== 0;
+
+  const noGenAttemptsByScope = new Map<string, Set<number>>();
   for (const item of uniqueDeliveries) {
     const { fact } = item.delivery;
     const insp = item.inspection;
@@ -395,13 +413,32 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
       fact.output === "not-inspected" &&
       insp.cause === "required-path-no-generator" &&
       plan.subject.stable &&
-      plan.subject.omissions.length === 0
+      plan.subject.omissions.length === 0 &&
+      hasConsistentFailureExecution(fact)
     ) {
-      const set = noGenAttemptsByTarget.get(fact.actualTarget) ?? new Set<string>();
-      set.add(`${fact.binding.requestId}\0${fact.binding.attempt}`);
-      noGenAttemptsByTarget.set(fact.actualTarget, set);
+      const scopeKey = noGenAttemptKey(fact);
+      const set = noGenAttemptsByScope.get(scopeKey) ?? new Set<number>();
+      set.add(fact.binding.attempt);
+      noGenAttemptsByScope.set(scopeKey, set);
     }
   }
+
+  const isCompatibleExecutableFormat = (platform: string, format: string): boolean => {
+    const [expectedOs, expectedArch] = platform.split("/");
+    if (expectedOs === "linux") {
+      if (expectedArch === "amd64" || expectedArch === "arm64") {
+        return format === "ELF64";
+      }
+      return format === "ELF64" || format === "ELF32";
+    }
+    if (expectedOs === "darwin") {
+      return format.startsWith("Mach-O");
+    }
+    if (expectedOs === "windows") {
+      return format.startsWith("PE");
+    }
+    return false;
+  };
 
   for (const [idx, item] of uniqueDeliveries.entries()) {
     const { fact, payloadDigest, material } = item.delivery;
@@ -467,9 +504,9 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
         state = "insufficient";
         reason = "output-mode-mismatch";
         hasNonUsable = true;
-      } else if (artifact.format.length === 0) {
+      } else if (artifact.format.length === 0 || (req.context.requires === "regular-executable" && !isCompatibleExecutableFormat(req.context.platform, artifact.format))) {
         state = "insufficient";
-        reason = "output-format-missing";
+        reason = "format-mismatch";
         hasNonUsable = true;
       } else if (artifact.arch !== expectedArch) {
         state = "insufficient";
@@ -482,6 +519,13 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
       }
     } else if (fact.output === "absent") {
       const confirmedAbsent =
+        fact.started &&
+        fact.host === plan.method.host &&
+        fact.terminalState === "exit" &&
+        !fact.timeout &&
+        fact.signal === null &&
+        fact.exitCode === 0 &&
+        fact.wrapperExit === 0 &&
         insp.complete &&
         insp.beforeCleanup &&
         insp.after !== null &&
@@ -492,16 +536,20 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
         isFailureEvidence = true;
       } else {
         state = "insufficient";
-        reason = insp.cause ?? "unproven-absence";
+        reason = !fact.started ? "not-started" : (insp.cause ?? "unproven-absence");
         hasNonUsable = true;
       }
     } else if (fact.output === "not-inspected") {
-      if (insp.cause === "source") {
+      if (!hasConsistentFailureExecution(fact)) {
+        state = "insufficient";
+        reason = !fact.started ? "not-started" : "inconsistent-execution";
+        hasNonUsable = true;
+      } else if (insp.cause === "source") {
         state = "usable";
         reason = insp.cause;
         isFailureEvidence = true;
       } else if (insp.cause === "required-path-no-generator") {
-        const attempts = noGenAttemptsByTarget.get(fact.actualTarget);
+        const attempts = noGenAttemptsByScope.get(noGenAttemptKey(fact));
         const fullSubject = plan.subject.stable && plan.subject.omissions.length === 0;
         if (fullSubject && attempts !== undefined && attempts.size >= 2) {
           state = "usable";

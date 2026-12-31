@@ -154,6 +154,9 @@ export function checkNoSymlinkPath(targetPath: string): StorageCheckResult {
   return { ok: true };
 }
 
+// Storage checks must not invoke a repository-provided file monitor.
+const STORAGE_GIT_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"] as const;
+
 function gitEnvironment(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
@@ -163,7 +166,7 @@ function gitEnvironment(): NodeJS.ProcessEnv {
 }
 
 function isInsideGitWorktree(worktreeRoot: string): boolean | null {
-  const res = spawnSync("git", ["-C", worktreeRoot, "rev-parse", "--is-inside-work-tree"], {
+  const res = spawnSync("git", [...STORAGE_GIT_ARGS, "-C", worktreeRoot, "rev-parse", "--is-inside-work-tree"], {
     env: gitEnvironment(),
     encoding: "utf8",
   });
@@ -186,7 +189,7 @@ export function checkNotGitTracked(worktreeRoot: string, relTarget: string): Sto
   if (inRepo === null) return { ok: false, reason: "storage_git_state_unknown" };
 
   const normalized = relTarget.replace(/\\/g, "/").replace(/^\/+/, "");
-  const gitRes = spawnSync("git", ["-C", worktreeRoot, "ls-files", "--", normalized, ".sqf/runs"], {
+  const gitRes = spawnSync("git", [...STORAGE_GIT_ARGS, "-C", worktreeRoot, "ls-files", "--", normalized, ".sqf/runs"], {
     env: gitEnvironment(),
     encoding: "utf8",
   });
@@ -208,7 +211,7 @@ export function checkRecoveryOutputs(root: string, dir: string, names: readonly 
   if (inside === null) return { ok: false, reason: "storage_git_state_unknown" };
   const paths = names.map(name => dir.replace(/\\/g, "/") + "/" + name);
   const input = paths.join("\0") + "\0";
-  const res = spawnSync("git", ["-C", root, "check-ignore", "--no-index", "-z", "--stdin"], {
+  const res = spawnSync("git", [...STORAGE_GIT_ARGS, "-C", root, "check-ignore", "--no-index", "-z", "--stdin"], {
     env: gitEnvironment(), encoding: "utf8", input,
   });
   if (res.status !== 0 && res.status !== 1) return { ok: false, reason: "storage_git_state_unknown" };
@@ -217,7 +220,7 @@ export function checkRecoveryOutputs(root: string, dir: string, names: readonly 
 }
 
 function isRunsPathGitIgnored(worktreeRoot: string): boolean | null {
-  const res = spawnSync("git", ["-C", worktreeRoot, "check-ignore", "-q", "--no-index", ".sqf/runs/.sqf-ignore-probe"], {
+  const res = spawnSync("git", [...STORAGE_GIT_ARGS, "-C", worktreeRoot, "check-ignore", "-q", "--no-index", ".sqf/runs/.sqf-ignore-probe"], {
     env: gitEnvironment(),
     encoding: "utf8",
   });

@@ -18,10 +18,19 @@ import {
   scoreBuildEvidenceItems,
 } from "../build-success/evaluate.js";
 import {
-  resolveAndInvokeEvaluationProfile,
+  evaluationProfileTriplesEqual,
+  resolveEvaluationProfile,
+  validateEvaluationProfileTriple,
   type EvaluationProfileSelectionRecord,
   type EvaluationProfileSnapshot,
+  type EvaluationProfileTriple,
 } from "../evaluation-profile/index.js";
+import {
+  BUILD_SUCCESS_PROFILE_TRIPLE,
+  isBuildSuccessProfileTriple,
+  verifyBuildSuccessImplementationBinding,
+  verifyBuildSuccessProfileOutput,
+} from "../build-success/evaluation-profile-adapter.js";
 import {
   hasMatchingRuleDefinitionDigest,
   indexActivatedBuildObligations,
@@ -719,6 +728,13 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
     const planDigest = canonicalBuildDigest(task.plan);
 
     if (input.evaluationProfile === undefined) {
+      if (task.plan.evaluationProfileTriple !== undefined) {
+        return refuse(
+          "EVALUATION_PROFILE_REFUSED",
+          "evaluation-profile-required",
+          "plan pins evaluationProfileTriple; legacy evaluation path is forbidden",
+        );
+      }
       scored = scoreBuildEvidenceItems(scoreInput);
     } else {
       const ep = input.evaluationProfile;
@@ -729,13 +745,46 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
           "evaluationProfile.expectedPlanDigest does not match canonical task.plan digest",
         );
       }
-      const invoked = resolveAndInvokeEvaluationProfile<
+
+      // F01: Validate plan-bound triple and compatibility with the build.success adapter BEFORE resolution/invocation.
+      const requestedTripleCheck = validateEvaluationProfileTriple(ep.triple);
+      if (!requestedTripleCheck.ok) {
+        return refuse("EVALUATION_PROFILE_REFUSED", requestedTripleCheck.reason, requestedTripleCheck.detail);
+      }
+      let expectedTriple: EvaluationProfileTriple = BUILD_SUCCESS_PROFILE_TRIPLE;
+      if (task.plan.evaluationProfileTriple !== undefined) {
+        const planTripleCheck = validateEvaluationProfileTriple(task.plan.evaluationProfileTriple);
+        if (!planTripleCheck.ok) {
+          return refuse(
+            "EVALUATION_PROFILE_REFUSED",
+            planTripleCheck.reason,
+            `plan.evaluationProfileTriple is invalid: ${planTripleCheck.detail}`,
+          );
+        }
+        expectedTriple = planTripleCheck.triple;
+      }
+      if (!isBuildSuccessProfileTriple(expectedTriple)) {
+        return refuse(
+          "EVALUATION_PROFILE_REFUSED",
+          "plan_triple_incompatible_with_build_success",
+          "expected triple is not supported by the build.success adapter",
+        );
+      }
+      if (!evaluationProfileTriplesEqual(requestedTripleCheck.triple, expectedTriple)) {
+        return refuse(
+          "EVALUATION_PROFILE_REFUSED",
+          "plan_triple_mismatch",
+          "requested evaluation profile triple does not match the trusted plan binding",
+        );
+      }
+
+      const resolved = resolveEvaluationProfile<
         ScoreBuildEvidenceInput,
         ReturnType<typeof scoreBuildEvidenceItems>
       >(
         ep.registry,
         {
-          triple: ep.triple,
+          triple: requestedTripleCheck.triple,
           planDigest,
           ...(ep.selectionReason !== undefined ? { selectionReason: ep.selectionReason } : {}),
           ...(ep.expectedProfile !== undefined ? { expectedProfile: ep.expectedProfile } : {}),
@@ -749,13 +798,28 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
             ? { selfAuthorizationAttempt: ep.selfAuthorizationAttempt }
             : {}),
         },
-        scoreInput,
       );
-      if (!invoked.ok) {
-        return refuse("EVALUATION_PROFILE_REFUSED", invoked.reason, invoked.detail);
+      if (!resolved.ok) {
+        return refuse("EVALUATION_PROFILE_REFUSED", resolved.reason, resolved.detail);
       }
-      scored = invoked.output;
-      evaluationProfileSelection = invoked.selection;
+
+      // F02: Verify trusted built-in implementation binding BEFORE invocation.
+      const bindingCheck = verifyBuildSuccessImplementationBinding(resolved.implementation);
+      if (!bindingCheck.ok) {
+        return refuse("EVALUATION_PROFILE_REFUSED", bindingCheck.reason, bindingCheck.detail);
+      }
+
+      ep.onBeforeInvoke?.();
+      const rawOutput = resolved.implementation.evaluate(scoreInput);
+
+      // F02: Core retains normative outcome control and rejects invalid/divergent reports.
+      const verifiedOutput = verifyBuildSuccessProfileOutput(scoreInput, rawOutput);
+      if (!verifiedOutput.ok) {
+        return refuse("EVALUATION_PROFILE_REFUSED", "core_normative_mismatch", verifiedOutput.detail);
+      }
+
+      scored = verifiedOutput.output;
+      evaluationProfileSelection = resolved.selection;
       evaluationProfileSnapshot = ep.registry.snapshot;
     }
 

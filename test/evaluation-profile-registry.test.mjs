@@ -415,12 +415,7 @@ test("P01: authorized build.success profile invoked once; direct and imported pa
   const repoDir = makeTempGitRepo("sqf-b07557-p01-");
   try {
     let directCalls = 0;
-    const directRegistry = createBuildSuccessAuthorizedRegistry({
-      scorer: (input) => {
-        directCalls += 1;
-        return scoreBuildEvidenceItems(input);
-      },
-    });
+    const directRegistry = createBuildSuccessAuthorizedRegistry();
     const d = makeDirectFixture(repoDir);
     const directLegacy = evaluateBuildSuccess({
       plan: d.plan,
@@ -439,6 +434,7 @@ test("P01: authorized build.success profile invoked once; direct and imported pa
         registry: directRegistry,
         triple: BUILD_SUCCESS_PROFILE_TRIPLE,
         selectionReason: "p01-direct",
+        onBeforeInvoke: () => { directCalls += 1; },
       },
     });
     assert.equal(directCalls, 1);
@@ -450,12 +446,7 @@ test("P01: authorized build.success profile invoked once; direct and imported pa
     assert.equal(directProfiled.evaluationProfileSelection.implementationDigest, BUILD_SUCCESS_PROFILE_IMPLEMENTATION_DIGEST);
 
     let importCalls = 0;
-    const importRegistry = createBuildSuccessAuthorizedRegistry({
-      scorer: (input) => {
-        importCalls += 1;
-        return scoreBuildEvidenceItems(input);
-      },
-    });
+    const importRegistry = createBuildSuccessAuthorizedRegistry();
     const imp = makeImportFixture(repoDir);
     const importLegacy = evaluateBuildImport({
       task: imp.task,
@@ -475,6 +466,7 @@ test("P01: authorized build.success profile invoked once; direct and imported pa
         registry: importRegistry,
         triple: BUILD_SUCCESS_PROFILE_TRIPLE,
         selectionReason: "p01-import",
+        onBeforeInvoke: () => { importCalls += 1; },
       },
     });
     assert.equal(importCalls, 1);
@@ -495,6 +487,7 @@ test("P02: mutating id or revision of each triple component yields 0 evaluator c
       calls += 1;
       return scoreBuildEvidenceItems(input);
     },
+    implementationDigest: `sha256:${"a".repeat(64)}`,
   });
   const planDigest = `sha256:${"a".repeat(64)}`;
   const mutations = [
@@ -520,8 +513,10 @@ test("P03: duplicates, conflicts, missing/revoked auth, bad digest, incomplete t
   const planDigest = `sha256:${"b".repeat(64)}`;
   const impl = createBuildSuccessProfileImplementation(() => {
     throw new Error("should never be invoked");
+  }, { implementationDigest: BUILD_SUCCESS_PROFILE_IMPLEMENTATION_DIGEST.replace(/0$/, "1") === BUILD_SUCCESS_PROFILE_IMPLEMENTATION_DIGEST ? `sha256:${"1".repeat(64)}` : `sha256:${"2".repeat(64)}` });
+  const auth = createBuildSuccessProfileAuthorization({
+    expectedImplementationDigest: impl.implementationDigest,
   });
-  const auth = createBuildSuccessProfileAuthorization();
 
   // Duplicate authorization
   const dupAuthReg = createEvaluationProfileRegistry({
@@ -650,12 +645,7 @@ test("P04: foreign plan, post-binding tamper, stale delivery, missing inspection
   const repoDir = makeTempGitRepo("sqf-b07557-p04-");
   try {
     let calls = 0;
-    const registry = createBuildSuccessAuthorizedRegistry({
-      scorer: (input) => {
-        calls += 1;
-        return scoreBuildEvidenceItems(input);
-      },
-    });
+    const registry = createBuildSuccessAuthorizedRegistry();
     const d = makeDirectFixture(repoDir);
 
     // Foreign plan digest
@@ -668,6 +658,7 @@ test("P04: foreign plan, post-binding tamper, stale delivery, missing inspection
           registry,
           triple: BUILD_SUCCESS_PROFILE_TRIPLE,
           expectedPlanDigest: `sha256:${"f".repeat(64)}`,
+          onBeforeInvoke: () => { calls += 1; },
         },
       }),
       /expectedPlanDigest/,
@@ -684,6 +675,7 @@ test("P04: foreign plan, post-binding tamper, stale delivery, missing inspection
           registry,
           triple: BUILD_SUCCESS_PROFILE_TRIPLE,
           selfAuthorizationAttempt: true,
+          onBeforeInvoke: () => { calls += 1; },
         },
       }),
       /self_authorization_forbidden/,
@@ -697,7 +689,11 @@ test("P04: foreign plan, post-binding tamper, stale delivery, missing inspection
         plan: noInsp.plan,
         deliveries: [noInsp.delivery],
         review: noInsp.review,
-        evaluationProfile: { registry, triple: BUILD_SUCCESS_PROFILE_TRIPLE },
+        evaluationProfile: {
+          registry,
+          triple: BUILD_SUCCESS_PROFILE_TRIPLE,
+          onBeforeInvoke: () => { calls += 1; },
+        },
       }),
       (err) => err?.code === "MISSING_INSPECTION",
     );
@@ -709,7 +705,11 @@ test("P04: foreign plan, post-binding tamper, stale delivery, missing inspection
         plan: d.plan,
         deliveries: [{ ...d.delivery, payloadDigest: `sha256:${"0".repeat(64)}` }],
         review: d.review,
-        evaluationProfile: { registry, triple: BUILD_SUCCESS_PROFILE_TRIPLE },
+        evaluationProfile: {
+          registry,
+          triple: BUILD_SUCCESS_PROFILE_TRIPLE,
+          onBeforeInvoke: () => { calls += 1; },
+        },
       }),
       /payloadDigest/,
     );
@@ -747,6 +747,7 @@ test("P05: second synthetic profile plugs into exact same contract with zero fal
       buildCalls += 1;
       return scoreBuildEvidenceItems(input);
     },
+    implementationDigest: `sha256:${"7".repeat(64)}`,
     extraAuthorizations: [
       {
         authorizationId: "auth:synthetic-lint:1",
@@ -1041,4 +1042,339 @@ test("P07: refusal preserves previous latest pointer verbatim", () => {
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
+});
+
+test("F01: replacing any triple component with another authorized triple refuses before invocation and never falls back to legacy", () => {
+  const repoDir = makeTempGitRepo("sqf-pr38-f01-");
+  try {
+    let calls = 0;
+    const altTriples = [
+      ["domain", { ...BUILD_SUCCESS_PROFILE_TRIPLE, domain: { id: "sqf.domain/synthetic-lint", revision: "1" } }],
+      ["criterion", { ...BUILD_SUCCESS_PROFILE_TRIPLE, criterion: { id: "sqf.criterion/synthetic-lint", revision: "1" } }],
+      ["evidence", { ...BUILD_SUCCESS_PROFILE_TRIPLE, evidence: { id: "sqf.evidence/synthetic-lint", revision: "1" } }],
+    ];
+    const extraAuthorizations = [];
+    const extraImplementations = [];
+    for (const [label, triple] of altTriples) {
+      const profile = { profileId: `sqf.eval-profile/alt-${label}`, revision: "1" };
+      const digest = canonicalDigest({ profile, label });
+      extraAuthorizations.push(
+        createBuildSuccessProfileAuthorization({
+          authorizationId: `auth:alt-${label}:1`,
+          triple,
+          profile,
+          expectedImplementationDigest: digest,
+        }),
+      );
+      extraImplementations.push({
+        profile,
+        implementationDigest: digest,
+        evaluate: (i) => {
+          calls += 1;
+          return scoreBuildEvidenceItems(i);
+        },
+      });
+    }
+    const reg = createBuildSuccessAuthorizedRegistry({ extraAuthorizations, extraImplementations });
+    const d = makeDirectFixture(repoDir);
+    const pinnedDirectPlan = { ...d.plan, evaluationProfileTriple: BUILD_SUCCESS_PROFILE_TRIPLE };
+    const imp = makeImportFixture(repoDir);
+    const pinnedImportTask = { ...imp.task, plan: { ...imp.task.plan, evaluationProfileTriple: BUILD_SUCCESS_PROFILE_TRIPLE } };
+
+    for (const [label, triple] of altTriples) {
+      // Direct path refuses before invocation
+      assert.throws(
+        () => evaluateBuildSuccess({
+          plan: d.plan,
+          deliveries: [d.delivery],
+          review: d.review,
+          evaluationProfile: { registry: reg, triple, onBeforeInvoke: () => { calls += 1; } },
+        }),
+        /plan_triple_mismatch/,
+        `direct ${label}`,
+      );
+      // Import path refuses before invocation with no outcome
+      const impRes = evaluateBuildImport({
+        task: imp.task,
+        manifestBytes: imp.manifestBytes,
+        roleBytes: imp.roleBytes,
+        review: imp.review,
+        evaluationProfile: { registry: reg, triple, onBeforeInvoke: () => { calls += 1; } },
+      });
+      assert.equal(impRes.ok, false, `import ${label}`);
+      assert.equal(impRes.error.reason, "plan_triple_mismatch", `import ${label}`);
+      assert.equal(impRes.evaluationState, "Not Evaluated", `import ${label}`);
+      assert.equal("outcome" in impRes, false, `import ${label}`);
+    }
+    assert.equal(calls, 0);
+
+    // Removing evaluationProfile dispatch when plan pins evaluationProfileTriple MUST refuse (never switch to legacy)
+    assert.throws(
+      () => evaluateBuildSuccess({ plan: pinnedDirectPlan, deliveries: [d.delivery], review: d.review }),
+      /legacy evaluation path is forbidden/,
+    );
+    const pinnedImpNoDispatch = evaluateBuildImport({
+      task: pinnedImportTask,
+      manifestBytes: imp.manifestBytes,
+      roleBytes: imp.roleBytes,
+      review: imp.review,
+    });
+    assert.equal(pinnedImpNoDispatch.ok, false);
+    assert.equal(pinnedImpNoDispatch.error.reason, "evaluation-profile-required");
+    assert.equal(calls, 0);
+
+    // Incompatible triple pinned in plan also refuses
+    const incompatiblePlan = { ...d.plan, evaluationProfileTriple: altTriples[0][1] };
+    assert.throws(
+      () => evaluateBuildSuccess({
+        plan: incompatiblePlan,
+        deliveries: [d.delivery],
+        review: d.review,
+        evaluationProfile: { registry: reg, triple: altTriples[0][1] },
+      }),
+      /plan_triple_incompatible_with_build_success/,
+    );
+    assert.equal(calls, 0);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("F02: custom callback cannot claim built-in digest or forge normative report; v2 replay rejects report mismatch", () => {
+  const repoDir = makeTempGitRepo("sqf-pr38-f02-");
+  try {
+    const forgedScorer = (i) => {
+      const r = scoreBuildEvidenceItems(i);
+      return { ...r, report: { ...r.report, outcome: "Fail" } };
+    };
+
+    // 1. Custom scorer cannot receive the default built-in digest
+    assert.throws(
+      () => createBuildSuccessAuthorizedRegistry({ scorer: forgedScorer }),
+      /custom scorer cannot claim the trusted built-in implementation digest/,
+    );
+    assert.throws(
+      () => createBuildSuccessProfileImplementation(forgedScorer, {
+        implementationDigest: BUILD_SUCCESS_PROFILE_IMPLEMENTATION_DIGEST,
+      }),
+      /custom scorer cannot claim the trusted built-in implementation digest/,
+    );
+
+    // 2. Manual spoof claiming built-in digest with a different function reference is rejected before invocation
+    let spoofCalls = 0;
+    const spoofImpl = {
+      profile: BUILD_SUCCESS_PROFILE_IDENTITY,
+      implementationDigest: BUILD_SUCCESS_PROFILE_IMPLEMENTATION_DIGEST,
+      evaluate: (i) => {
+        spoofCalls += 1;
+        return forgedScorer(i);
+      },
+    };
+    const spoofReg = createEvaluationProfileRegistry({
+      registryId: "spoof-reg",
+      registryRevision: "1",
+      authorizations: [createBuildSuccessProfileAuthorization()],
+      implementations: [spoofImpl],
+    });
+    const d = makeDirectFixture(repoDir);
+    assert.throws(
+      () => evaluateBuildSuccess({
+        plan: d.plan,
+        deliveries: [d.delivery],
+        review: d.review,
+        evaluationProfile: { registry: spoofReg, triple: BUILD_SUCCESS_PROFILE_TRIPLE },
+      }),
+      /implementation_digest_mismatch/,
+    );
+    assert.equal(spoofCalls, 0);
+
+    // 3. Custom scorer with distinct digest attempting to forge Pass -> Fail is rejected by Core normative control
+    const customDigest = `sha256:${"4".repeat(64)}`;
+    const altReg = createBuildSuccessAuthorizedRegistry({
+      scorer: forgedScorer,
+      implementationDigest: customDigest,
+    });
+    assert.throws(
+      () => evaluateBuildSuccess({
+        plan: d.plan,
+        deliveries: [d.delivery],
+        review: d.review,
+        evaluationProfile: { registry: altReg, triple: BUILD_SUCCESS_PROFILE_TRIPLE },
+      }),
+      /core_normative_mismatch/,
+    );
+
+    // 4. Invalid report schema returned by external callback is rejected by Core
+    const invalidReg = createBuildSuccessAuthorizedRegistry({
+      scorer: () => ({ report: { schema: "wrong/1" }, uses: [] }),
+      implementationDigest: `sha256:${"8".repeat(64)}`,
+    });
+    assert.throws(
+      () => evaluateBuildSuccess({
+        plan: d.plan,
+        deliveries: [d.delivery],
+        review: d.review,
+        evaluationProfile: { registry: invalidReg, triple: BUILD_SUCCESS_PROFILE_TRIPLE },
+      }),
+      /core_normative_mismatch/,
+    );
+
+    // 5. v2 replay with mismatched stored report returns ok:false (replay_report_digest_mismatch), never ok:true + false
+    const goodReg = createBuildSuccessAuthorizedRegistry();
+    const imp = makeImportFixture(repoDir, { importId: "imp-f02" });
+    const ep = { registry: goodReg, triple: BUILD_SUCCESS_PROFILE_TRIPLE };
+    const result = evaluateBuildImport({
+      task: imp.task,
+      manifestBytes: imp.manifestBytes,
+      roleBytes: imp.roleBytes,
+      review: imp.review,
+      evaluationProfile: ep,
+    });
+    assert.equal(result.ok, true);
+    const pub = publishBuildImportRun({
+      worktreeRoot: repoDir,
+      capturedGitRoot: imp.cap.gitRoot,
+      runId: "run-f02",
+      localSubject: imp.localSubject,
+      result,
+      lockDigest: imp.lockDigest,
+      planDigest: imp.planDigest,
+      task: imp.task,
+      manifestBytes: imp.manifestBytes,
+      roleBytes: imp.roleBytes,
+      review: imp.review,
+      evaluationProfile: ep,
+    });
+    assert.equal(pub.ok, true);
+
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "sqf-pr38-f02-rep-"));
+    const copyDir = path.join(parent, "run-f02");
+    fs.cpSync(pub.published.runDir, copyDir, { recursive: true });
+    try {
+      const reportPath = path.join(copyDir, "import-report.json");
+      const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
+      report.outcome = "Fail";
+      const reportBytes = utf8Encode(JSON.stringify(report));
+      fs.writeFileSync(reportPath, reportBytes);
+      const completePath = path.join(copyDir, "complete.json");
+      const complete = JSON.parse(fs.readFileSync(completePath, "utf8"));
+      complete.files = complete.files.map((f) =>
+        f.path === "import-report.json"
+          ? { ...f, size: reportBytes.byteLength, sha256: sha256PrefixedBytes(reportBytes) }
+          : f,
+      );
+      fs.writeFileSync(completePath, utf8Encode(JSON.stringify(complete)));
+
+      const replay = replayBuildImportFromStore(copyDir, { evaluationProfileRegistry: goodReg });
+      assert.equal(replay.ok, false);
+      assert.equal(replay.reason, "replay_report_digest_mismatch");
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("F03: verifyRecordedEvaluationProfileSelection rejects empty, foreign, revoked, duplicate, and conflicting snapshots with valid internal digests", () => {
+  const base = createBuildSuccessAuthorizedRegistry();
+  const planDigest = `sha256:${"a".repeat(64)}`;
+  const resolved = resolveEvaluationProfile(base, {
+    triple: BUILD_SUCCESS_PROFILE_TRIPLE,
+    planDigest,
+  });
+  assert.equal(resolved.ok, true);
+
+  const rebindSelection = (sel, snapshot) => {
+    const next = { ...sel, registrySnapshotDigest: snapshot.registrySnapshotDigest };
+    delete next.selectionDigest;
+    next.selectionDigest = computeEvaluationProfileSelectionDigest(next);
+    return next;
+  };
+
+  // 1. Empty snapshot (validly re-hashed)
+  const empty = createEvaluationProfileRegistry({
+    registryId: base.registryId,
+    registryRevision: base.registryRevision,
+    authorizations: [],
+    implementations: [],
+  });
+  const emptyRes = verifyRecordedEvaluationProfileSelection(
+    rebindSelection(resolved.selection, empty.snapshot),
+    planDigest,
+    empty.snapshot,
+  );
+  assert.equal(emptyRes.ok, false);
+  assert.equal(emptyRes.reason, "missing_authorization");
+
+  // 2. Foreign authorization (different authorizationId, validly re-hashed)
+  const foreignAuth = createBuildSuccessProfileAuthorization({ authorizationId: "auth:foreign:99" });
+  const foreignReg = createEvaluationProfileRegistry({
+    registryId: base.registryId,
+    registryRevision: base.registryRevision,
+    authorizations: [foreignAuth],
+    implementations: [createBuildSuccessProfileImplementation()],
+  });
+  const foreignRes = verifyRecordedEvaluationProfileSelection(
+    rebindSelection(resolved.selection, foreignReg.snapshot),
+    planDigest,
+    foreignReg.snapshot,
+  );
+  assert.equal(foreignRes.ok, false);
+  assert.equal(foreignRes.reason, "missing_authorization");
+
+  // 3. Revoked authorization in recorded snapshot
+  const revokedReg = createEvaluationProfileRegistry({
+    registryId: base.registryId,
+    registryRevision: base.registryRevision,
+    authorizations: [createBuildSuccessProfileAuthorization({ revoked: true })],
+    implementations: [createBuildSuccessProfileImplementation()],
+  });
+  const revokedRes = verifyRecordedEvaluationProfileSelection(
+    rebindSelection(resolved.selection, revokedReg.snapshot),
+    planDigest,
+    revokedReg.snapshot,
+  );
+  assert.equal(revokedRes.ok, false);
+  assert.equal(revokedRes.reason, "authorization_revoked");
+
+  // 4. Duplicate authorization in recorded snapshot
+  const dupReg = createEvaluationProfileRegistry({
+    registryId: base.registryId,
+    registryRevision: base.registryRevision,
+    authorizations: [createBuildSuccessProfileAuthorization(), createBuildSuccessProfileAuthorization()],
+    implementations: [createBuildSuccessProfileImplementation()],
+  });
+  const dupRes = verifyRecordedEvaluationProfileSelection(
+    rebindSelection(resolved.selection, dupReg.snapshot),
+    planDigest,
+    dupReg.snapshot,
+  );
+  assert.equal(dupRes.ok, false);
+  assert.equal(dupRes.reason, "duplicate_authorization");
+
+  // 5. Missing implementation descriptor in recorded snapshot
+  const noImplReg = createEvaluationProfileRegistry({
+    registryId: base.registryId,
+    registryRevision: base.registryRevision,
+    authorizations: [createBuildSuccessProfileAuthorization()],
+    implementations: [],
+  });
+  const noImplRes = verifyRecordedEvaluationProfileSelection(
+    rebindSelection(resolved.selection, noImplReg.snapshot),
+    planDigest,
+    noImplReg.snapshot,
+  );
+  assert.equal(noImplRes.ok, false);
+  assert.equal(noImplRes.reason, "missing_implementation");
+
+  // 6. Wrong registry identity
+  const wrongIdReg = createBuildSuccessAuthorizedRegistry({ registryId: "other-registry" });
+  const wrongIdRes = verifyRecordedEvaluationProfileSelection(
+    resolved.selection,
+    planDigest,
+    wrongIdReg.snapshot,
+  );
+  assert.equal(wrongIdRes.ok, false);
+  assert.equal(wrongIdRes.reason, "registry_snapshot_mismatch");
 });

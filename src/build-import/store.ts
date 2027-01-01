@@ -22,9 +22,12 @@ import {
 import {
   BUILD_SUCCESS_PROFILE_IDENTITY,
   BUILD_SUCCESS_PROFILE_IMPLEMENTATION_DIGEST,
+  isBuildSuccessProfileTriple,
+  verifyBuildSuccessImplementationBinding,
+  verifyBuildSuccessProfileOutput,
 } from "../build-success/evaluation-profile-adapter.js";
 import {
-  resolveAndInvokeEvaluationProfile,
+  resolveEvaluationProfile,
   verifyRecordedEvaluationProfileSelection,
   type EvaluationProfileRegistry,
   type EvaluationProfileSelectionRecord,
@@ -503,13 +506,20 @@ export function replayBuildImportFromStore(
   }
 
   const recordedSel = verifiedSelection.selection;
+  if (!isBuildSuccessProfileTriple(recordedSel.triple)) {
+    return {
+      ok: false,
+      reason: "plan_triple_incompatible_with_build_success",
+      detail: "recorded selection triple is not supported by the build.success adapter",
+    };
+  }
   let evaluation: ReturnType<typeof scoreBuildEvidenceItems>;
   let registrySnapshotChanged: boolean | undefined;
 
   if (options?.evaluationProfileRegistry !== undefined) {
     const reg = options.evaluationProfileRegistry;
     registrySnapshotChanged = reg.registrySnapshotDigest !== recordedSel.registrySnapshotDigest;
-    const invoked = resolveAndInvokeEvaluationProfile<
+    const resolved = resolveEvaluationProfile<
       ScoreBuildEvidenceInput,
       ReturnType<typeof scoreBuildEvidenceItems>
     >(
@@ -521,16 +531,32 @@ export function replayBuildImportFromStore(
         expectedProfile: recordedSel.profile,
         expectedImplementationDigest: recordedSel.implementationDigest,
       },
-      scoreInput,
     );
-    if (!invoked.ok) {
+    if (!resolved.ok) {
       return {
         ok: false,
-        reason: invoked.reason,
-        detail: invoked.detail,
+        reason: resolved.reason,
+        detail: resolved.detail,
       };
     }
-    evaluation = invoked.output;
+    const bindingCheck = verifyBuildSuccessImplementationBinding(resolved.implementation);
+    if (!bindingCheck.ok) {
+      return {
+        ok: false,
+        reason: bindingCheck.reason,
+        detail: bindingCheck.detail,
+      };
+    }
+    const rawOutput = resolved.implementation.evaluate(scoreInput);
+    const verifiedOutput = verifyBuildSuccessProfileOutput(scoreInput, rawOutput);
+    if (!verifiedOutput.ok) {
+      return {
+        ok: false,
+        reason: "core_normative_mismatch",
+        detail: verifiedOutput.detail,
+      };
+    }
+    evaluation = verifiedOutput.output;
   } else {
     // Offline replay without an external registry: only allow the built-in adapter if
     // both profile identity AND implementation digest match the recorded selection verbatim.
@@ -557,6 +583,13 @@ export function replayBuildImportFromStore(
   const storedReportText = utf8Decoder.decode(reportRead.bytes);
   const replayedReportText = utf8Decoder.decode(encodeBuildReport(evaluation.report));
   const reportDigestMatches = storedReportText === replayedReportText;
+  if (!reportDigestMatches) {
+    return {
+      ok: false,
+      reason: "replay_report_digest_mismatch",
+      detail: "replayed v2 report does not match the stored import-report.json",
+    };
+  }
 
   return {
     ok: true,
@@ -564,7 +597,7 @@ export function replayBuildImportFromStore(
     historicalOnly: true,
     replayBundleVersion: 2,
     evaluation,
-    reportDigestMatches,
+    reportDigestMatches: true,
     replayBundleDigest: actualBundleDigest,
     replayLimits: [
       ...bundle.replayLimits,

@@ -13,6 +13,7 @@
 import type {
   EvaluationProfileSelectionRecord,
   EvaluationProfileSnapshot,
+  EvaluationProfileTriple,
 } from "../evaluation-profile/types.js";
 import type {
   ExcludedEntry,
@@ -271,6 +272,12 @@ export interface TrustedBuildPlan {
   readonly subject: BuildSubjectV1;
   readonly stop: BuildStopReason | null;
   readonly requests: readonly BuildRequest[];
+  /**
+   * Optional versioned evaluation profile triple pinned directly in the trusted plan.
+   * When present, evaluation MUST go through the authorized registry with this exact
+   * triple and MUST NOT fall back to the legacy path.
+   */
+  readonly evaluationProfileTriple?: EvaluationProfileTriple;
 }
 
 export interface IndependentBuildReview {

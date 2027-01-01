@@ -470,8 +470,14 @@ export function resolveAndInvokeEvaluationProfile<TInput, TOutput>(
 }
 
 /**
- * Verify a previously recorded selection against a snapshot & optional plan digest.
+ * Verify a previously recorded selection against a snapshot & expected plan digest.
  * Used during offline replay so history is never silently re-evaluated under a new profile.
+ *
+ * Verifies BOTH internal digests AND exact snapshot composition:
+ * - exact registryId & registryRevision match
+ * - unique non-revoked authorization for the recorded triple matching id, digest, profile, and implementation digest
+ * - unique matching implementation descriptor for the recorded profile and digest
+ * - no duplicates, conflicts, or revocations anywhere for the selected triple/profile
  */
 export function verifyRecordedEvaluationProfileSelection(
   selection: unknown,
@@ -483,15 +489,35 @@ export function verifyRecordedEvaluationProfileSelection(
     return refuse(integrity.reason, integrity.detail);
   }
   const sel = integrity.selection;
-  if (sel.planDigest !== expectedPlanDigest) {
+  if (!isSha256Digest(expectedPlanDigest) || sel.planDigest !== expectedPlanDigest) {
     return refuse(
       "selection_plan_mismatch",
       `recorded selection.planDigest ${sel.planDigest} !== expected ${expectedPlanDigest}`,
     );
   }
-  if (snapshot.schema !== EVALUATION_PROFILE_SNAPSHOT_SCHEMA) {
-    return refuse("registry_snapshot_mismatch", `unexpected snapshot schema "${String(snapshot.schema)}"`);
+  if (
+    snapshot === null ||
+    typeof snapshot !== "object" ||
+    Array.isArray(snapshot) ||
+    snapshot.schema !== EVALUATION_PROFILE_SNAPSHOT_SCHEMA
+  ) {
+    return refuse("registry_snapshot_mismatch", `unexpected snapshot schema "${String((snapshot as { schema?: unknown })?.schema)}"`);
   }
+  if (
+    !isValidIdentifierString(snapshot.registryId) ||
+    !isValidIdentifierString(snapshot.registryRevision) ||
+    !Array.isArray(snapshot.authorizations) ||
+    !Array.isArray(snapshot.implementations)
+  ) {
+    return refuse("registry_snapshot_mismatch", "snapshot is missing required registry identity or entry arrays");
+  }
+  if (snapshot.registryId !== sel.registryId || snapshot.registryRevision !== sel.registryRevision) {
+    return refuse(
+      "registry_snapshot_mismatch",
+      `snapshot registry ${snapshot.registryId}@${snapshot.registryRevision} !== selection ${sel.registryId}@${sel.registryRevision}`,
+    );
+  }
+
   const expectedSnapshotDigest = canonicalDigest({
     schema: EVALUATION_PROFILE_SNAPSHOT_SCHEMA,
     registryId: snapshot.registryId,
@@ -508,5 +534,160 @@ export function verifyRecordedEvaluationProfileSelection(
       "recorded evaluation profile snapshot digest does not match recomputed snapshot",
     );
   }
+
+  const selTripleKey = evaluationProfileTripleKey(sel.triple);
+  const selProfileKey = evaluationProfileIdentityKey(sel.profile);
+
+  // Validate authorization entries in the recorded snapshot and match selection triple.
+  const matchingTripleAuths: EvaluationProfileSnapshot["authorizations"][number][] = [];
+  for (const [i, auth] of snapshot.authorizations.entries()) {
+    if (auth === null || typeof auth !== "object" || Array.isArray(auth)) {
+      return refuse("registry_snapshot_mismatch", `snapshot.authorizations[${i}] must be an object`);
+    }
+    const tripleCheck = validateEvaluationProfileTriple(auth.triple);
+    if (!tripleCheck.ok) {
+      return refuse(tripleCheck.reason, `snapshot.authorizations[${i}]: ${tripleCheck.detail}`);
+    }
+    const profileCheck = validateEvaluationProfileIdentity(auth.profile, `snapshot.authorizations[${i}].profile`);
+    if (!profileCheck.ok) {
+      return refuse(profileCheck.reason, profileCheck.detail);
+    }
+    if (
+      !isValidIdentifierString(auth.authorizationId) ||
+      !isValidIdentifierString(auth.authorizedBy) ||
+      !isValidIdentifierString(auth.authorizedAt) ||
+      typeof auth.revoked !== "boolean" ||
+      !isSha256Digest(auth.expectedImplementationDigest)
+    ) {
+      return refuse("registry_snapshot_mismatch", `snapshot.authorizations[${i}] has invalid fields`);
+    }
+    const expectedTripleDigest = computeEvaluationProfileTripleDigest(tripleCheck.triple);
+    const expectedProfileDigest = computeEvaluationProfileIdentityDigest(profileCheck.profile);
+    const expectedAuthDigest = computeEvaluationProfileAuthorizationDigest({
+      authorizationId: auth.authorizationId,
+      triple: tripleCheck.triple,
+      profile: profileCheck.profile,
+      expectedImplementationDigest: auth.expectedImplementationDigest,
+      authorizedBy: auth.authorizedBy,
+      authorizedAt: auth.authorizedAt,
+      revoked: auth.revoked,
+    });
+    if (
+      auth.tripleDigest !== expectedTripleDigest ||
+      auth.profileDigest !== expectedProfileDigest ||
+      auth.authorizationDigest !== expectedAuthDigest
+    ) {
+      return refuse(
+        "registry_snapshot_mismatch",
+        `snapshot.authorizations[${i}] internal digest mismatch`,
+      );
+    }
+    if (evaluationProfileTripleKey(tripleCheck.triple) === selTripleKey) {
+      matchingTripleAuths.push(auth);
+    }
+  }
+
+  if (matchingTripleAuths.length === 0) {
+    return refuse(
+      "missing_authorization",
+      `recorded snapshot contains no authorization for triple ${selTripleKey}`,
+    );
+  }
+  if (matchingTripleAuths.length > 1) {
+    const uniqueDigests = new Set(matchingTripleAuths.map((a) => a.authorizationDigest));
+    if (uniqueDigests.size < matchingTripleAuths.length) {
+      return refuse(
+        "duplicate_authorization",
+        `recorded snapshot contains duplicate authorizations for triple ${selTripleKey}`,
+      );
+    }
+    return refuse(
+      "conflicting_authorization",
+      `recorded snapshot contains conflicting authorizations for triple ${selTripleKey}`,
+    );
+  }
+
+  const matchedAuth = matchingTripleAuths[0]!;
+  if (matchedAuth.revoked) {
+    return refuse(
+      "authorization_revoked",
+      `recorded authorization "${matchedAuth.authorizationId}" for triple ${selTripleKey} is revoked`,
+    );
+  }
+  if (matchedAuth.authorizationId !== sel.authorizationId) {
+    return refuse(
+      "missing_authorization",
+      `recorded authorizationId "${matchedAuth.authorizationId}" !== selection "${sel.authorizationId}"`,
+    );
+  }
+  if (matchedAuth.authorizationDigest !== sel.authorizationDigest) {
+    return refuse(
+      "selection_integrity_mismatch",
+      `recorded authorizationDigest ${matchedAuth.authorizationDigest} !== selection ${sel.authorizationDigest}`,
+    );
+  }
+  if (!evaluationProfileIdentitiesEqual(matchedAuth.profile, sel.profile)) {
+    return refuse(
+      "profile_identity_mismatch",
+      `recorded authorization profile ${matchedAuth.profile.profileId}@${matchedAuth.profile.revision} !== selection ${sel.profile.profileId}@${sel.profile.revision}`,
+    );
+  }
+  if (matchedAuth.expectedImplementationDigest !== sel.implementationDigest) {
+    return refuse(
+      "implementation_digest_mismatch",
+      `recorded authorization expectedImplementationDigest ${matchedAuth.expectedImplementationDigest} !== selection ${sel.implementationDigest}`,
+    );
+  }
+
+  // Validate implementation descriptors in the recorded snapshot and match selection profile.
+  const matchingProfileImpls: EvaluationProfileSnapshot["implementations"][number][] = [];
+  for (const [i, impl] of snapshot.implementations.entries()) {
+    if (impl === null || typeof impl !== "object" || Array.isArray(impl)) {
+      return refuse("registry_snapshot_mismatch", `snapshot.implementations[${i}] must be an object`);
+    }
+    const profileCheck = validateEvaluationProfileIdentity(impl.profile, `snapshot.implementations[${i}].profile`);
+    if (!profileCheck.ok) {
+      return refuse(profileCheck.reason, profileCheck.detail);
+    }
+    if (!isSha256Digest(impl.implementationDigest)) {
+      return refuse("invalid_implementation_digest", `snapshot.implementations[${i}].implementationDigest must be sha256:<64 hex>`);
+    }
+    const expectedProfileDigest = computeEvaluationProfileIdentityDigest(profileCheck.profile);
+    if (impl.profileDigest !== expectedProfileDigest) {
+      return refuse("registry_snapshot_mismatch", `snapshot.implementations[${i}] profileDigest mismatch`);
+    }
+    if (evaluationProfileIdentityKey(profileCheck.profile) === selProfileKey) {
+      matchingProfileImpls.push(impl);
+    }
+  }
+
+  if (matchingProfileImpls.length === 0) {
+    return refuse(
+      "missing_implementation",
+      `recorded snapshot contains no implementation descriptor for profile ${selProfileKey}`,
+    );
+  }
+  if (matchingProfileImpls.length > 1) {
+    const uniqueDigests = new Set(matchingProfileImpls.map((x) => x.implementationDigest));
+    if (uniqueDigests.size > 1) {
+      return refuse(
+        "conflicting_implementation",
+        `recorded snapshot contains conflicting implementations for profile ${selProfileKey}`,
+      );
+    }
+    return refuse(
+      "duplicate_implementation",
+      `recorded snapshot contains duplicate implementations for profile ${selProfileKey}`,
+    );
+  }
+
+  const matchedImpl = matchingProfileImpls[0]!;
+  if (matchedImpl.implementationDigest !== sel.implementationDigest) {
+    return refuse(
+      "implementation_digest_mismatch",
+      `recorded implementationDigest ${matchedImpl.implementationDigest} !== selection ${sel.implementationDigest}`,
+    );
+  }
+
   return { ok: true, selection: sel };
 }

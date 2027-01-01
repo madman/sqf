@@ -89,8 +89,12 @@ export function formatSuggestMarkdown(report: SuggestReport): string {
       lines.push("");
       lines.push(`- **Маркер:** ${escapeMarkdownCode(s.type)}@${escapeMarkdownCode(s.revision)} (${escapeMarkdownCode(s.origin)})`);
       if (s.externalPackage !== undefined) {
+        const replaced =
+          s.externalPackage.replacedBuiltin !== undefined
+            ? `, замінює ${escapeMarkdownCode(`${s.externalPackage.replacedBuiltin.type}@${s.externalPackage.replacedBuiltin.revision}`)}`
+            : "";
         lines.push(
-          `- **Зовнішній пакет:** ${escapeMarkdownCode(`${s.externalPackage.packagePath}@${s.externalPackage.packageRevision}`)}, можливість ${escapeMarkdownCode(s.externalPackage.capabilityRef)}, manifestDigest ${escapeMarkdownCode(s.externalPackage.manifestDigest)} (trusted=false, activated=false, executionAvailable=false)`,
+          `- **Зовнішній пакет:** ${escapeMarkdownCode(`${s.externalPackage.packagePath}@${s.externalPackage.packageRevision}`)}, джерело ${escapeMarkdownCode(s.externalPackage.sourceId)}, можливість ${escapeMarkdownCode(s.externalPackage.capabilityRef)}, manifestDigest ${escapeMarkdownCode(s.externalPackage.manifestDigest)}${replaced} (trusted=false, activated=false, executionAvailable=false)`,
         );
       }
       lines.push(`- **Опис:** ${s.summary}`);
@@ -151,8 +155,12 @@ export function formatSuggestTerminal(result: SuggestSuccess): string {
     for (const s of r.suggestions) {
       lines.push(`  - [${sanitizeTerminal(s.component)}] ${sanitizeTerminal(s.locator)} (${sanitizeTerminal(s.type)}@${sanitizeTerminal(s.revision)})`);
       if (s.externalPackage !== undefined) {
+        const replaced =
+          s.externalPackage.replacedBuiltin !== undefined
+            ? `, replaces=${sanitizeTerminal(s.externalPackage.replacedBuiltin.type)}@${sanitizeTerminal(s.externalPackage.replacedBuiltin.revision)}`
+            : "";
         lines.push(
-          `    • Джерело: ${sanitizeTerminal(s.origin)} (${sanitizeTerminal(s.externalPackage.packagePath)}@${sanitizeTerminal(s.externalPackage.packageRevision)}, ${sanitizeTerminal(s.externalPackage.capabilityRef)}, ${sanitizeTerminal(s.externalPackage.manifestDigest)}, trusted=false, activated=false, executionAvailable=false)`,
+          `    • Джерело: ${sanitizeTerminal(s.origin)} (${sanitizeTerminal(s.externalPackage.sourceId)}, ${sanitizeTerminal(s.externalPackage.packagePath)}@${sanitizeTerminal(s.externalPackage.packageRevision)}, ${sanitizeTerminal(s.externalPackage.capabilityRef)}, ${sanitizeTerminal(s.externalPackage.manifestDigest)}${replaced}, trusted=false, activated=false, executionAvailable=false)`,
         );
       }
       lines.push(`    ${sanitizeTerminal(s.summary)}`);

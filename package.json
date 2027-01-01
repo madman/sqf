@@ -15,7 +15,8 @@
   },
   "files": [
     "dist",
-    "!dist/publisher-receiver"
+    "!dist/publisher-receiver",
+    "packs/stdlib"
   ],
   "engines": {
     "node": ">=24.0.0"

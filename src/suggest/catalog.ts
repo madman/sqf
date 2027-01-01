@@ -40,11 +40,14 @@ export const BUILTIN_DESCRIPTIVE_MARKERS: readonly MarkerRule[] = [
 ];
 
 export const MAX_CATALOG_RULES = 32;
-export const BUILTIN_GO_MARKER_TYPE = "sqf.builtin/go-marker" as const;
 
-export interface ExternalGoMarkerInput {
+export interface ExternalPackageCatalogInput {
   readonly rule: MarkerRule;
   readonly sourceRef: ExternalPackageSourceRef;
+  readonly replacesBuiltin?: {
+    readonly type: string;
+    readonly revision: string;
+  };
 }
 
 export interface ValidatedCatalogEntry {
@@ -123,7 +126,7 @@ export function buildMarkerCatalog(options: {
   readonly trustedMarkers?: readonly MarkerRule[];
   readonly trustedMarkerBytes?: readonly TrustedMarkerBytesInput[];
   readonly bootstrapMarkers?: readonly MarkerRule[];
-  readonly externalGoMarker?: ExternalGoMarkerInput;
+  readonly externalPackages?: readonly ExternalPackageCatalogInput[];
 }): BuiltCatalog | ExtFailure {
   const entries: ValidatedCatalogEntry[] = [];
   const seenByType = new Map<string, ValidatedCatalogEntry>();
@@ -150,17 +153,18 @@ export function buildMarkerCatalog(options: {
     return null;
   };
 
-  if (options.externalGoMarker !== undefined) {
+  const hasExternal = options.externalPackages !== undefined && options.externalPackages.length > 0;
+  if (hasExternal) {
     if (options.bootstrapMarkers !== undefined) {
       return fail(
-        "external_go_pack_conflict",
-        "external Go pilot pack cannot be combined with bootstrapMarkers",
+        "external_source_conflict",
+        "external declarative packages cannot be combined with bootstrapMarkers",
       );
     }
     if (!options.includeBuiltin) {
       return fail(
-        "external_go_pack_conflict",
-        "external Go pilot pack requires the standard builtin catalog (replacing only sqf.builtin/go-marker@1.0.0)",
+        "external_source_conflict",
+        "external declarative packages require the standard builtin catalog",
       );
     }
     if (
@@ -168,8 +172,8 @@ export function buildMarkerCatalog(options: {
       (options.trustedMarkerBytes !== undefined && options.trustedMarkerBytes.length > 0)
     ) {
       return fail(
-        "external_go_pack_conflict",
-        "external Go pilot pack cannot be combined with trustedMarkers or trustedMarkerBytes",
+        "external_source_conflict",
+        "external declarative packages cannot be combined with trustedMarkers or trustedMarkerBytes",
       );
     }
   }
@@ -181,23 +185,91 @@ export function buildMarkerCatalog(options: {
       const err = addEntry(checked.rule, canonicalDigest(checked.rule), "bootstrap-verified");
       if (err !== null) return err;
     }
-  } else if (options.externalGoMarker !== undefined) {
+  } else if (hasExternal) {
+    const builtinByKey = new Map<string, MarkerRule>();
     for (const rule of BUILTIN_DESCRIPTIVE_MARKERS) {
-      if (rule.type === BUILTIN_GO_MARKER_TYPE) continue;
+      builtinByKey.set(`${rule.type}@${rule.revision}`, rule);
+    }
+
+    const replacedBuiltinKeys = new Map<string, string>();
+    const validatedExternals: Array<{
+      readonly rule: MarkerRule;
+      readonly sourceRef: ExternalPackageSourceRef;
+    }> = [];
+
+    for (const ext of options.externalPackages!) {
+      const checkedExt = validateStrictMarkerRule(ext.rule);
+      if (!checkedExt.ok) return checkedExt;
+
+      let sourceRef = ext.sourceRef;
+      if (ext.replacesBuiltin !== undefined) {
+        const targetKey = `${ext.replacesBuiltin.type}@${ext.replacesBuiltin.revision}`;
+        const target = builtinByKey.get(targetKey);
+        if (!target) {
+          return fail(
+            "catalog_replacement_target_missing",
+            `replacement target '${targetKey}' does not exist in builtin catalog`,
+          );
+        }
+        if (
+          checkedExt.rule.operator !== target.operator ||
+          checkedExt.rule.filename !== target.filename
+        ) {
+          return fail(
+            "catalog_replacement_mismatch",
+            `'${ext.sourceRef.capabilityRef}' (${checkedExt.rule.operator}:${checkedExt.rule.filename}) does not match target '${targetKey}' (${target.operator}:${target.filename})`,
+          );
+        }
+        const existingClaimant = replacedBuiltinKeys.get(targetKey);
+        if (existingClaimant !== undefined) {
+          return fail(
+            "catalog_replacement_conflict",
+            `builtin target '${targetKey}' is replaced by both '${existingClaimant}' and '${ext.sourceRef.capabilityRef}'`,
+          );
+        }
+        replacedBuiltinKeys.set(targetKey, ext.sourceRef.capabilityRef);
+        sourceRef = {
+          ...sourceRef,
+          replacedBuiltin: {
+            type: target.type,
+            revision: target.revision,
+          },
+        };
+      }
+      validatedExternals.push({ rule: checkedExt.rule, sourceRef });
+    }
+
+    // Add unreplaced builtin rules first.
+    for (const rule of BUILTIN_DESCRIPTIVE_MARKERS) {
+      if (replacedBuiltinKeys.has(`${rule.type}@${rule.revision}`)) continue;
       const checked = validateStrictMarkerRule(rule);
       if (!checked.ok) return checked;
       const err = addEntry(checked.rule, canonicalDigest(checked.rule), "builtin-descriptive");
       if (err !== null) return err;
     }
-    const checkedExt = validateStrictMarkerRule(options.externalGoMarker.rule);
-    if (!checkedExt.ok) return checkedExt;
-    const err = addEntry(
-      checkedExt.rule,
-      canonicalDigest(checkedExt.rule),
-      "external-declarative-pilot",
-      options.externalGoMarker.sourceRef,
-    );
-    if (err !== null) return err;
+
+    // Add external rules and reject unauthorized filename/operator shadowing.
+    for (const item of validatedExternals) {
+      for (const existing of entries) {
+        if (
+          existing.origin === "builtin-descriptive" &&
+          existing.rule.operator === item.rule.operator &&
+          existing.rule.filename === item.rule.filename
+        ) {
+          return fail(
+            "catalog_unauthorized_replacement",
+            `'${item.sourceRef.capabilityRef}' shadows builtin '${existing.rule.type}@${existing.rule.revision}' without explicit replacement rule`,
+          );
+        }
+      }
+      const err = addEntry(
+        item.rule,
+        canonicalDigest(item.rule),
+        "external-declarative",
+        item.sourceRef,
+      );
+      if (err !== null) return err;
+    }
   } else {
     if (options.includeBuiltin) {
       for (const rule of BUILTIN_DESCRIPTIVE_MARKERS) {
@@ -251,17 +323,19 @@ export function buildMarkerCatalog(options: {
   const digest = canonicalDigest(entries.map((e) => e.rule));
   const hasBuiltin = entries.some((e) => e.origin === "builtin-descriptive");
   const hasTrusted = entries.some((e) => e.origin === "trusted-factory");
-  const hasExternalPilot = entries.some((e) => e.origin === "external-declarative-pilot");
+  const hasExternalOrigin = entries.some((e) => e.origin === "external-declarative");
   const origin: CatalogOrigin =
     options.bootstrapMarkers !== undefined
       ? "bootstrap-verified"
-      : hasExternalPilot
-        ? "builtin+external-declarative-pilot"
-        : hasBuiltin && hasTrusted
-          ? "builtin+trusted-factory"
-          : hasTrusted
-            ? "trusted-factory"
-            : "builtin-descriptive";
+      : hasExternalOrigin && hasBuiltin
+        ? "builtin+external-declarative"
+        : hasExternalOrigin
+          ? "external-declarative"
+          : hasBuiltin && hasTrusted
+            ? "builtin+trusted-factory"
+            : hasTrusted
+              ? "trusted-factory"
+              : "builtin-descriptive";
 
   return { ok: true, origin, digest, entries, pins };
 }
@@ -319,7 +393,7 @@ export function describeSuggestion(params: {
 }): SuggestRecommendation {
   const extField =
     params.externalPackage !== undefined ? { externalPackage: params.externalPackage } : {};
-  if (params.origin === "external-declarative-pilot" && params.externalPackage !== undefined) {
+  if (params.origin === "external-declarative" && params.externalPackage !== undefined) {
     return {
       component: params.component,
       type: params.type,
@@ -332,12 +406,11 @@ export function describeSuggestion(params: {
       ...extField,
       summary: `Знайдено файл ${params.filename} (${params.label}) за зовнішнім декларативним маркером ${params.externalPackage.capabilityRef}.`,
       considerChecks: [
-        "Перевірка збірки Go (без запуску в межах sqf suggest).",
-        "Модульні тести Go (без запуску в межах sqf suggest).",
+        `Розглянути профільні перевірки для ${params.label} після підтвердження складу, середовища та політики.`,
       ],
       unknowns: [
         "Пакет перевірено структурно (accepted-structure), але не активовано і не є довіреним (trusted=false, activated=false, executionAvailable=false).",
-        "Успішність збірки, вміст файла, залежності та ідентичність продукту не підтверджувалися.",
+        "Вміст файла, залежності, інструментарій та ідентичність продукту не підтверджувалися.",
       ],
       status: "descriptive-only",
     };

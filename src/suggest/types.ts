@@ -16,25 +16,61 @@ export type CatalogOrigin =
   | "builtin-descriptive"
   | "trusted-factory"
   | "builtin+trusted-factory"
-  | "builtin+external-declarative-pilot"
+  | "external-declarative"
+  | "builtin+external-declarative"
   | "bootstrap-verified";
 
 export type RuleSourceOrigin =
   | "builtin-descriptive"
   | "trusted-factory"
   | "bootstrap-verified"
-  | "external-declarative-pilot";
+  | "external-declarative";
 
 export interface ExternalPackageSourceRef {
   readonly packagePath: string;
   readonly packageRevision: string;
   readonly capabilityRef: string;
   readonly manifestDigest: string;
+  readonly sourceId: string;
   readonly executionAvailable: false;
   readonly trusted: false;
   readonly activated: false;
   readonly grantedRights: readonly [];
   readonly outcome: null;
+  readonly replacedBuiltin?: {
+    readonly type: string;
+    readonly revision: string;
+  };
+}
+
+export interface CheckedSourceRecord {
+  readonly sourceId: string;
+  readonly kind: "bundled-stdlib" | "user-config";
+  readonly enabled: boolean;
+  readonly indexDigest?: string;
+}
+
+export interface SelectedPackageReplacement {
+  readonly capabilityRef: string;
+  readonly builtinType: string;
+  readonly builtinRevision: string;
+}
+
+export interface SelectedPackageRecord {
+  readonly path: string;
+  readonly packageRevision: string;
+  readonly manifestDigest: string;
+  readonly selectedSourceId: string;
+  readonly mirrorSourceIds: readonly string[];
+  readonly matchedFilenames: readonly string[];
+  readonly reason: "matched-filename";
+  readonly replacements: readonly SelectedPackageReplacement[];
+}
+
+export interface SuggestSelectionRecord {
+  readonly mode: "auto" | "explicit-catalog" | "bootstrap";
+  readonly checkedSources: readonly CheckedSourceRecord[];
+  readonly selectedPackages: readonly SelectedPackageRecord[];
 }
 
 export interface CatalogRulePin {
@@ -152,6 +188,7 @@ export interface SuggestReport {
     readonly digest: string;
     readonly rules: readonly CatalogRulePin[];
   };
+  readonly selection?: SuggestSelectionRecord;
   readonly inputsDigest: string;
   readonly observedAt: string;
   readonly observations: readonly SuggestObservation[];
@@ -212,8 +249,12 @@ export interface SuggestOptions {
   readonly trustedMarkers?: readonly MarkerRule[];
   /** Optional B-EXT-02 bootstrap binding for verified activation. */
   readonly bootstrap?: BootstrapInput;
-  /** Optional explicit local directory path for the pinned Q03.1 external Go marker pilot pack. */
-  readonly goPackPath?: string;
+  /** Disable automatic discovery-marker source selection (default false when builtin catalog is used without bootstrap/trusted overrides). */
+  readonly disableAutoSources?: boolean;
+  /** Override bundled standard library index path (for isolated tests only). */
+  readonly bundledStdlibIndexPath?: string;
+  /** Override user sources.json path (for isolated tests only; null disables user config). */
+  readonly userSourcesConfigPath?: string | null;
   /** Optional recorded observations for conflict/unknown/foreign-context testing. */
   readonly recordedObservations?: readonly RecordedObservationInput[];
   /** Test hook forwarded to captureLocalSubject. */

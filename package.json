@@ -7,6 +7,12 @@
   "bin": {
     "sqf": "dist/cli.js"
   },
+  "exports": {
+    "./ext-sdk": {
+      "types": "./dist/ext-sdk/index.d.ts",
+      "import": "./dist/ext-sdk/index.js"
+    }
+  },
   "files": [
     "dist",
     "!dist/publisher-receiver"

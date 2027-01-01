@@ -35,6 +35,7 @@ export interface SourceConfigEntry {
   readonly sourceId: string;
   readonly indexPath: string;
   readonly enabled: boolean;
+  readonly approvedReplacementIndexDigest?: string;
 }
 
 export interface IndexMarkerDescriptor {
@@ -260,7 +261,10 @@ export function loadUserSourcesConfig(
   for (let i = 0; i < rawSources.length; i += 1) {
     const entry = asMap(rawSources[i]!);
     if (!entry) return fail("source_schema_invalid", `sources[${i}] must be an object`);
-    const eKeyErr = checkExactKeys(entry, ["sourceId", "indexPath", "enabled"], `sources[${i}]`);
+    const approvalKey = "approvedReplacementIndexDigest";
+    const keys = ["sourceId", "indexPath", "enabled"];
+    if (entry.has(approvalKey)) keys.push(approvalKey);
+    const eKeyErr = checkExactKeys(entry, keys, `sources[${i}]`);
     if (eKeyErr) return eKeyErr;
 
     const sourceId = getString(entry, "sourceId");
@@ -282,7 +286,13 @@ export function loadUserSourcesConfig(
       return fail("source_schema_invalid", `sources[${i}].enabled must be boolean`);
     }
     seenIds.add(sourceId);
-    sources.push({ sourceId, indexPath, enabled });
+    const approval = getString(entry, approvalKey);
+    if (entry.has(approvalKey) && (approval === null || !DIGEST_RE.test(approval))) {
+      return fail("source_schema_invalid", `sources[${i}].${approvalKey} must be a SHA-256 digest`);
+    }
+    sources.push({ sourceId, indexPath, enabled,
+      ...(approval !== null ? { approvedReplacementIndexDigest: approval } : {}),
+    });
   }
 
   return { ok: true, sources };
@@ -551,6 +561,9 @@ export function loadSourceIndex(params: {
           "source_index_invalid",
           `${ctx}.replaces[${j}] references unknown capabilityRef '${rRes.value.capabilityRef}'`,
         );
+      }
+      if (replaces.some(r => r.capabilityRef === rRes.value.capabilityRef)) {
+        return fail("source_index_invalid", `${ctx} repeats a replacement for '${rRes.value.capabilityRef}'`);
       }
       replaces.push(rRes.value);
     }

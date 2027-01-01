@@ -221,6 +221,38 @@ export function selectAndLoadPackagesForSubject(options: AutoSelectOptions): Aut
     };
   }
 
+  // Discovery chooses identities. Resolution checks those identities against
+  // every enabled index, even if that index did not trigger discovery.
+  // Only matching autoSelect offers can supply bytes or grant a replacement.
+  for (const index of loadedIndexes) {
+    for (const pkg of index.packages) {
+      const key = `${pkg.path}@${pkg.packageRevision}`;
+      const offers = offersByPkgKey.get(key);
+      if (!offers) continue;
+      const reference = offers[0]!;
+      if (reference.source === index) continue;
+      if (reference.pkg.manifestDigest !== pkg.manifestDigest) {
+        return {
+          ok: false,
+          reason: "package_digest_conflict",
+          detail: `conflicting manifestDigest for '${key}' between '${reference.source.sourceId}' and '${index.sourceId}'`,
+        };
+      }
+      const expected = new Map(reference.pkg.markers.map(m => [m.capabilityRef, m]));
+      if (expected.size !== pkg.markers.length || pkg.markers.some(m => {
+        const e = expected.get(m.capabilityRef);
+        return !e || e.type !== m.type || e.revision !== m.revision ||
+          e.operator !== m.operator || e.filename !== m.filename || e.label !== m.label;
+      })) {
+        return {
+          ok: false,
+          reason: "package_index_mismatch",
+          detail: `inconsistent marker descriptors for '${key}' across enabled sources`,
+        };
+      }
+    }
+  }
+
   // 5. Deduplicate mirrors, detect digest/replacement conflicts, and verify each chosen package once.
   const selectedPackages: SelectedPackageRecord[] = [];
   const catalogInputs: ExternalPackageCatalogInput[] = [];
@@ -232,13 +264,6 @@ export function selectAndLoadPackagesForSubject(options: AutoSelectOptions): Aut
     const first = offers[0]!;
     for (let i = 1; i < offers.length; i += 1) {
       const other = offers[i]!;
-      if (other.pkg.manifestDigest !== first.pkg.manifestDigest) {
-        return {
-          ok: false,
-          reason: "package_digest_conflict",
-          detail: `conflicting manifestDigest for '${pkgKey}' between '${first.source.sourceId}' and '${other.source.sourceId}'`,
-        };
-      }
       if (!sameReplacements(other.pkg.replaces, first.pkg.replaces)) {
         return {
           ok: false,
@@ -246,6 +271,20 @@ export function selectAndLoadPackagesForSubject(options: AutoSelectOptions): Aut
           detail: `conflicting replacement rules for '${pkgKey}' between '${first.source.sourceId}' and '${other.source.sourceId}'`,
         };
       }
+    }
+
+    // A source can advertise a replacement, but cannot authorize it itself.
+    // Identical mirrors share the same verified manifest and replacement mapping.
+    if (first.pkg.replaces.length > 0 && !offers.some(({ source }) =>
+      source.kind === "bundled-stdlib" ||
+      userEntries.some(entry => entry.enabled && entry.sourceId === source.sourceId &&
+        entry.approvedReplacementIndexDigest === source.indexDigest)
+    )) {
+      return {
+        ok: false,
+        reason: "catalog_unauthorized_replacement",
+        detail: `no operator approval for builtin replacements in '${pkgKey}'`,
+      };
     }
 
     const packDir = join(first.source.sourceRoot, ...first.pkg.location.split("/"));

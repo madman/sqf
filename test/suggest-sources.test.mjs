@@ -713,6 +713,47 @@ test("G11/G12/G13/G15 automatic selection: mirrors, digest conflict, disabled so
     assert.equal(selConflict.ok, false);
     assert.equal(selConflict.reason, "package_digest_conflict");
 
+    // A match establishes the identity. Every enabled index must agree on it.
+    const entry = JSON.parse(readFileSync(idxC.indexPath, "utf8")).packages[0];
+    const differentMarkers = entry.markers.map(m => ({ ...m, filename: "other.toml" }));
+    for (const [props, reason] of [
+      [{ markers: differentMarkers }, "package_digest_conflict"],
+      [{ autoSelect: false }, "package_digest_conflict"],
+      [{ markers: differentMarkers, manifestDigest: aRust.pkg.manifestDigest }, "package_index_mismatch"],
+    ]) {
+      writeSourceIndex(srcC, "src-c", [{ ...entry, ...props }]);
+      const result = selectAndLoadPackagesForSubject({
+        subject: captured.subject,
+        bundledStdlibIndexPath: join(emptyStdlib, "index.canonical.json"),
+        userSourcesConfigPath: cfgConflict,
+      });
+      assert.equal(result.reason, reason);
+    }
+
+    const replacement = {
+      capabilityRef: entry.markers[0].capabilityRef,
+      builtinType: "sqf.builtin/node-marker",
+      builtinRevision: "1.0.0",
+    };
+    const choose = (approval, replaces) => {
+      const index = writeSourceIndex(srcC, "src-c", [{ ...entry, replaces }]);
+      const config = writeSourcesConfig(xdgConflict, [{
+        sourceId: "src-c", indexPath: index.indexPath, enabled: true,
+        approvedReplacementIndexDigest: approval === "exact" ? index.digest : approval,
+      }]);
+      return selectAndLoadPackagesForSubject({
+        subject: captured.subject,
+        bundledStdlibIndexPath: join(emptyStdlib, "index.canonical.json"),
+        userSourcesConfigPath: config,
+      });
+    };
+    // Selection checks operator approval. Catalog construction separately
+    // verifies the actual target and filename match.
+    assert.equal(choose(undefined, [replacement]).reason, "catalog_unauthorized_replacement");
+    assert.equal(choose(entry.manifestDigest, [replacement]).reason, "catalog_unauthorized_replacement");
+    assert.equal(choose("exact", [replacement]).ok, true);
+    assert.equal(choose("exact", [replacement, replacement]).reason, "source_index_invalid");
+
     // Restore permission before cleanup.
     chmodSync(join(aZig.pkgDir, "materials/doc.txt"), 0o644);
   } finally {

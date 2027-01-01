@@ -1378,3 +1378,50 @@ test("F03: verifyRecordedEvaluationProfileSelection rejects empty, foreign, revo
   assert.equal(wrongIdRes.ok, false);
   assert.equal(wrongIdRes.reason, "registry_snapshot_mismatch");
 });
+
+test("F02: direct, import and v2 replay retain independent evidence across profile calls", () => {
+  const repoDir = makeTempGitRepo("sqf-profile-isolation-");
+  try {
+    let mutate = true;
+    const registry = createBuildSuccessAuthorizedRegistry({
+      implementationDigest: `sha256:${"4".repeat(64)}`,
+      scorer(input) {
+        if (mutate) input.items[0].inConflict = true;
+        return scoreBuildEvidenceItems(input);
+      },
+    });
+    const evaluationProfile = { registry, triple: BUILD_SUCCESS_PROFILE_TRIPLE };
+    const d = makeDirectFixture(repoDir);
+    const direct = { plan: d.plan, deliveries: [d.delivery], review: d.review };
+    assert.equal(evaluateBuildSuccess(direct).report.outcome, "Pass");
+    assert.throws(() => evaluateBuildSuccess({ ...direct, evaluationProfile }), /core_normative_mismatch/);
+
+    const imp = makeImportFixture(repoDir, { importId: "imp-isolated" });
+    const input = {
+      task: imp.task, manifestBytes: imp.manifestBytes, roleBytes: imp.roleBytes,
+      review: imp.review, evaluationProfile,
+    };
+    const refused = evaluateBuildImport(input);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.error.reason, "core_normative_mismatch");
+
+    mutate = false;
+    const result = evaluateBuildImport(input);
+    assert.equal(result.ok, true);
+    assert.equal(result.report.outcome, "Pass");
+    const pub = publishBuildImportRun({
+      ...input, result, worktreeRoot: repoDir, capturedGitRoot: imp.cap.gitRoot,
+      runId: "run-isolated", localSubject: imp.localSubject,
+      lockDigest: imp.lockDigest, planDigest: imp.planDigest,
+    });
+    assert.equal(pub.ok, true);
+    const replay = () => replayBuildImportFromStore(pub.published.runDir, { evaluationProfileRegistry: registry });
+    assert.equal(replay().ok, true);
+    mutate = true;
+    const rejected = replay();
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.reason, "core_normative_mismatch");
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

@@ -547,8 +547,10 @@ export function replayBuildImportFromStore(
         detail: bindingCheck.detail,
       };
     }
-    const rawOutput = resolved.implementation.evaluate(scoreInput);
-    const verifiedOutput = verifyBuildSuccessProfileOutput(scoreInput, rawOutput);
+    // Preserve Core evidence before any hook or evaluator can change nested data.
+    const coreInput = structuredClone(scoreInput);
+    const rawOutput = resolved.implementation.evaluate(structuredClone(coreInput));
+    const verifiedOutput = verifyBuildSuccessProfileOutput(coreInput, rawOutput);
     if (!verifiedOutput.ok) {
       return {
         ok: false,

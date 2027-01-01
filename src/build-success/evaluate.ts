@@ -896,11 +896,13 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
     );
   }
 
+  // Preserve Core evidence before any hook or evaluator can change nested data.
+  const coreInput = structuredClone(scoreInput);
   ep.onBeforeInvoke?.();
-  const rawOutput = resolved.implementation.evaluate(scoreInput);
+  const rawOutput = resolved.implementation.evaluate(structuredClone(coreInput));
 
   // F02: Core retains normative outcome control and rejects invalid/divergent reports.
-  const verifiedOutput = verifyBuildSuccessProfileOutput(scoreInput, rawOutput);
+  const verifiedOutput = verifyBuildSuccessProfileOutput(coreInput, rawOutput);
   if (!verifiedOutput.ok) {
     throw new BuildContractError(
       "EVALUATION_PROFILE_REFUSED",

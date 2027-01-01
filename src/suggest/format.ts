@@ -54,6 +54,9 @@ export function formatSuggestMarkdown(report: SuggestReport): string {
   lines.push(`- **Subject manifestDigest:** ${escapeMarkdownCode(report.subject.manifestDigest)}`);
   lines.push(`- **Каталог маркерів:** ${escapeMarkdownCode(report.catalog.origin)} (${escapeMarkdownCode(report.catalog.digest)})`);
   lines.push(`- **Активація:** ${escapeMarkdownCode(report.activation.status)} (${escapeMarkdownCode(report.activation.reason)})`);
+  if (report.activation.verified && report.activation.product !== undefined) {
+    lines.push(`- **Підтверджений продукт:** ${escapeMarkdownCode(report.activation.product)}`);
+  }
   lines.push(`- **execution:** ${escapeMarkdownCode(report.execution)}`);
   lines.push(`- **coverage:** ${escapeMarkdownCode(report.coverage)}`);
   lines.push(`- **criticality:** ${escapeMarkdownCode(report.criticality)}`);
@@ -130,6 +133,9 @@ export function formatSuggestTerminal(result: SuggestSuccess): string {
   lines.push(`Subject manifestDigest: ${r.subject.manifestDigest}`);
   lines.push(`Каталог маркерів: ${r.catalog.origin} (${r.catalog.digest})`);
   lines.push(`Активація: ${r.activation.status} (${sanitizeTerminal(r.activation.reason)})`);
+  if (r.activation.verified && r.activation.product !== undefined) {
+    lines.push(`Підтверджений продукт: ${sanitizeTerminal(r.activation.product)}`);
+  }
   lines.push(`Стан огляду: execution=${r.execution}, coverage=${r.coverage}, criticality=${r.criticality}, decision=null`);
   lines.push("");
 

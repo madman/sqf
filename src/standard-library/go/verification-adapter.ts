@@ -4,13 +4,27 @@
  * All Go-specific parameters (cgo, tags, flags, toolchain, moduleDigest,
  * go.build, ruleId literals) stay strictly in `src/standard-library/go/`.
  * The neutral `src/verification-method/` layer never imports or references them.
+ *
+ * Authority rules (F02 & F03):
+ * - NEVER fabricates default provider bindings or provider implementations.
+ *   Callers must supply independently authorized `providerBindings` and actual
+ *   `providerImplementations` (plus `methodCatalog`).
+ * - Verifies `plan` bindings with existing `verifyBuildPlanBindings` and verifies
+ *   that `request` belongs to `plan.requests`.
+ * - NEVER copies expected assignment/plan/method/provider fields onto a received
+ *   delivery. Mismatched legacy binding, methodRevision, context, or producer
+ *   fields are surfaced explicitly so stale or foreign deliveries are rejected.
  */
 
 import {
+  encodeBuildBinding,
+  encodeBuildContext,
+  encodeBuildFact,
   encodeBuildMethod,
   encodeBuildSubject,
 } from "../../build-success/codec.js";
-import { sha256PrefixedBytes } from "../../build-success/json.js";
+import { verifyBuildPlanBindings } from "../../build-success/evaluate.js";
+import { BuildContractError, sha256PrefixedBytes } from "../../build-success/json.js";
 import type {
   BuildDelivery,
   BuildMethod,
@@ -18,9 +32,9 @@ import type {
   BuildRule,
   TrustedBuildPlan,
 } from "../../build-success/types.js";
+import type { BootstrapSuccess } from "../../ext/bootstrap.js";
 import {
   buildExpectedWorkPlan,
-  canonicalMethodRef,
   computeMethodRevisionDigest,
   createWorkAssignment,
   selectMethodAndProvider,
@@ -35,6 +49,7 @@ import {
   type ObservedWorkResponse,
   type ProviderBinding,
   type ProviderImplementation,
+  type ResponseOrigin,
   type RuleDefinition,
   type ToolConstraint,
 } from "../../verification-method/index.js";
@@ -124,15 +139,28 @@ export function toOpaqueGoContextRecord(request: BuildRequest): Readonly<Record<
   };
 }
 
+/**
+ * Independently confirmed link from a legacy delivery messageId to a neutral
+ * assignment & plan digest. Required only if a caller explicitly vouches for
+ * that correlation from an external store (never fabricated from request).
+ */
+export interface VerifiedLegacyDeliveryLink {
+  readonly assignmentId: string;
+  readonly planDigest: string;
+  readonly providerRevision: string;
+  readonly expectedPayloadDigest?: string;
+}
+
 export interface RunGoBuildThroughNeutralApiInput {
   readonly plan: TrustedBuildPlan;
   readonly request: BuildRequest;
-  readonly methodCatalog?: readonly MethodRevision[];
-  readonly providerBindings?: readonly ProviderBinding[];
-  readonly providerImplementations?: readonly ProviderImplementation[];
-  readonly providerArtifactDigest: string;
-  readonly providerRevision?: string;
-  readonly providerRights?: readonly string[];
+  readonly bootstrap?: BootstrapSuccess;
+  /** Independently supplied method catalog (never synthesized). */
+  readonly methodCatalog: readonly MethodRevision[];
+  /** Independently authorized provider bindings (never synthesized). */
+  readonly providerBindings: readonly ProviderBinding[];
+  /** Actual verified provider implementations (never synthesized). */
+  readonly providerImplementations: readonly ProviderImplementation[];
   readonly toolConstraint?: ToolConstraint;
   readonly libraryPath?: string;
   readonly assignmentId: string;
@@ -140,8 +168,19 @@ export interface RunGoBuildThroughNeutralApiInput {
   readonly freshRunRequired?: boolean;
   readonly previousAttempt?: number | null;
   readonly deliveries: readonly BuildDelivery[];
+  readonly requiredRights?: readonly string[];
+  /**
+   * Optional independent correlation records keyed by `delivery.fact.messageId`.
+   * Legacy `lab.build.fact/1` does not carry `assignmentId` or neutral `planDigest`.
+   */
+  readonly verifiedLegacyLinks?: Readonly<Record<string, VerifiedLegacyDeliveryLink>>;
   readonly adapterVersion?: string;
 }
+
+export type LegacyDeliveryMismatch = {
+  readonly messageId: string;
+  readonly reasons: readonly string[];
+};
 
 export type RunGoBuildThroughNeutralApiResult =
   | {
@@ -152,10 +191,11 @@ export type RunGoBuildThroughNeutralApiResult =
       readonly handoff: NeutralEvaluationHandoff;
       readonly legacyMethodDigest: string;
       readonly neutralMethodDigest: string;
+      readonly legacyMismatches: readonly LegacyDeliveryMismatch[];
     }
   | {
       readonly ok: false;
-      readonly stage: "selection" | "plan" | "assignment";
+      readonly stage: "plan-binding" | "selection" | "plan" | "assignment" | "reconcile";
       readonly reason: string;
       readonly detail: string;
       readonly startCount: 0;
@@ -164,50 +204,69 @@ export type RunGoBuildThroughNeutralApiResult =
 export function runGoBuildThroughNeutralApi(
   input: RunGoBuildThroughNeutralApiInput,
 ): RunGoBuildThroughNeutralApiResult {
+  // 1. Existing Core build.success plan-binding verification.
+  try {
+    verifyBuildPlanBindings(input.plan, input.bootstrap);
+  } catch (err) {
+    const reason = err instanceof BuildContractError ? err.code : "plan_binding_invalid";
+    return {
+      ok: false,
+      stage: "plan-binding",
+      reason,
+      detail: err instanceof Error ? err.message : String(err),
+      startCount: 0,
+    };
+  }
+
+  // 2. Verify that request belongs to plan.requests verbatim.
+  const matchedPlanReq = input.plan.requests.find(
+    (r) =>
+      encodeBuildBinding(r.binding) === encodeBuildBinding(input.request.binding) &&
+      encodeBuildContext(r.context) === encodeBuildContext(input.request.context),
+  );
+  if (!matchedPlanReq) {
+    return {
+      ok: false,
+      stage: "plan-binding",
+      reason: "request_not_in_plan",
+      detail: "request binding or context is not present verbatim in plan.requests",
+      startCount: 0,
+    };
+  }
+
+  // 3. Require explicit independent catalogs (F03: never synthesize defaultBinding/defaultImpl).
+  if (!Array.isArray(input.methodCatalog) || input.methodCatalog.length === 0) {
+    return {
+      ok: false,
+      stage: "selection",
+      reason: "missing_method_catalog",
+      detail: "explicit methodCatalog is required; refusing to synthesize method metadata",
+      startCount: 0,
+    };
+  }
+  if (!Array.isArray(input.providerBindings) || input.providerBindings.length === 0) {
+    return {
+      ok: false,
+      stage: "selection",
+      reason: "missing_provider_binding",
+      detail: "explicit independently authorized providerBindings are required",
+      startCount: 0,
+    };
+  }
+  if (!Array.isArray(input.providerImplementations) || input.providerImplementations.length === 0) {
+    return {
+      ok: false,
+      stage: "selection",
+      reason: "missing_provider_implementation",
+      detail: "explicit providerImplementations are required",
+      startCount: 0,
+    };
+  }
+
   const libraryPath = input.libraryPath ?? GO_STANDARD_LIBRARY_PATH;
-  const method = toNeutralMethodRevisionFromGoBuild(input.plan.method, libraryPath);
-  const methodRef = canonicalMethodRef(method);
   const contract = toNeutralFactContractFromGoBuild(input.plan.method);
   const toolConstraint = input.toolConstraint ?? parseGoToolchainConstraint(input.request.context.toolchain);
-  const providerRevision = input.providerRevision ?? "1.0.0";
-  const rights = input.providerRights ?? ["readSnapshot"];
-
-  const methodCatalog = input.methodCatalog ?? [method];
-  const defaultBinding: ProviderBinding = {
-    bindingRef: `binding:${input.request.binding.providerBinding}`,
-    methodCanonicalRef: methodRef,
-    provider: {
-      providerId: input.request.binding.providerBinding,
-      revision: providerRevision,
-    },
-    expectedArtifactDigest: input.providerArtifactDigest,
-    allowedPlatforms: [input.request.context.platform],
-    allowedCapabilities: [...input.plan.method.capabilities],
-    allowedRights: [...rights],
-    authorizedBy: "core-policy",
-    lockDigest: input.request.binding.lockDigest,
-    policyDigest: input.plan.requirement.policyDigest,
-    authorizationRef: input.request.binding.authorizationRef,
-    revoked: false,
-  };
-  const defaultImpl: ProviderImplementation = {
-    identity: defaultBinding.provider,
-    artifactDigest: input.providerArtifactDigest,
-    declaredMethods: [methodRef],
-    declaredContracts: [contract],
-    declaredPlatforms: [input.request.context.platform],
-    declaredCapabilities: [...input.plan.method.capabilities],
-    declaredRights: [...rights],
-    declaredTool:
-      toolConstraint.kind === "required"
-        ? {
-            kind: "tool",
-            name: toolConstraint.name,
-            version: toolConstraint.version,
-            ...(toolConstraint.digest !== undefined ? { digest: toolConstraint.digest } : {}),
-          }
-        : { kind: "none" },
-  };
+  const requiredRights = input.requiredRights ?? ["readSnapshot"];
 
   const selection = selectMethodAndProvider(
     {
@@ -217,7 +276,7 @@ export function runGoBuildThroughNeutralApi(
       requiredContract: contract,
       platform: input.request.context.platform,
       requiredCapabilities: [...input.plan.method.capabilities],
-      requiredRights: [...rights],
+      requiredRights: [...requiredRights],
       toolConstraint,
       providerId: input.request.binding.providerBinding,
       authorization: {
@@ -226,9 +285,9 @@ export function runGoBuildThroughNeutralApi(
         authorizationRef: input.request.binding.authorizationRef,
       },
     },
-    methodCatalog,
-    input.providerBindings ?? [defaultBinding],
-    input.providerImplementations ?? [defaultImpl],
+    input.methodCatalog,
+    input.providerBindings,
+    input.providerImplementations,
   );
   if (!selection.ok) {
     return {
@@ -293,49 +352,152 @@ export function runGoBuildThroughNeutralApi(
     };
   }
 
-  const responses: ObservedWorkResponse[] = input.deliveries.map((d) => ({
-    responseId: d.fact.messageId,
-    messageId: d.fact.messageId,
-    origin: d.fact.origin === "imported" ? "imported" : "direct",
-    assignmentId: input.assignmentId,
-    runId: d.fact.binding.run,
-    attempt: d.fact.binding.attempt,
-    planDigest: builtPlan.plan.planDigest,
-    methodCanonicalRef: methodRef,
-    methodDigest: computeMethodRevisionDigest(method),
-    provider: {
-      providerId: d.material.producer,
-      revision: providerRevision,
-    },
-    subjectDigest: d.fact.actualSubject,
-    lockDigest: d.fact.binding.lockDigest,
-    authorizationRef: d.fact.binding.authorizationRef,
-    observedTool: parseObservedGoToolchain(d.fact.actualContext.toolchain),
-    started: d.fact.started,
-    exitCode: d.fact.exitCode,
-    completed: d.fact.terminalState === "exit",
-    targets: [
-      {
-        target: d.fact.actualTarget,
-        status: d.fact.output === "present" ? "observed" : d.fact.output === "absent" ? "missing" : "error",
-        ...(d.fact.diagnostic !== null ? { detail: d.fact.diagnostic } : {}),
-      },
-    ],
-    rawDigest: d.payloadDigest,
-    sourceRef: d.material.storageRef,
-    adapterVersion: input.adapterVersion ?? "go-verification-adapter/1",
-    knownLosses: [...d.material.redactions],
-  }));
+  const expectedBindingJson = encodeBuildBinding(input.request.binding);
+  const expectedContextJson = encodeBuildContext(input.request.context);
+  const legacyMethodDigest = sha256PrefixedBytes(encodeBuildMethod(input.plan.method));
+  const expectedNeutralMethodDigest = computeMethodRevisionDigest(selection.method);
+  const legacyMismatches: LegacyDeliveryMismatch[] = [];
 
-  const handoff = verifyAndReconcileResponses(assigned.assignment, builtPlan.plan, responses);
+  const responses: ObservedWorkResponse[] = input.deliveries.map((d) => {
+    const mismatchReasons: string[] = [];
+
+    if (encodeBuildBinding(d.fact.binding) !== expectedBindingJson) {
+      mismatchReasons.push("legacy_binding_mismatch");
+    }
+    if (d.fact.binding.requestId !== input.request.binding.requestId) {
+      mismatchReasons.push("legacy_request_id_mismatch");
+    }
+    if (d.fact.binding.methodRef !== legacyMethodDigest) {
+      mismatchReasons.push("legacy_method_ref_mismatch");
+    }
+    if (d.fact.methodRevision !== input.plan.method.revision) {
+      mismatchReasons.push("legacy_method_revision_mismatch");
+    }
+    if (d.fact.actualTarget !== input.request.binding.target) {
+      mismatchReasons.push("legacy_target_mismatch");
+    }
+    if (encodeBuildContext(d.fact.actualContext) !== expectedContextJson) {
+      mismatchReasons.push("legacy_context_mismatch");
+    }
+    if (d.material.producer !== input.request.binding.providerBinding) {
+      mismatchReasons.push("legacy_producer_mismatch");
+    }
+    if (d.material.sourceAttempt !== input.request.binding.attempt) {
+      mismatchReasons.push("legacy_source_attempt_mismatch");
+    }
+
+    if (mismatchReasons.length > 0) {
+      legacyMismatches.push({ messageId: d.fact.messageId, reasons: mismatchReasons });
+    }
+
+    const integrityErrors: string[] = [];
+    const actualPayloadDigest = sha256PrefixedBytes(encodeBuildFact(d.fact));
+    if (d.payloadDigest !== actualPayloadDigest) {
+      integrityErrors.push("payload_digest_mismatch");
+    }
+    const materialBytes = Buffer.from(d.material.base64, "base64");
+    if (materialBytes.toString("base64") !== d.material.base64) {
+      integrityErrors.push("material_non_canonical_base64");
+    }
+    if (materialBytes.byteLength !== d.material.size) {
+      integrityErrors.push("material_size_mismatch");
+    }
+    if (sha256PrefixedBytes(materialBytes) !== d.material.digest) {
+      integrityErrors.push("material_digest_mismatch");
+    }
+    if (d.material.digest !== d.fact.materialRef) {
+      integrityErrors.push("material_ref_mismatch");
+    }
+
+    const link = input.verifiedLegacyLinks?.[d.fact.messageId];
+    if (link?.expectedPayloadDigest !== undefined && link.expectedPayloadDigest !== d.payloadDigest) {
+      integrityErrors.push("link_payload_digest_mismatch");
+    }
+    if (integrityErrors.length > 0) {
+      mismatchReasons.push(...integrityErrors);
+    }
+
+    const bindingMatches = mismatchReasons.length === 0;
+    const knownLosses = [...d.material.redactions];
+    if (!link) {
+      knownLosses.push("legacy-assignment-id-not-recorded");
+    }
+
+    const origin: ResponseOrigin =
+      d.fact.origin === "direct"
+        ? "direct"
+        : d.fact.origin === "imported"
+          ? "imported"
+          : d.fact.origin === "synthetic"
+            ? "synthetic"
+            : "unknown";
+
+    // F02: Do NOT copy expected assignment/plan/method/provider fields onto a delivery.
+    // Only use an explicit independent link when legacy binding/context/method/producer/integrity match,
+    // and preserve actual delivery fields verbatim.
+    const methodRevMatches = d.fact.methodRevision === input.plan.method.revision;
+    const methodRefMatches = d.fact.binding.methodRef === legacyMethodDigest;
+
+    const bindingContradictions = mismatchReasons.filter((r) => !integrityErrors.includes(r));
+
+    return {
+      responseId: d.fact.messageId,
+      messageId: d.fact.messageId,
+      origin,
+      assignmentId: link && bindingMatches ? link.assignmentId : null,
+      runId: d.fact.binding.run,
+      attempt: d.fact.binding.attempt,
+      planDigest: link && bindingMatches ? link.planDigest : null,
+      methodCanonicalRef: `${libraryPath}/${input.plan.method.methodId}@${d.fact.methodRevision}`,
+      methodDigest: methodRevMatches && methodRefMatches
+        ? expectedNeutralMethodDigest
+        : d.fact.binding.methodRef,
+      provider: {
+        providerId: d.material.producer,
+        revision: link && bindingMatches ? link.providerRevision : "unknown",
+      },
+      subjectDigest: d.fact.actualSubject,
+      lockDigest: d.fact.binding.lockDigest,
+      authorizationRef: d.fact.binding.authorizationRef,
+      observedTool: parseObservedGoToolchain(d.fact.actualContext.toolchain),
+      started: d.fact.started,
+      exitCode: d.fact.exitCode,
+      completed: d.fact.terminalState === "exit",
+      targets: [
+        {
+          target: d.fact.actualTarget,
+          status: d.fact.output === "present" ? "observed" : d.fact.output === "absent" ? "missing" : "error",
+          ...(d.fact.diagnostic !== null ? { detail: d.fact.diagnostic } : {}),
+        },
+      ],
+      rawDigest: d.payloadDigest,
+      sourceRef: d.material.storageRef,
+      adapterVersion: input.adapterVersion ?? "go-verification-adapter/3",
+      knownLosses,
+      ...(bindingContradictions.length > 0 ? { bindingContradictions } : {}),
+      ...(integrityErrors.length > 0 ? { integrityErrors } : {}),
+    };
+  });
+
+  const reconciled = verifyAndReconcileResponses(assigned.assignment, builtPlan.plan, responses);
+  if (!reconciled.ok) {
+    return {
+      ok: false,
+      stage: "reconcile",
+      reason: reconciled.reason,
+      detail: reconciled.detail,
+      startCount: 0,
+    };
+  }
 
   return {
     ok: true,
     selection,
     neutralPlan: builtPlan.plan,
     assignment: assigned.assignment,
-    handoff,
-    legacyMethodDigest: sha256PrefixedBytes(encodeBuildMethod(input.plan.method)),
+    handoff: reconciled,
+    legacyMethodDigest,
     neutralMethodDigest: selection.methodDigest,
+    legacyMismatches,
   };
 }

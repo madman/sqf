@@ -18,6 +18,69 @@ import type {
   WorkAssignmentInput,
 } from "./types.js";
 
+export function computeExpectedWorkPlanDigest(
+  plan: Omit<ExpectedWorkPlan, "planDigest" | "rule" | "toolConstraint">,
+): string {
+  return canonicalDigest({
+    productId: plan.productId,
+    subject: {
+      productId: plan.subject.productId,
+      subjectDigest: plan.subject.subjectDigest,
+      manifestDigest: plan.subject.manifestDigest,
+      stable: plan.subject.stable,
+      omissionsCount: plan.subject.omissionsCount,
+    },
+    requirementId: plan.requirementId,
+    definitionDigest: plan.definitionDigest,
+    policyDigest: plan.policyDigest,
+    scope: plan.scope,
+    expectedTargets: [...plan.expectedTargets],
+    expectedOutputs: [...plan.expectedOutputs],
+    contextDigest: plan.contextDigest,
+    methodCanonicalRef: plan.methodCanonicalRef,
+    methodDigest: plan.methodDigest,
+    provider: {
+      providerId: plan.provider.providerId,
+      revision: plan.provider.revision,
+    },
+    bindingRef: plan.bindingRef,
+    providerArtifactDigest: plan.providerArtifactDigest,
+    toolConstraintDigest: plan.toolConstraintDigest,
+    lockDigest: plan.lockDigest,
+    authorizationRef: plan.authorizationRef,
+  });
+}
+
+export function verifyExpectedWorkPlanIntegrity(
+  plan: ExpectedWorkPlan,
+): { readonly ok: true } | { readonly ok: false; readonly reason: "plan_integrity_mismatch"; readonly detail: string } {
+  const expectedDefinitionDigest = computeRuleDefinitionDigest(plan.rule);
+  if (plan.definitionDigest !== expectedDefinitionDigest) {
+    return {
+      ok: false,
+      reason: "plan_integrity_mismatch",
+      detail: `definitionDigest ${plan.definitionDigest} !== computed ${expectedDefinitionDigest}`,
+    };
+  }
+  const expectedToolDigest = canonicalDigest(plan.toolConstraint);
+  if (plan.toolConstraintDigest !== expectedToolDigest) {
+    return {
+      ok: false,
+      reason: "plan_integrity_mismatch",
+      detail: `toolConstraintDigest ${plan.toolConstraintDigest} !== computed ${expectedToolDigest}`,
+    };
+  }
+  const expectedPlanDigest = computeExpectedWorkPlanDigest(plan);
+  if (plan.planDigest !== expectedPlanDigest) {
+    return {
+      ok: false,
+      reason: "plan_integrity_mismatch",
+      detail: `planDigest ${plan.planDigest} !== computed ${expectedPlanDigest}`,
+    };
+  }
+  return { ok: true };
+}
+
 export function buildExpectedWorkPlan(
   input: ExpectedWorkPlanInput,
 ): { readonly ok: true; readonly plan: ExpectedWorkPlan } | { readonly ok: false; readonly reason: string; readonly detail: string } {

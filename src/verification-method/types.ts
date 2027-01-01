@@ -250,7 +250,7 @@ export type AssignmentResult =
       readonly startCount: 0;
     };
 
-export type ResponseOrigin = "direct" | "imported";
+export type ResponseOrigin = "direct" | "imported" | "synthetic" | "unknown";
 
 export interface ObservedTargetFact {
   readonly target: string;
@@ -281,6 +281,10 @@ export interface ObservedWorkResponse {
   readonly sourceRef: string;
   readonly adapterVersion: string;
   readonly knownLosses: readonly string[];
+  /** Explicit contradictions detected by an adapter before reconciliation (rejects both direct and imported). */
+  readonly bindingContradictions?: readonly string[];
+  /** Explicit integrity failures detected by an adapter (payload digest, material base64/size/digest/ref). */
+  readonly integrityErrors?: readonly string[];
   /** Untrusted claim from provider; NEVER creates a normative Outcome. */
   readonly providerClaimedPass?: boolean;
 }
@@ -295,6 +299,10 @@ export type ResponseRejectionReason =
   | "lock_mismatch"
   | "authorization_mismatch"
   | "import_cannot_satisfy_fresh_run"
+  | "synthetic_cannot_satisfy_fresh_run"
+  | "unknown_origin"
+  | "binding_contradiction"
+  | "integrity_mismatch"
   | "tool_mismatch_post_launch"
   | "missing_raw_digest"
   | "missing_source_ref"
@@ -306,7 +314,7 @@ export interface VerifiedResponseRecord {
   readonly messageId: string;
   readonly payloadDigest: string;
   readonly origin: ResponseOrigin;
-  readonly freshness: "live" | "historical";
+  readonly freshness: "live" | "historical" | "synthetic" | "unknown";
   readonly attempt: number | null;
   readonly accepted: boolean;
   readonly rejections: readonly ResponseRejectionReason[];
@@ -365,3 +373,14 @@ export interface NeutralEvaluationHandoff {
   readonly normativeOutcome: null;
   readonly coreDecisionRequired: true;
 }
+
+export type ReconcileResponsesResult =
+  | ({ readonly ok: true } & NeutralEvaluationHandoff)
+  | {
+      readonly ok: false;
+      readonly reason: "plan_integrity_mismatch" | "assignment_plan_mismatch";
+      readonly detail: string;
+      readonly acceptedResponseCount: 0;
+      readonly normativeOutcome: null;
+      readonly coreDecisionRequired: true;
+    };

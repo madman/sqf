@@ -8,12 +8,13 @@
  */
 
 import { canonicalDigest, compareAscii } from "./canonical.js";
+import { verifyExpectedWorkPlanIntegrity } from "./plan.js";
 import type {
   ConflictGroup,
   ExpectedWorkPlan,
-  NeutralEvaluationHandoff,
   ObservedTool,
   ObservedWorkResponse,
+  ReconcileResponsesResult,
   ReconciliationSummary,
   ResponseRejectionReason,
   ToolConstraint,
@@ -78,7 +79,41 @@ export function verifyAndReconcileResponses(
   assignment: WorkAssignment,
   plan: ExpectedWorkPlan,
   responses: readonly ObservedWorkResponse[],
-): NeutralEvaluationHandoff {
+): ReconcileResponsesResult {
+  // Verify canonical integrity of plan BEFORE processing any responses (handles direct, imported, and empty responses).
+  const planCheck = verifyExpectedWorkPlanIntegrity(plan);
+  if (!planCheck.ok) {
+    return {
+      ok: false,
+      reason: "plan_integrity_mismatch",
+      detail: planCheck.detail,
+      acceptedResponseCount: 0,
+      normativeOutcome: null,
+      coreDecisionRequired: true,
+    };
+  }
+
+  // Verify assignment and plan are a single consistent pair.
+  if (
+    assignment.planDigest !== plan.planDigest ||
+    assignment.methodCanonicalRef !== plan.methodCanonicalRef ||
+    assignment.methodDigest !== plan.methodDigest ||
+    assignment.provider.providerId !== plan.provider.providerId ||
+    assignment.provider.revision !== plan.provider.revision ||
+    assignment.subjectDigest !== plan.subject.subjectDigest ||
+    assignment.lockDigest !== plan.lockDigest ||
+    assignment.authorizationRef !== plan.authorizationRef
+  ) {
+    return {
+      ok: false,
+      reason: "assignment_plan_mismatch",
+      detail: `assignment ${assignment.assignmentId} (planDigest=${assignment.planDigest}) does not match plan ${plan.planDigest}`,
+      acceptedResponseCount: 0,
+      normativeOutcome: null,
+      coreDecisionRequired: true,
+    };
+  }
+
   const verified: VerifiedResponseRecord[] = [];
   const duplicatesSet = new Set<string>();
   const variantsByMessage = new Map<string, Map<string, ObservedWorkResponse>>();
@@ -93,7 +128,15 @@ export function verifyAndReconcileResponses(
     if (r.sourceRef.length === 0) rejections.push("missing_source_ref");
     if (r.adapterVersion.length === 0) rejections.push("missing_adapter_version");
 
-    // Subject & method checks apply to both direct and imported responses
+    // Explicit adapter-reported integrity failures and binding contradictions ALWAYS reject (direct, imported, synthetic).
+    if (r.integrityErrors !== undefined && r.integrityErrors.length > 0) {
+      rejections.push("integrity_mismatch");
+    }
+    if (r.bindingContradictions !== undefined && r.bindingContradictions.length > 0) {
+      rejections.push("binding_contradiction");
+    }
+
+    // Subject & method checks apply to all origins
     if (r.subjectDigest !== assignment.subjectDigest) {
       rejections.push("subject_mismatch");
     }
@@ -104,7 +147,9 @@ export function verifyAndReconcileResponses(
       rejections.push("stale_response_method_mismatch");
     }
 
+    let freshness: VerifiedResponseRecord["freshness"];
     if (r.origin === "imported") {
+      freshness = "historical";
       if (assignment.freshRunRequired) {
         rejections.push("import_cannot_satisfy_fresh_run");
       }
@@ -114,7 +159,19 @@ export function verifyAndReconcileResponses(
       if (r.authorizationRef !== null && r.authorizationRef !== assignment.authorizationRef) {
         rejections.push("authorization_mismatch");
       }
-    } else {
+    } else if (r.origin === "synthetic") {
+      freshness = "synthetic";
+      if (assignment.freshRunRequired) {
+        rejections.push("synthetic_cannot_satisfy_fresh_run");
+      }
+      if (r.lockDigest !== null && r.lockDigest !== assignment.lockDigest) {
+        rejections.push("lock_mismatch");
+      }
+      if (r.authorizationRef !== null && r.authorizationRef !== assignment.authorizationRef) {
+        rejections.push("authorization_mismatch");
+      }
+    } else if (r.origin === "direct") {
+      freshness = "live";
       // Direct execution must match the exact independently fixed assignment
       if (r.assignmentId !== assignment.assignmentId) {
         rejections.push("stale_response_assignment_mismatch");
@@ -141,6 +198,9 @@ export function verifyAndReconcileResponses(
       if (r.authorizationRef !== assignment.authorizationRef) {
         rejections.push("authorization_mismatch");
       }
+    } else {
+      freshness = "unknown";
+      rejections.push("unknown_origin");
     }
 
     const toolCheck = verifyObservedTool(plan.toolConstraint, r.observedTool);
@@ -155,7 +215,7 @@ export function verifyAndReconcileResponses(
       messageId: r.messageId,
       payloadDigest,
       origin: r.origin,
-      freshness: r.origin === "direct" ? "live" : "historical",
+      freshness,
       attempt: r.attempt,
       accepted,
       rejections,
@@ -234,6 +294,7 @@ export function verifyAndReconcileResponses(
   };
 
   return {
+    ok: true,
     definitionDigest: plan.definitionDigest,
     planDigest: plan.planDigest,
     assignmentId: assignment.assignmentId,

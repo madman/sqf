@@ -10,15 +10,17 @@
 import {
   encodeBuildContext,
   encodeBuildContextBytes,
-  encodeBuildMethod,
-  encodeBuildRequirement,
-  encodeBuildRule,
   encodeBuildSubject,
 } from "../build-success/codec.js";
 import {
   type NormalizedBuildEvidenceItem,
   scoreBuildEvidenceItems,
 } from "../build-success/evaluate.js";
+import {
+  hasMatchingRuleDefinitionDigest,
+  indexActivatedBuildObligations,
+  matchesActivatedBuildObligation,
+} from "../build-success/plan-bindings.js";
 import {
   canonicalBuildDigest,
   parseStrictBuildJsonBytes,
@@ -277,8 +279,7 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
     }
 
     // 5. Verify pre-read independent task & bootstrap bindings.
-    const ruleDigest = sha256PrefixedBytes(encodeBuildRule(task.plan.rule));
-    if (task.plan.requirement.definitionDigest !== ruleDigest) {
+    if (!hasMatchingRuleDefinitionDigest(task.plan)) {
       return refuse("BINDING_MISMATCH", "rule-definition-digest-mismatch", "plan.requirement.definitionDigest !== rule digest");
     }
 
@@ -422,7 +423,7 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
     }
 
     let bootstrapChecked: boolean | null = null;
-    const activatedObligationsById = new Map<string, BuildSuccessPolicyObligation>();
+    let activatedObligationsById = new Map<string, BuildSuccessPolicyObligation>();
     if (task.bootstrap !== undefined) {
       const bs = task.bootstrap;
       if (bs.policyBundle.schema !== "policy-bundle/2") {
@@ -440,11 +441,7 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
       if (task.expectedLockDigest !== bs.lockDigest) {
         return refuse("BOOTSTRAP_MISMATCH", "bootstrap-lock-mismatch", "expectedLockDigest !== bootstrap lockDigest");
       }
-      for (const ob of bs.policyBundle.obligations) {
-        if (ob.rule === "build.success") {
-          activatedObligationsById.set(ob.id, ob);
-        }
-      }
+      activatedObligationsById = indexActivatedBuildObligations(bs.policyBundle);
       if (activatedObligationsById.size === 0) {
         return refuse("BOOTSTRAP_MISMATCH", "bootstrap-no-build-obligations", "policy-bundle/2 contains no build.success obligations");
       }
@@ -516,24 +513,12 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
           );
         }
         if (
-          ob.target !== claim.target ||
-          ob.rule !== task.plan.rule.ruleId ||
-          ob.ruleRevision !== task.plan.rule.revision ||
-          ob.method !== task.plan.method.methodId ||
-          ob.methodRevision !== task.plan.method.revision ||
-          ob.platform !== claim.actualContext.platform ||
-          ob.cgo !== claim.actualContext.cgo ||
-          JSON.stringify(ob.tags) !== JSON.stringify(claim.actualContext.tags) ||
-          JSON.stringify(ob.flags) !== JSON.stringify(claim.actualContext.flags) ||
-          ob.toolchain !== claim.actualContext.toolchain ||
-          ob.moduleDigest !== claim.actualContext.moduleDigest ||
-          ob.network !== claim.actualContext.network ||
-          ob.cache !== claim.actualContext.cache ||
-          ob.boundary !== claim.actualContext.boundary ||
-          ob.path !== claim.actualContext.path ||
-          ob.output !== claim.actualContext.output ||
-          ob.requires !== claim.actualContext.requires ||
-          ob.limitSeconds !== claim.actualContext.limitSeconds
+          !matchesActivatedBuildObligation({
+            obligation: ob,
+            target: claim.target,
+            plan: task.plan,
+            context: claim.actualContext,
+          })
         ) {
           return refuse(
             "BOOTSTRAP_MISMATCH",

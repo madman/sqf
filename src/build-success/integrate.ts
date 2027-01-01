@@ -15,7 +15,10 @@ import { captureLocalSubject } from "../local-subject/snapshot.js";
 import { publishLocalRun, readAndVerifyLatestRun } from "../local-subject/publish.js";
 import type { LocalSubject, PublishRunResult } from "../local-subject/types.js";
 import { encodeBuildReport, encodeBuildSubject, encodeBuildSubjectV2, encodeBuildUse } from "./codec.js";
-import { evaluateBuildSuccess } from "./evaluate.js";
+import {
+  evaluateBuildSuccess,
+  type EvaluationProfileDispatchInput,
+} from "./evaluate.js";
 import { BuildContractError, canonicalBuildDigest, utf8Encode } from "./json.js";
 import { projectToBuildSubjectV1, toBuildSubjectV2 } from "./subject-adapter.js";
 import type {
@@ -39,6 +42,8 @@ export interface PublishBuildSuccessRunInput {
   readonly expectedAuthorizationRef: string;
   /** Independent expected point version (never derived from fact/request). */
   readonly expectedPointVersion: string;
+  /** Optional B-EXT-07.5.5.7 authorized evaluation profile dispatch. */
+  readonly evaluationProfile?: EvaluationProfileDispatchInput;
   /** Optional caller-supplied extra files included atomically in the same complete.json (cannot override core keys). */
   readonly additionalExtraFiles?: Readonly<Record<string, Uint8Array>>;
   readonly beforeLatestUpdateHook?: (runDir: string) => void;
@@ -180,6 +185,9 @@ export function evaluateAndPublishBuildSuccess(
       deliveries: input.deliveries,
       review: input.review,
       bootstrap: input.bootstrap,
+      ...(input.evaluationProfile !== undefined
+        ? { evaluationProfile: input.evaluationProfile }
+        : {}),
     });
   } catch (err) {
     const code = err instanceof BuildContractError ? err.code : "evaluation_error";
@@ -210,6 +218,12 @@ export function evaluateAndPublishBuildSuccess(
     "build-lock.json": canonicalJsonBytes(input.bootstrap.lock),
     "build-uses.json": utf8Encode(`[${evaluation.uses.map((u) => new TextDecoder().decode(encodeBuildUse(u))).join(",")}]`),
     "build-report.json": encodeBuildReport(evaluation.report),
+    ...(evaluation.evaluationProfileSelection !== undefined
+      ? { "evaluation-profile-selection.json": canonicalJsonBytes(evaluation.evaluationProfileSelection) }
+      : {}),
+    ...(evaluation.evaluationProfileSnapshot !== undefined
+      ? { "evaluation-profile-snapshot.json": canonicalJsonBytes(evaluation.evaluationProfileSnapshot) }
+      : {}),
   };
 
   if (input.additionalExtraFiles !== undefined) {

@@ -13,6 +13,11 @@
  * which remain nullable and are never fabricated.
  */
 
+import type {
+  EvaluationProfileSelectionRecord,
+  EvaluationProfileSnapshot,
+} from "../evaluation-profile/types.js";
+import type { EvaluationProfileDispatchInput } from "../build-success/evaluate.js";
 import type { BootstrapSuccess } from "../ext/bootstrap.js";
 import type { GitObjectFormat, HeadState } from "../local-subject/types.js";
 import type {
@@ -29,6 +34,7 @@ import type {
 export const BUILD_IMPORT_MANIFEST_SCHEMA = "sqf.build.import-manifest/1" as const;
 export const BUILD_IMPORT_RECORD_SCHEMA = "sqf.build.import/1" as const;
 export const BUILD_IMPORT_REPLAY_BUNDLE_SCHEMA = "sqf.build.import-replay-bundle/1" as const;
+export const BUILD_IMPORT_REPLAY_BUNDLE_V2_SCHEMA = "sqf.build.import-replay-bundle/2" as const;
 
 export type BuildImportRole =
   | "facts"
@@ -193,6 +199,12 @@ export interface BuildImportInput {
   readonly roleBytes: Readonly<Record<string, Uint8Array>>;
   /** Independent artifact inspection records keyed by deterministic claimDigest (`payloadDigest`). */
   readonly review: IndependentBuildReview;
+  /**
+   * Optional B-EXT-07.5.5.7 evaluation profile dispatch. When supplied, the
+   * scoring function is selected strictly by exact triple from the authorized
+   * registry and emits a v2 replay bundle with selection and snapshot records.
+   */
+  readonly evaluationProfile?: EvaluationProfileDispatchInput;
 }
 
 export interface BuildImportFileFingerprint {
@@ -276,6 +288,17 @@ export interface BuildImportSummary {
   readonly replayLimits: readonly string[];
 }
 
+/**
+ * Versioned v2 replay bundle binding the imported evaluation to an exact
+ * authorized evaluation profile selection, snapshot, and plan digest.
+ */
+export interface BuildImportReplayBundleV2 extends Omit<BuildImportReplayBundle, "schema"> {
+  readonly schema: typeof BUILD_IMPORT_REPLAY_BUNDLE_V2_SCHEMA;
+  readonly planDigest: string;
+  readonly evaluationProfileSelection: EvaluationProfileSelectionRecord;
+  readonly evaluationProfileSnapshot: EvaluationProfileSnapshot;
+}
+
 export interface BuildImportSuccess {
   readonly ok: true;
   readonly schema: typeof BUILD_IMPORT_RECORD_SCHEMA;
@@ -301,8 +324,12 @@ export interface BuildImportSuccess {
   readonly uniquePayloadDigests: readonly string[];
   readonly replayLimits: readonly string[];
   readonly summary: BuildImportSummary;
-  /** Verified internal replay bundle (no external raw binary blobs, only digests + claims + inspections). */
-  readonly replayBundle: BuildImportReplayBundle;
+  /** Verified internal replay bundle (v1 legacy or v2 with evaluation profile selection & snapshot). */
+  readonly replayBundle: BuildImportReplayBundle | BuildImportReplayBundleV2;
+  /** Present only when evaluated through the B-EXT-07.5.5.7 authorized evaluation profile registry. */
+  readonly evaluationProfileSelection?: EvaluationProfileSelectionRecord;
+  /** Present only when evaluated through the B-EXT-07.5.5.7 authorized evaluation profile registry. */
+  readonly evaluationProfileSnapshot?: EvaluationProfileSnapshot;
 }
 
 export interface BuildImportRefusal {
@@ -352,4 +379,15 @@ export interface BuildImportReplayBundle {
   readonly foreignSubjects: readonly string[];
   readonly capabilityGap: BuildImportCapabilityGap;
   readonly replayLimits: readonly string[];
+}
+
+/**
+ * Versioned v2 replay bundle binding the imported evaluation to an exact
+ * authorized evaluation profile selection, snapshot, and plan digest.
+ */
+export interface BuildImportReplayBundleV2 extends Omit<BuildImportReplayBundle, "schema"> {
+  readonly schema: typeof BUILD_IMPORT_REPLAY_BUNDLE_V2_SCHEMA;
+  readonly planDigest: string;
+  readonly evaluationProfileSelection: EvaluationProfileSelectionRecord;
+  readonly evaluationProfileSnapshot: EvaluationProfileSnapshot;
 }

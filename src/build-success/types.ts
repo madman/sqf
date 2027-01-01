@@ -11,6 +11,11 @@
  */
 
 import type {
+  EvaluationProfileSelectionRecord,
+  EvaluationProfileSnapshot,
+  EvaluationProfileTriple,
+} from "../evaluation-profile/types.js";
+import type {
   ExcludedEntry,
   FileChangeState,
   GitObjectFormat,
@@ -267,6 +272,12 @@ export interface TrustedBuildPlan {
   readonly subject: BuildSubjectV1;
   readonly stop: BuildStopReason | null;
   readonly requests: readonly BuildRequest[];
+  /**
+   * Optional versioned evaluation profile triple pinned directly in the trusted plan.
+   * When present, evaluation MUST go through the authorized registry with this exact
+   * triple and MUST NOT fall back to the legacy path.
+   */
+  readonly evaluationProfileTriple?: EvaluationProfileTriple;
 }
 
 export interface IndependentBuildReview {
@@ -300,4 +311,8 @@ export interface BuildEvaluationOutput {
   readonly conflicts: readonly string[];
   readonly foreignSubjects: readonly string[];
   readonly uniquePayloadDigests: readonly string[];
+  /** Present only when evaluated through the B-EXT-07.5.5.7 authorized evaluation profile registry. */
+  readonly evaluationProfileSelection?: EvaluationProfileSelectionRecord;
+  /** Present only when evaluated through the B-EXT-07.5.5.7 authorized evaluation profile registry. */
+  readonly evaluationProfileSnapshot?: EvaluationProfileSnapshot;
 }

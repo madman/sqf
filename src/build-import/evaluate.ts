@@ -14,8 +14,23 @@ import {
 } from "../build-success/codec.js";
 import {
   type NormalizedBuildEvidenceItem,
+  type ScoreBuildEvidenceInput,
   scoreBuildEvidenceItems,
 } from "../build-success/evaluate.js";
+import {
+  evaluationProfileTriplesEqual,
+  resolveEvaluationProfile,
+  validateEvaluationProfileTriple,
+  type EvaluationProfileSelectionRecord,
+  type EvaluationProfileSnapshot,
+  type EvaluationProfileTriple,
+} from "../evaluation-profile/index.js";
+import {
+  BUILD_SUCCESS_PROFILE_TRIPLE,
+  isBuildSuccessProfileTriple,
+  verifyBuildSuccessImplementationBinding,
+  verifyBuildSuccessProfileOutput,
+} from "../build-success/evaluation-profile-adapter.js";
 import {
   hasMatchingRuleDefinitionDigest,
   indexActivatedBuildObligations,
@@ -39,6 +54,7 @@ import {
 import {
   BUILD_IMPORT_RECORD_SCHEMA,
   BUILD_IMPORT_REPLAY_BUNDLE_SCHEMA,
+  BUILD_IMPORT_REPLAY_BUNDLE_V2_SCHEMA,
   type BuildImportBindingChecks,
   type BuildImportCapabilityGap,
   type BuildImportConflictRecord,
@@ -46,6 +62,7 @@ import {
   type BuildImportInput,
   type BuildImportRefusal,
   type BuildImportReplayBundle,
+  type BuildImportReplayBundleV2,
   type BuildImportResult,
   type BuildImportSummary,
   DEFAULT_BUILD_IMPORT_BUDGETS,
@@ -689,7 +706,7 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
     });
 
     const uniquePayloadDigests = uniqueClaimEntries.map((e) => e.claimDigest);
-    const scored = scoreBuildEvidenceItems({
+    const scoreInput: ScoreBuildEvidenceInput = {
       applicability: task.plan.requirement.applicability,
       activation: task.plan.requirement.activation,
       resolution: task.plan.requirement.resolution,
@@ -703,7 +720,110 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
       conflicts,
       foreignSubjects,
       uniquePayloadDigests,
-    });
+    };
+
+    let scored: ReturnType<typeof scoreBuildEvidenceItems>;
+    let evaluationProfileSelection: EvaluationProfileSelectionRecord | undefined;
+    let evaluationProfileSnapshot: EvaluationProfileSnapshot | undefined;
+    const planDigest = canonicalBuildDigest(task.plan);
+
+    if (input.evaluationProfile === undefined) {
+      if (task.plan.evaluationProfileTriple !== undefined) {
+        return refuse(
+          "EVALUATION_PROFILE_REFUSED",
+          "evaluation-profile-required",
+          "plan pins evaluationProfileTriple; legacy evaluation path is forbidden",
+        );
+      }
+      scored = scoreBuildEvidenceItems(scoreInput);
+    } else {
+      const ep = input.evaluationProfile;
+      if (ep.expectedPlanDigest !== undefined && ep.expectedPlanDigest !== planDigest) {
+        return refuse(
+          "BINDING_MISMATCH",
+          "plan-digest-mismatch",
+          "evaluationProfile.expectedPlanDigest does not match canonical task.plan digest",
+        );
+      }
+
+      // F01: Validate plan-bound triple and compatibility with the build.success adapter BEFORE resolution/invocation.
+      const requestedTripleCheck = validateEvaluationProfileTriple(ep.triple);
+      if (!requestedTripleCheck.ok) {
+        return refuse("EVALUATION_PROFILE_REFUSED", requestedTripleCheck.reason, requestedTripleCheck.detail);
+      }
+      let expectedTriple: EvaluationProfileTriple = BUILD_SUCCESS_PROFILE_TRIPLE;
+      if (task.plan.evaluationProfileTriple !== undefined) {
+        const planTripleCheck = validateEvaluationProfileTriple(task.plan.evaluationProfileTriple);
+        if (!planTripleCheck.ok) {
+          return refuse(
+            "EVALUATION_PROFILE_REFUSED",
+            planTripleCheck.reason,
+            `plan.evaluationProfileTriple is invalid: ${planTripleCheck.detail}`,
+          );
+        }
+        expectedTriple = planTripleCheck.triple;
+      }
+      if (!isBuildSuccessProfileTriple(expectedTriple)) {
+        return refuse(
+          "EVALUATION_PROFILE_REFUSED",
+          "plan_triple_incompatible_with_build_success",
+          "expected triple is not supported by the build.success adapter",
+        );
+      }
+      if (!evaluationProfileTriplesEqual(requestedTripleCheck.triple, expectedTriple)) {
+        return refuse(
+          "EVALUATION_PROFILE_REFUSED",
+          "plan_triple_mismatch",
+          "requested evaluation profile triple does not match the trusted plan binding",
+        );
+      }
+
+      const resolved = resolveEvaluationProfile<
+        ScoreBuildEvidenceInput,
+        ReturnType<typeof scoreBuildEvidenceItems>
+      >(
+        ep.registry,
+        {
+          triple: requestedTripleCheck.triple,
+          planDigest,
+          ...(ep.selectionReason !== undefined ? { selectionReason: ep.selectionReason } : {}),
+          ...(ep.expectedProfile !== undefined ? { expectedProfile: ep.expectedProfile } : {}),
+          ...(ep.expectedImplementationDigest !== undefined
+            ? { expectedImplementationDigest: ep.expectedImplementationDigest }
+            : {}),
+          ...(ep.expectedRegistrySnapshotDigest !== undefined
+            ? { expectedRegistrySnapshotDigest: ep.expectedRegistrySnapshotDigest }
+            : {}),
+          ...(ep.selfAuthorizationAttempt !== undefined
+            ? { selfAuthorizationAttempt: ep.selfAuthorizationAttempt }
+            : {}),
+        },
+      );
+      if (!resolved.ok) {
+        return refuse("EVALUATION_PROFILE_REFUSED", resolved.reason, resolved.detail);
+      }
+
+      // F02: Verify trusted built-in implementation binding BEFORE invocation.
+      const bindingCheck = verifyBuildSuccessImplementationBinding(resolved.implementation);
+      if (!bindingCheck.ok) {
+        return refuse("EVALUATION_PROFILE_REFUSED", bindingCheck.reason, bindingCheck.detail);
+      }
+
+      // Preserve Core evidence before any hook or evaluator can change nested data.
+      const coreInput = structuredClone(scoreInput);
+      ep.onBeforeInvoke?.();
+      const rawOutput = resolved.implementation.evaluate(structuredClone(coreInput));
+
+      // F02: Core retains normative outcome control and rejects invalid/divergent reports.
+      const verifiedOutput = verifyBuildSuccessProfileOutput(coreInput, rawOutput);
+      if (!verifiedOutput.ok) {
+        return refuse("EVALUATION_PROFILE_REFUSED", "core_normative_mismatch", verifiedOutput.detail);
+      }
+
+      scored = verifiedOutput.output;
+      evaluationProfileSelection = resolved.selection;
+      evaluationProfileSnapshot = ep.registry.snapshot;
+    }
 
     const bindingChecks: BuildImportBindingChecks = {
       anchor: true,
@@ -762,13 +882,12 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
       replayLimits,
     };
 
-    const replayBundle: BuildImportReplayBundle = {
-      schema: BUILD_IMPORT_REPLAY_BUNDLE_SCHEMA,
+    const baseReplayBundle = {
       importId: task.importId,
       importedAt: task.importedAt,
       evaluatedAt: task.evaluatedAt,
       purpose: manifest.purpose,
-      historicalOnly: true,
+      historicalOnly: true as const,
       rawManifestDigest,
       structuralManifestDigest,
       fileFingerprints,
@@ -790,6 +909,20 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
       capabilityGap,
       replayLimits,
     };
+
+    const replayBundle: BuildImportReplayBundle | BuildImportReplayBundleV2 =
+      evaluationProfileSelection !== undefined && evaluationProfileSnapshot !== undefined
+        ? {
+            schema: BUILD_IMPORT_REPLAY_BUNDLE_V2_SCHEMA,
+            ...baseReplayBundle,
+            planDigest,
+            evaluationProfileSelection,
+            evaluationProfileSnapshot,
+          }
+        : {
+            schema: BUILD_IMPORT_REPLAY_BUNDLE_SCHEMA,
+            ...baseReplayBundle,
+          };
 
     return {
       ok: true,
@@ -818,6 +951,8 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
       replayLimits,
       summary,
       replayBundle,
+      ...(evaluationProfileSelection !== undefined ? { evaluationProfileSelection } : {}),
+      ...(evaluationProfileSnapshot !== undefined ? { evaluationProfileSnapshot } : {}),
     };
   } catch (err) {
     const typed = fromBuildContractError(err);
@@ -825,6 +960,8 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
   }
 }
 
-export function encodeBuildImportReplayBundle(bundle: BuildImportReplayBundle): Uint8Array {
+export function encodeBuildImportReplayBundle(
+  bundle: BuildImportReplayBundle | BuildImportReplayBundleV2,
+): Uint8Array {
   return utf8Encode(JSON.stringify(bundle));
 }

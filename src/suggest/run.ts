@@ -3,9 +3,10 @@ import { randomBytes } from "node:crypto";
 import { verifyAndPrepareBootstrap } from "../ext/bootstrap.js";
 import { captureLocalSubject } from "../local-subject/snapshot.js";
 import { isValidRunId, publishLocalRun, readAndVerifyLatestRun } from "../local-subject/publish.js";
-import { buildMarkerCatalog } from "./catalog.js";
+import { buildMarkerCatalog, type ExternalGoMarkerInput } from "./catalog.js";
 import { discoverFromSubject } from "./discover.js";
 import { formatSuggestJson, formatSuggestMarkdown } from "./format.js";
+import { loadVerifiedGoPack } from "./go-pack.js";
 import { classifySubjectIdentity, verifyIdentityAgainstBootstrap } from "./identity.js";
 import {
   SUGGEST_CONTEXT_SCHEMA,
@@ -39,6 +40,48 @@ export function runSuggest(options: SuggestOptions): SuggestResult {
   }
 
   const observedAt = options.observedAt ?? new Date().toISOString();
+
+  // Optional explicit external declarative Go pilot pack (single-run, pinned, offline).
+  // Reject incompatible source combinations and invalid packs before capturing or writing anything.
+  let externalGoMarker: ExternalGoMarkerInput | undefined;
+  if (options.goPackPath !== undefined) {
+    if (options.bootstrap !== undefined) {
+      return {
+        ok: false,
+        reason: "external_go_pack_conflict",
+        detail: "--go-pack cannot be combined with factory bootstrap binding",
+      };
+    }
+    if (options.includeBuiltinMarkers === false) {
+      return {
+        ok: false,
+        reason: "external_go_pack_conflict",
+        detail: "--go-pack requires the standard builtin catalog (replacing only sqf.builtin/go-marker@1.0.0)",
+      };
+    }
+    if (
+      (options.trustedMarkers !== undefined && options.trustedMarkers.length > 0) ||
+      (options.trustedMarkerBytes !== undefined && options.trustedMarkerBytes.length > 0)
+    ) {
+      return {
+        ok: false,
+        reason: "external_go_pack_conflict",
+        detail: "--go-pack cannot be combined with trustedMarkers or trustedMarkerBytes",
+      };
+    }
+    const loadedGoPack = loadVerifiedGoPack(options.goPackPath);
+    if (!loadedGoPack.ok) {
+      return {
+        ok: false,
+        reason: loadedGoPack.reason,
+        detail: loadedGoPack.detail,
+      };
+    }
+    externalGoMarker = {
+      rule: loadedGoPack.rule,
+      sourceRef: loadedGoPack.sourceRef,
+    };
+  }
 
   // Single LocalSubject capture (no per-rule Git traversals, no re-reading files for marker names).
   const captureOpts = {
@@ -143,6 +186,7 @@ export function runSuggest(options: SuggestOptions): SuggestResult {
     ...(options.trustedMarkers !== undefined ? { trustedMarkers: options.trustedMarkers } : {}),
     ...(options.trustedMarkerBytes !== undefined ? { trustedMarkerBytes: options.trustedMarkerBytes } : {}),
     ...(bootstrapMarkers !== undefined ? { bootstrapMarkers } : {}),
+    ...(externalGoMarker !== undefined ? { externalGoMarker } : {}),
   });
   if (!catalogRes.ok) {
     return {
@@ -164,6 +208,12 @@ export function runSuggest(options: SuggestOptions): SuggestResult {
       activationVerified: activation.verified,
       catalogOrigin: catalogRes.origin,
       ...(activation.lockDigest !== undefined ? { lockDigest: activation.lockDigest } : {}),
+      ...(externalGoMarker !== undefined
+        ? {
+            externalGoPackDigest: externalGoMarker.sourceRef.manifestDigest,
+            externalGoCapabilityRef: externalGoMarker.sourceRef.capabilityRef,
+          }
+        : {}),
     },
   });
 

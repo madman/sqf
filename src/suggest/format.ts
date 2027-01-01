@@ -88,6 +88,11 @@ export function formatSuggestMarkdown(report: SuggestReport): string {
       lines.push(`### ${escapeMarkdownCode(s.component)} — ${escapeMarkdownCode(s.locator)}`);
       lines.push("");
       lines.push(`- **Маркер:** ${escapeMarkdownCode(s.type)}@${escapeMarkdownCode(s.revision)} (${escapeMarkdownCode(s.origin)})`);
+      if (s.externalPackage !== undefined) {
+        lines.push(
+          `- **Зовнішній пакет:** ${escapeMarkdownCode(`${s.externalPackage.packagePath}@${s.externalPackage.packageRevision}`)}, можливість ${escapeMarkdownCode(s.externalPackage.capabilityRef)}, manifestDigest ${escapeMarkdownCode(s.externalPackage.manifestDigest)} (trusted=false, activated=false, executionAvailable=false)`,
+        );
+      }
       lines.push(`- **Опис:** ${s.summary}`);
       lines.push("- **Що варто розглянути:**");
       for (const c of s.considerChecks) {
@@ -145,6 +150,11 @@ export function formatSuggestTerminal(result: SuggestSuccess): string {
   } else {
     for (const s of r.suggestions) {
       lines.push(`  - [${sanitizeTerminal(s.component)}] ${sanitizeTerminal(s.locator)} (${sanitizeTerminal(s.type)}@${sanitizeTerminal(s.revision)})`);
+      if (s.externalPackage !== undefined) {
+        lines.push(
+          `    • Джерело: ${sanitizeTerminal(s.origin)} (${sanitizeTerminal(s.externalPackage.packagePath)}@${sanitizeTerminal(s.externalPackage.packageRevision)}, ${sanitizeTerminal(s.externalPackage.capabilityRef)}, ${sanitizeTerminal(s.externalPackage.manifestDigest)}, trusted=false, activated=false, executionAvailable=false)`,
+        );
+      }
       lines.push(`    ${sanitizeTerminal(s.summary)}`);
       for (const c of s.considerChecks) {
         lines.push(`    • Розглянути: ${sanitizeTerminal(c)}`);

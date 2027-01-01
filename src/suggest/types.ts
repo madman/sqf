@@ -16,13 +16,33 @@ export type CatalogOrigin =
   | "builtin-descriptive"
   | "trusted-factory"
   | "builtin+trusted-factory"
+  | "builtin+external-declarative-pilot"
   | "bootstrap-verified";
+
+export type RuleSourceOrigin =
+  | "builtin-descriptive"
+  | "trusted-factory"
+  | "bootstrap-verified"
+  | "external-declarative-pilot";
+
+export interface ExternalPackageSourceRef {
+  readonly packagePath: string;
+  readonly packageRevision: string;
+  readonly capabilityRef: string;
+  readonly manifestDigest: string;
+  readonly executionAvailable: false;
+  readonly trusted: false;
+  readonly activated: false;
+  readonly grantedRights: readonly [];
+  readonly outcome: null;
+}
 
 export interface CatalogRulePin {
   readonly type: string;
   readonly revision: string;
   readonly digest: string;
-  readonly source: "builtin-descriptive" | "trusted-factory" | "bootstrap-verified";
+  readonly source: RuleSourceOrigin;
+  readonly externalPackage?: ExternalPackageSourceRef;
 }
 
 export interface SuggestObservation {
@@ -58,7 +78,8 @@ export interface SuggestRecommendation {
   readonly label: string;
   readonly locator: string;
   readonly source: string;
-  readonly origin: "builtin-descriptive" | "trusted-factory" | "bootstrap-verified";
+  readonly origin: RuleSourceOrigin;
+  readonly externalPackage?: ExternalPackageSourceRef;
   readonly summary: string;
   readonly considerChecks: readonly string[];
   readonly unknowns: readonly string[];
@@ -191,6 +212,8 @@ export interface SuggestOptions {
   readonly trustedMarkers?: readonly MarkerRule[];
   /** Optional B-EXT-02 bootstrap binding for verified activation. */
   readonly bootstrap?: BootstrapInput;
+  /** Optional explicit local directory path for the pinned Q03.1 external Go marker pilot pack. */
+  readonly goPackPath?: string;
   /** Optional recorded observations for conflict/unknown/foreign-context testing. */
   readonly recordedObservations?: readonly RecordedObservationInput[];
   /** Test hook forwarded to captureLocalSubject. */

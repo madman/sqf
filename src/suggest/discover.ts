@@ -303,6 +303,7 @@ export function discoverFromSubject(params: {
         locator: obs.locator,
         source: obs.source,
         origin: catEntry.origin,
+        ...(catEntry.externalPackage !== undefined ? { externalPackage: catEntry.externalPackage } : {}),
       }),
     );
   }

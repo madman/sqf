@@ -539,15 +539,36 @@ async function runCollectCi(args: readonly string[]): Promise<number> {
   return 2;
 }
 
+function parseSuggestArgs(args: readonly string[]): { readonly goPackPath?: string } | null {
+  let goPackPath: string | undefined;
+  for (let i = 1; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === "--go-pack") {
+      if (goPackPath !== undefined) return null;
+      const value = args[i + 1];
+      if (value === undefined || value.length === 0 || value.startsWith("-")) return null;
+      goPackPath = value;
+      i += 1;
+      continue;
+    }
+    return null;
+  }
+  return goPackPath !== undefined ? { goPackPath } : {};
+}
+
 async function runSuggestCli(args: readonly string[]): Promise<number> {
-  if (args.length !== 1) {
-    writeStderr("usage: sqf suggest");
+  const parsed = parseSuggestArgs(args);
+  if (parsed === null) {
+    writeStderr("usage: sqf suggest [--go-pack ABS_PATH_TO_PACKS_GO]");
     return 2;
   }
 
   let result;
   try {
-    result = runSuggest({ startDir: process.cwd() });
+    result = runSuggest({
+      startDir: process.cwd(),
+      ...(parsed.goPackPath !== undefined ? { goPackPath: parsed.goPackPath } : {}),
+    });
   } catch (err: unknown) {
     const detail = err instanceof Error ? err.message : String(err);
     writeStderr(`internal suggest error: ${detail}`);
@@ -600,7 +621,7 @@ async function main(): Promise<number> {
     filePath.length === 0
   ) {
     writeStderr(
-      "usage: sqf <demo|reconcile|route> FILE | sqf suggest | sqf import-ci --control CONTROL.json --case CASE.json | sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR | sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report REPORT.json --evidence DIR | sqf replay-ci DIR | sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256 | sqf collect-ci recover REQUEST_ID --source-sha256 SOURCE_COMPLETE_SHA256",
+      "usage: sqf <demo|reconcile|route> FILE | sqf suggest [--go-pack ABS_PATH_TO_PACKS_GO] | sqf import-ci --control CONTROL.json --case CASE.json | sqf prepare-ci --expectation EXPECTATION.json --inventory INVENTORY.json --archives ARCHIVES_DIR --out OUT_DIR | sqf validate-external --control CONTROL.json --delivery DELIVERY.json --report REPORT.json --evidence DIR | sqf replay-ci DIR | sqf collect-ci plan | sqf collect-ci run REQUEST_ID --approve PLAN_SHA256 | sqf collect-ci recover REQUEST_ID --source-sha256 SOURCE_COMPLETE_SHA256",
     );
     return 2;
   }

@@ -458,7 +458,7 @@ export function resolveAndInvokeEvaluationProfile<TInput, TOutput>(
   if (!resolved.ok) {
     return resolved;
   }
-  const output = resolved.implementation.evaluate(input);
+  const output = resolved.implementation.evaluate(structuredClone(input));
   return {
     ok: true,
     selection: resolved.selection,

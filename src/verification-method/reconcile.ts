@@ -230,8 +230,17 @@ export function verifyAndReconcileResponses(
     });
 
     const msgVariants = variantsByMessage.get(r.messageId) ?? new Map<string, ObservedWorkResponse>();
-    if (msgVariants.has(payloadDigest)) {
+    const existing = msgVariants.get(payloadDigest);
+    if (existing !== undefined) {
       duplicatesSet.add(r.messageId);
+      // R01: Choose a deterministic canonical representative for identical (messageId, payloadDigest)
+      // so conflictGroups never depend on delivery arrival order.
+      const byResp = compareAscii(r.responseId, existing.responseId);
+      const byRaw = byResp !== 0 ? byResp : compareAscii(r.rawDigest, existing.rawDigest);
+      const bySrc = byRaw !== 0 ? byRaw : compareAscii(r.sourceRef, existing.sourceRef);
+      if (bySrc < 0) {
+        msgVariants.set(payloadDigest, r);
+      }
     } else {
       msgVariants.set(payloadDigest, r);
       variantsByMessage.set(r.messageId, msgVariants);

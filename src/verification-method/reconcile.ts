@@ -117,7 +117,7 @@ export function verifyAndReconcileResponses(
   const verified: VerifiedResponseRecord[] = [];
   const duplicatesSet = new Set<string>();
   const variantsByMessage = new Map<string, Map<string, ObservedWorkResponse>>();
-  const acceptedResponses: ObservedWorkResponse[] = [];
+  const acceptedResponses = new Map<string, ObservedWorkResponse>();
 
   for (const r of responses) {
     const rejections: ResponseRejectionReason[] = [];
@@ -235,9 +235,11 @@ export function verifyAndReconcileResponses(
     } else {
       msgVariants.set(payloadDigest, r);
       variantsByMessage.set(r.messageId, msgVariants);
-      if (accepted) {
-        acceptedResponses.push(r);
-      }
+    }
+    // The digest includes messageId. Copies can differ in material integrity,
+    // so deduplicate accepted copies independently of the first delivery.
+    if (accepted && !acceptedResponses.has(payloadDigest)) {
+      acceptedResponses.set(payloadDigest, r);
     }
   }
 
@@ -268,7 +270,7 @@ export function verifyAndReconcileResponses(
   const observedSet = new Set<string>();
   const conflictMsgSet = new Set(conflictGroups.map((g) => g.messageId));
 
-  for (const r of acceptedResponses) {
+  for (const r of acceptedResponses.values()) {
     if (conflictMsgSet.has(r.messageId)) continue;
     for (const t of r.targets) {
       if (t.status === "observed") {
@@ -289,7 +291,7 @@ export function verifyAndReconcileResponses(
     duplicateMessageIds: Array.from(duplicatesSet).sort(compareAscii),
     conflictGroups,
     hasConflict: conflictGroups.length > 0,
-    acceptedResponseCount: acceptedResponses.length,
+    acceptedResponseCount: acceptedResponses.size,
     rejectedResponseCount: verified.filter((v) => !v.accepted).length,
   };
 

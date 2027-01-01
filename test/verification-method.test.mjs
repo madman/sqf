@@ -1642,3 +1642,41 @@ test("F04 & F05 mixed delivery and neutral origin boundary", () => {
   assert.equal(unkTest.reconciliation.acceptedResponseCount, 0);
   assert.ok(unkTest.responses[0].rejections.includes("unknown_origin"));
 });
+
+test("F06: a rejected material copy cannot shadow an accepted historical duplicate", () => {
+  const { plan, request, delivery: good } = makeGoFixtures();
+  const catalog = makeIndependentGoCatalog(plan, request);
+  good.fact.origin = "imported";
+  good.payloadDigest = sha256PrefixedBytes(encodeBuildFact(good.fact));
+  const bad = structuredClone(good);
+  bad.material.base64 = Buffer.from("different-bin").toString("base64");
+
+  function check(deliveries) {
+    const result = runGoBuildThroughNeutralApi({
+      plan, request, deliveries,
+      methodCatalog: catalog.methodCatalog,
+      providerBindings: catalog.providerBindings,
+      providerImplementations: catalog.providerImplementations,
+      assignmentId: "asgn-go-1", issuedAtMs: 1000, freshRunRequired: false,
+    });
+    assert.equal(result.ok, true);
+    for (const [i, record] of result.handoff.responses.entries()) {
+      assert.equal(record.accepted, deliveries[i] === good);
+      if (!record.accepted) assert.ok(record.rejections.includes("integrity_mismatch"));
+    }
+    return result.handoff.reconciliation;
+  }
+
+  const mixed = check([good, bad]);
+  assert.deepEqual(check([bad, good]), mixed);
+  assert.equal(mixed.acceptedResponseCount, 1);
+  assert.equal(mixed.rejectedResponseCount, 1);
+  assert.deepEqual(mixed.observedTargets, ["app"]);
+  assert.deepEqual(mixed.missingTargets, []);
+  assert.deepEqual(mixed.duplicateMessageIds, [good.fact.messageId]);
+  assert.equal(check([bad, good, good]).acceptedResponseCount, 1);
+  assert.equal(check([good, good]).acceptedResponseCount, 1);
+  const rejected = check([bad, bad]);
+  assert.equal(rejected.acceptedResponseCount, 0);
+  assert.deepEqual(rejected.missingTargets, ["app"]);
+});

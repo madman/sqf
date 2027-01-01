@@ -6,6 +6,7 @@ import { isValidRunId, publishLocalRun, readAndVerifyLatestRun } from "../local-
 import { buildMarkerCatalog } from "./catalog.js";
 import { discoverFromSubject } from "./discover.js";
 import { formatSuggestJson, formatSuggestMarkdown } from "./format.js";
+import { classifySubjectIdentity, verifyIdentityAgainstBootstrap } from "./identity.js";
 import {
   SUGGEST_CONTEXT_SCHEMA,
   SUGGEST_REPORT_SCHEMA,
@@ -64,7 +65,11 @@ export function runSuggest(options: SuggestOptions): SuggestResult {
     };
   }
 
+  const localIdentity = classifySubjectIdentity(subject.product, options.productId);
+
   // Optional B-EXT-02 bootstrap verification. Never silently fall back to defaults on failure.
+  // Do not compare binding.trust.expectedProduct before verifyAndPrepareBootstrap succeeds;
+  // compare the local declared/hint identity strictly against the verified effective.product.
   let activation: SuggestActivationInfo;
   let bootstrapMarkers;
   if (options.bootstrap !== undefined) {
@@ -90,9 +95,6 @@ export function runSuggest(options: SuggestOptions): SuggestResult {
         return reject("worktree-root-unavailable");
       }
     }
-    if (binding.trust.expectedProduct !== subject.product.id) {
-      return reject("product-mismatch");
-    }
     if (binding.contextDigest !== subject.manifestDigest) {
       return reject("context-mismatch");
     }
@@ -102,11 +104,15 @@ export function runSuggest(options: SuggestOptions): SuggestResult {
       worktreeRoot: gitRoot,
     });
     if (!bootRes.ok) return reject(bootRes.reason, bootRes.detail);
+    const identityRes = verifyIdentityAgainstBootstrap(localIdentity, bootRes.effective.product);
+    if (identityRes.kind !== "verified") {
+      return reject(identityRes.reason, identityRes.kind === "rejected" ? identityRes.detail : undefined);
+    }
     activation = {
       status: "verified",
       verified: true,
-      reason: "bootstrap_verified",
-      product: bootRes.effective.product,
+      reason: identityRes.reason,
+      product: identityRes.verifiedProduct,
       scope: bootRes.activation.scope,
       activationId: bootRes.activation.id,
       packDigest: bootRes.packDigest,

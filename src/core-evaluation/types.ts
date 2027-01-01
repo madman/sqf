@@ -208,8 +208,18 @@ export interface ReplayCoreEvaluationRequest {
   readonly rule: RuleDefinition;
   readonly applicability: CoreApplicabilityInput;
   readonly authorization: CoreAuthorizationInput;
-  /** Optional separate host permission to execute replay (defaults to true). */
-  readonly replayAuthorized?: boolean | undefined;
+  /**
+   * Required trusted-host permission authorizing replay execution for this call.
+   * Only an own primitive boolean `true` permits execution.
+   *
+   * - Own `false`, omitted field, or prototype-inherited `true` -> `replay_not_authorized` (`invocationCount: 0`).
+   * - Own non-boolean value (`undefined`, `null`, strings, numbers, objects, arrays, `new Boolean(true)`) -> `invalid_replay_authorization` (`invocationCount: 0`).
+   *
+   * Breaking change for callers omitting `replayAuthorized`. Separate from
+   * historical evaluation `authorization`; neither substitutes for the other.
+   * Never persisted into reports, snapshots, plans, or their digests.
+   */
+  readonly replayAuthorized: boolean;
   readonly plan: ExpectedWorkPlan;
   readonly assignment: WorkAssignment;
   readonly responses: readonly ObservedWorkResponse[];

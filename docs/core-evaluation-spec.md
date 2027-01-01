@@ -46,9 +46,28 @@ On `63d7e52c...`:
 
 ## 5. Offline Replay (`replayCoreEvaluationReport`)
 
-Pre-invocation verification (`invocationCount: 0` on any failure):
-- Requires non-null `plan`, `assignment`, and array `responses`.
-- Separates replay execution permission (`replayAuthorized`) from historical evaluation authorization (`authorization`). Currently omitted `replayAuthorized` defaults to `true` for compatibility with existing callers; explicit `false` or any non-boolean value refuses before invocation (`invocationCount: 0`). **Pre-publication recommendation**: require explicit `replayAuthorized: true` on the public replay API.
+Pre-invocation verification (`invocationCount: 0`, `report: null` on refusal):
+- **Explicit host replay authorization (B-EXT-07.5.8, breaking change)**: `ReplayCoreEvaluationRequest` requires `readonly replayAuthorized: boolean`. Only an **own** primitive boolean `true` (checked with `Object.hasOwn(request, "replayAuthorized")` and read exactly once) authorizes execution for the current call:
+  - Own `true` -> proceed with all pre-invocation checks.
+  - Own `false`, omitted field, or `true` inherited from a prototype -> `replay_not_authorized` (`invocationCount: 0`, `report: null`).
+  - Own non-boolean value (`undefined`, `null`, `"true"`, `"false"`, `1`, `0`, `{}`, `[]`, `new Boolean(true)`) -> `invalid_replay_authorization` (`invocationCount: 0`, `report: null`).
+  - Historical evaluation `authorization` and per-call host `replayAuthorized` are distinct and neither substitutes for the other.
+  - The host constructs the request from explicitly trusted state and must **never** copy `replayAuthorized` from a package, manifest, profile output, report, or product file.
+  - `replayAuthorized` is never persisted into reports, historical snapshots, plans, or their digests.
+  - **Migration for callers omitting `replayAuthorized`**:
+    ```ts
+    // Before (rejected after B-EXT-07.5.8 with replay_not_authorized):
+    const res = replayCoreEvaluationReport(requestWithoutFlag);
+
+    // After (host supplies its own explicit per-call decision):
+    const hostAllowsReplay = hostPolicy.isReplayPermitted(currentRequestContext);
+    const res = replayCoreEvaluationReport({
+      ...requestWithoutFlag,
+      replayAuthorized: hostAllowsReplay, // primitive boolean (true or false)
+    });
+    ```
+  - **Versioning decision**: `package.json` remains `0.1.0` (`private: true`, unpublished), `CORE_EVALUATION_REPORT_VERSION` remains `1.0.0` (report format and digests are unchanged), and `FACTORY_HOST_CONTRACT_VERSION` remains `1.0.0` as the pre-publication contract hardening recommended prior to first publication. Callers omitting `replayAuthorized` must migrate before upgrading.
+- Requires non-null `plan`, `assignment`, and array `responses` (checked after `replayAuthorized`, preserving `missing_plan`, `missing_assignment`, and `missing_responses` when `replayAuthorized: true`).
 - Validates every entry in `completenessAttestations` (shape, fields, timestamp, digest) and recomputes its canonical digest from actual content **before** invoking the profile, comparing against `expectedCompletenessAttestationsDigest`.
 - Strictly validates `authorization` (boolean `authorized === true`, `revoked !== true`), `applicability`, and optional independent anchor digests (`expectedAuthorizationDigest`, `expectedApplicabilityDigest`, `expectedCompletenessAttestationsDigest`).
 - Verifies recorded `profileSelection` against `expectedPlanDigest` and `profileSnapshot`.

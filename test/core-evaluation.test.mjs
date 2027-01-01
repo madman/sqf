@@ -737,6 +737,7 @@ test("N10: offline replay verifies historical report and refuses tampering befor
     criterion: fx.criterion,
     applicability: { status: "Applicable" },
     authorization: { authorized: true },
+    replayAuthorized: true,
     plan: fx.plan,
     assignment: fx.assignment,
     responses,
@@ -1337,4 +1338,228 @@ test("R02 & R03: completeness attestation verified before invocation; exact dige
   assert.equal(badReport.reason, "replay_report_digest_mismatch");
   assert.equal(badReport.invocationCount, 1);
   assert.equal(fx.getCalls() - before, 1);
+});
+
+test("B-EXT-07.5.8: replayCoreEvaluationReport refuses when own replayAuthorized field is omitted", () => {
+  const fx = makeFixture();
+  const responses = [fx.makeResponse()];
+  const handoff = verifyAndReconcileResponses(fx.assignment, fx.plan, responses);
+  assert.equal(handoff.ok, true);
+  const profileInput = { handoff };
+  const prof = resolveAndInvokeEvaluationProfile(
+    fx.registry,
+    { triple: fx.triple, planDigest: fx.plan.planDigest },
+    profileInput,
+  );
+  assert.equal(prof.ok, true);
+  const report = evaluateCoreCriterion({
+    rule: fx.rule,
+    criterion: fx.criterion,
+    applicability: { status: "Applicable" },
+    authorization: { authorized: true },
+    plan: fx.plan,
+    assignment: fx.assignment,
+    responses,
+    profileSelection: prof.selection,
+    profileSnapshot: fx.registry.snapshot,
+    profileOutput: prof.output,
+  });
+
+  const baseReqWithoutFlag = {
+    rule: fx.rule,
+    criterion: fx.criterion,
+    applicability: { status: "Applicable" },
+    authorization: { authorized: true },
+    plan: fx.plan,
+    assignment: fx.assignment,
+    responses,
+    profileSelection: prof.selection,
+    profileSnapshot: fx.registry.snapshot,
+    implementations: [fx.impl],
+    profileInput,
+    expectedProfileInputDigest: canonicalDigest(profileInput),
+    expectedProfileOutputDigest: canonicalDigest(prof.output),
+    expectedPlanDigest: fx.plan.planDigest,
+    expectedCriterionDigest: computeCoreCriterionDigest(fx.criterion),
+    expectedReportDigest: report.reportDigest,
+  };
+  assert.equal(Object.hasOwn(baseReqWithoutFlag, "replayAuthorized"), false);
+
+  const callsBefore = fx.getCalls();
+  const res = replayCoreEvaluationReport(baseReqWithoutFlag);
+  const actualCalls = fx.getCalls() - callsBefore;
+  assert.equal(res.ok, false, `expected refusal without replayAuthorized, got ok=${res.ok}, invocationCount=${res.invocationCount}, actualCalls=${actualCalls}`);
+  assert.equal(res.reason, "replay_not_authorized");
+  assert.equal(res.invocationCount, 0);
+  assert.equal(res.report, null);
+  assert.equal(actualCalls, 0);
+});
+
+test("B-EXT-07.5.8: table-driven matrix for own primitive boolean replayAuthorized", () => {
+  const fx = makeFixture();
+  const sideEffects = [];
+  const baseImpl = fx.impl;
+  let independentCalls = 0;
+  const wrappedImpl = {
+    ...baseImpl,
+    evaluate(input) {
+      independentCalls += 1;
+      sideEffects.push("evaluate-invoked");
+      return baseImpl.evaluate(input);
+    },
+  };
+  const responses = [fx.makeResponse()];
+  const handoff = verifyAndReconcileResponses(fx.assignment, fx.plan, responses);
+  assert.equal(handoff.ok, true);
+  const profileInput = { handoff };
+  const prof = resolveAndInvokeEvaluationProfile(
+    fx.registry,
+    { triple: fx.triple, planDigest: fx.plan.planDigest },
+    profileInput,
+  );
+  assert.equal(prof.ok, true);
+  const report = evaluateCoreCriterion({
+    rule: fx.rule,
+    criterion: fx.criterion,
+    applicability: { status: "Applicable" },
+    authorization: { authorized: true },
+    plan: fx.plan,
+    assignment: fx.assignment,
+    responses,
+    profileSelection: prof.selection,
+    profileSnapshot: fx.registry.snapshot,
+    profileOutput: prof.output,
+  });
+
+  const makeBaseReq = () => ({
+    rule: fx.rule,
+    criterion: fx.criterion,
+    applicability: { status: "Applicable" },
+    authorization: { authorized: true },
+    plan: fx.plan,
+    assignment: fx.assignment,
+    responses,
+    profileSelection: prof.selection,
+    profileSnapshot: fx.registry.snapshot,
+    implementations: [wrappedImpl],
+    profileInput,
+    expectedProfileInputDigest: canonicalDigest(profileInput),
+    expectedProfileOutputDigest: canonicalDigest(prof.output),
+    expectedPlanDigest: fx.plan.planDigest,
+    expectedCriterionDigest: computeCoreCriterionDigest(fx.criterion),
+    expectedAuthorizationDigest: canonicalDigest({ authorized: true, revoked: false, reason: null }),
+    expectedApplicabilityDigest: canonicalDigest({ status: "Applicable", reason: null }),
+    expectedReportDigest: report.reportDigest,
+  });
+
+  const cases = [
+    { name: "own true", build: () => ({ ...makeBaseReq(), replayAuthorized: true }), ok: true, reason: null, calls: 1 },
+    { name: "own false", build: () => ({ ...makeBaseReq(), replayAuthorized: false }), ok: false, reason: "replay_not_authorized", calls: 0 },
+    { name: "omitted", build: () => makeBaseReq(), ok: false, reason: "replay_not_authorized", calls: 0 },
+    {
+      name: "inherited true from prototype",
+      build: () => Object.assign(Object.create({ replayAuthorized: true }), makeBaseReq()),
+      ok: false,
+      reason: "replay_not_authorized",
+      calls: 0,
+    },
+    { name: "own undefined", build: () => ({ ...makeBaseReq(), replayAuthorized: undefined }), ok: false, reason: "invalid_replay_authorization", calls: 0 },
+    { name: "own null", build: () => ({ ...makeBaseReq(), replayAuthorized: null }), ok: false, reason: "invalid_replay_authorization", calls: 0 },
+    { name: 'string "true"', build: () => ({ ...makeBaseReq(), replayAuthorized: "true" }), ok: false, reason: "invalid_replay_authorization", calls: 0 },
+    { name: 'string "false"', build: () => ({ ...makeBaseReq(), replayAuthorized: "false" }), ok: false, reason: "invalid_replay_authorization", calls: 0 },
+    { name: "number 1", build: () => ({ ...makeBaseReq(), replayAuthorized: 1 }), ok: false, reason: "invalid_replay_authorization", calls: 0 },
+    { name: "number 0", build: () => ({ ...makeBaseReq(), replayAuthorized: 0 }), ok: false, reason: "invalid_replay_authorization", calls: 0 },
+    { name: "object {}", build: () => ({ ...makeBaseReq(), replayAuthorized: {} }), ok: false, reason: "invalid_replay_authorization", calls: 0 },
+    { name: "array []", build: () => ({ ...makeBaseReq(), replayAuthorized: [] }), ok: false, reason: "invalid_replay_authorization", calls: 0 },
+    // eslint-disable-next-line no-new-wrappers
+    { name: "new Boolean(true)", build: () => ({ ...makeBaseReq(), replayAuthorized: new Boolean(true) }), ok: false, reason: "invalid_replay_authorization", calls: 0 },
+  ];
+
+  for (const tc of cases) {
+    const req = tc.build();
+    const beforeCalls = independentCalls;
+    const beforeFx = sideEffects.length;
+    const res = replayCoreEvaluationReport(req);
+    const actualCalls = independentCalls - beforeCalls;
+    const actualEffects = sideEffects.length - beforeFx;
+    assert.equal(res.ok, tc.ok, `${tc.name}: unexpected ok=${res.ok}`);
+    assert.equal(res.invocationCount, tc.calls, `${tc.name}: unexpected invocationCount=${res.invocationCount}`);
+    assert.equal(actualCalls, tc.calls, `${tc.name}: unexpected actualCalls=${actualCalls}`);
+    assert.equal(actualEffects, tc.calls, `${tc.name}: unexpected side effects=${actualEffects}`);
+    if (tc.ok) {
+      assert.equal(res.reportDigest, report.reportDigest, `${tc.name}: reportDigest mismatch`);
+    } else {
+      assert.equal(res.reason, tc.reason, `${tc.name}: unexpected reason=${res.reason}`);
+      assert.equal(res.report, null, `${tc.name}: expected report=null`);
+      assert.equal(typeof res.detail, "string");
+      assert.ok(res.detail.length > 0);
+    }
+  }
+
+  // Single-read getter protection (no TOCTOU double-read)
+  let getterReads = 0;
+  const getterReq = makeBaseReq();
+  Object.defineProperty(getterReq, "replayAuthorized", {
+    enumerable: true,
+    get() {
+      getterReads += 1;
+      return getterReads === 1 ? false : true;
+    },
+  });
+  const beforeGetter = independentCalls;
+  const getterRes = replayCoreEvaluationReport(getterReq);
+  assert.equal(getterRes.ok, false);
+  assert.equal(getterRes.reason, "replay_not_authorized");
+  assert.equal(getterRes.invocationCount, 0);
+  assert.equal(getterRes.report, null);
+  assert.equal(independentCalls - beforeGetter, 0);
+  assert.equal(getterReads, 1);
+
+  // Trust boundary: package claims replayAuthorized=true, host adapter does NOT grant permission
+  const untrustedPackage = { replayAuthorized: true, manifest: "example" };
+  function hostReplayAdapter(pkg, hostPolicyAllowsReplay) {
+    return replayCoreEvaluationReport({
+      ...makeBaseReq(),
+      // Intentionally sourced strictly from host policy, never from `pkg`.
+      replayAuthorized: hostPolicyAllowsReplay,
+      profileInput,
+    });
+  }
+  const beforeHost = independentCalls;
+  const hostDenied = hostReplayAdapter(untrustedPackage, false);
+  assert.equal(hostDenied.ok, false);
+  assert.equal(hostDenied.reason, "replay_not_authorized");
+  assert.equal(hostDenied.invocationCount, 0);
+  assert.equal(hostDenied.report, null);
+  assert.equal(independentCalls - beforeHost, 0);
+
+  // Explicit true never masks revoked historical auth, input digest mismatch, or report mismatch
+  const validReq = { ...makeBaseReq(), replayAuthorized: true };
+  const rev = replayCoreEvaluationReport({
+    ...validReq,
+    authorization: { authorized: false, revoked: true },
+  });
+  assert.equal(rev.ok, false);
+  assert.equal(rev.reason, "authorization_revoked");
+  assert.equal(rev.invocationCount, 0);
+
+  const badIn = replayCoreEvaluationReport({
+    ...validReq,
+    expectedProfileInputDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  });
+  assert.equal(badIn.ok, false);
+  assert.equal(badIn.reason, "replay_input_digest_mismatch");
+  assert.equal(badIn.invocationCount, 0);
+
+  const badOutRep = replayCoreEvaluationReport({
+    ...validReq,
+    expectedReportDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  });
+  assert.equal(badOutRep.ok, false);
+  assert.equal(badOutRep.reason, "replay_report_digest_mismatch");
+  assert.equal(badOutRep.invocationCount, 1);
+
+  // replayAuthorized is never leaked into persisted report or reportDigest
+  assert.equal(Object.hasOwn(report, "replayAuthorized"), false);
+  assert.equal(Object.hasOwn(report.bindings, "replayAuthorized"), false);
 });

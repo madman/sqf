@@ -945,6 +945,13 @@ export function evaluateCoreCriterion(
 /**
  * Pure offline replay of a Core evaluation report (N10).
  *
+ * Requires the trusted host to explicitly supply an own primitive boolean
+ * `replayAuthorized: true` on `request` for this call. Checked via
+ * `Object.hasOwn` with a single property read before any plan/profile
+ * inspection or implementation invocation (`invocationCount: 0`, `report: null`
+ * on refusal). Separate from historical `authorization`; neither substitutes
+ * for the other.
+ *
  * Verifies recorded profile selection, snapshot, plan, assignment, responses,
  * input digest, and static host implementation BEFORE invoking the profile
  * (`invocationCount: 0` on any pre-invocation mismatch).
@@ -954,6 +961,42 @@ export function evaluateCoreCriterion(
 export function replayCoreEvaluationReport(
   request: ReplayCoreEvaluationRequest,
 ): ReplayCoreEvaluationResult {
+  // B-EXT-07.5.8: Require own primitive boolean `replayAuthorized: true` from the
+  // trusted host for this call before any plan/profile inspection or invocation.
+  // Read the own property exactly once to avoid getter TOCTOU.
+  if (
+    request === null ||
+    typeof request !== "object" ||
+    !Object.hasOwn(request, "replayAuthorized")
+  ) {
+    return {
+      ok: false,
+      reason: "replay_not_authorized",
+      detail: "host must provide own property replayAuthorized: true to execute replay",
+      invocationCount: 0,
+      report: null,
+    };
+  }
+  const replayAuthorized: unknown = request.replayAuthorized;
+  if (typeof replayAuthorized !== "boolean") {
+    return {
+      ok: false,
+      reason: "invalid_replay_authorization",
+      detail: "own replayAuthorized property must be a primitive boolean (true or false)",
+      invocationCount: 0,
+      report: null,
+    };
+  }
+  if (replayAuthorized !== true) {
+    return {
+      ok: false,
+      reason: "replay_not_authorized",
+      detail: "host did not authorize replay execution (replayAuthorized is false)",
+      invocationCount: 0,
+      report: null,
+    };
+  }
+
   if (
     request.plan === null ||
     request.plan === undefined ||
@@ -985,26 +1028,6 @@ export function replayCoreEvaluationReport(
       ok: false,
       reason: "missing_responses",
       detail: "responses array is required for offline replay",
-      invocationCount: 0,
-      report: null,
-    };
-  }
-
-  // F04: Separate permission to execute replay from historical evaluation authorization.
-  if (request.replayAuthorized !== undefined && typeof request.replayAuthorized !== "boolean") {
-    return {
-      ok: false,
-      reason: "invalid_replay_authorization",
-      detail: "replayAuthorized must be a boolean when provided",
-      invocationCount: 0,
-      report: null,
-    };
-  }
-  if (request.replayAuthorized === false) {
-    return {
-      ok: false,
-      reason: "replay_not_authorized",
-      detail: "host did not authorize replay execution",
       invocationCount: 0,
       report: null,
     };

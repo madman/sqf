@@ -42,7 +42,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { canonicalizeSdkJsonBytes, computeSdkDigest } from "../dist/ext-sdk/index.js";
 import { readRegularFileStable } from "../dist/local-subject/file-read.js";
-import { BUILTIN_DESCRIPTIVE_MARKERS } from "../dist/suggest/catalog.js";
+import { buildMarkerCatalog, BUILTIN_DESCRIPTIVE_MARKERS } from "../dist/suggest/catalog.js";
 import { loadVerifiedPackage } from "../dist/suggest/pack-loader.js";
 import { BUNDLED_STDLIB_SOURCE_ID, loadSourceIndex } from "../dist/suggest/sources.js";
 
@@ -220,6 +220,8 @@ function validateAndVerifyCandidateLibrary(stageDir) {
   if (!idxRes.ok) {
     throw new Error(`candidate_index_invalid: ${idxRes.reason}: ${idxRes.detail}`);
   }
+  const activeTypes = new Set();
+  const activeReplacements = new Set();
   for (const pkg of idxRes.index.packages) {
     const pkgDir = join(stageDir, ...pkg.location.split("/"));
     const pkgRes = loadVerifiedPackage(pkgDir, {
@@ -232,6 +234,41 @@ function validateAndVerifyCandidateLibrary(stageDir) {
     });
     if (!pkgRes.ok) {
       throw new Error(`candidate_package_invalid: ${pkg.path}@${pkg.packageRevision}: ${pkgRes.reason}: ${pkgRes.detail}`);
+    }
+    if (!pkg.autoSelect) continue;
+
+    // Every selectable package must work on its own. Do not apply the
+    // per-subject catalog size limit to the entire standard library.
+    const externalPackages = pkgRes.capabilities.map(({ canonicalRef, rule }) => {
+      const rep = pkg.replaces.find(r => r.capabilityRef === canonicalRef);
+      if (activeTypes.has(rule.type)) {
+        throw new Error(`catalog_duplicate_type: ${rule.type}`);
+      }
+      activeTypes.add(rule.type);
+      if (rep) {
+        const key = `${rep.builtinType}@${rep.builtinRevision}`;
+        if (activeReplacements.has(key)) {
+          throw new Error(`catalog_replacement_conflict: ${key}`);
+        }
+        activeReplacements.add(key);
+      }
+      return {
+        rule,
+        sourceRef: {
+          packagePath: pkgRes.path,
+          packageRevision: pkgRes.packageRevision,
+          capabilityRef: canonicalRef,
+          manifestDigest: pkgRes.manifestDigest,
+          sourceId: idxRes.index.sourceId,
+          executionAvailable: pkgRes.executionAvailable,
+          ...pkgRes.authority,
+        },
+        ...(rep ? { replacesBuiltin: { type: rep.builtinType, revision: rep.builtinRevision } } : {}),
+      };
+    });
+    const catalog = buildMarkerCatalog({ includeBuiltin: true, externalPackages });
+    if (!catalog.ok) {
+      throw new Error(`candidate_catalog_invalid: ${catalog.reason}: ${catalog.detail ?? pkg.path}`);
     }
   }
   return idxRes.index;

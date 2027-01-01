@@ -440,3 +440,33 @@ test("R05 CLI repro failure keeps packs/stdlib intact and sqf suggest still repo
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("R02 reject builtin shadowing before publication and accept an explicit replacement", () => {
+  const { tmp, stdlib } = makeWorkspace();
+  try {
+    const before = snapshotTree(stdlib);
+    const packDir = join(tmp, "node-pack");
+    const pkg = makeExternalPack(packDir, {
+      path: "org.example/node", packageRevision: "0.1.0", author: "example-author",
+      platforms: ["linux/amd64"],
+      capabilities: [{
+        localId: "package-json", revision: "0.1.0",
+        marker: { type: "org.example/package-json", revision: "0.1.0", filename: "package.json", label: "Node" },
+      }],
+      materials: [],
+    });
+    const input = { packDir, expectedDigest: pkg.manifestDigest, stdlibRoot: stdlib };
+    assert.throws(() => importStdlibPack(input), /catalog_unauthorized_replacement/);
+    assert.deepEqual(snapshotTree(stdlib), before);
+    const result = importStdlibPack({
+      ...input,
+      replaces: [{
+        capabilityRef: "org.example/node/package-json@0.1.0",
+        builtinType: "sqf.builtin/node-marker", builtinRevision: "1.0.0",
+      }],
+    });
+    assert.equal(result.manifestDigest, pkg.manifestDigest);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

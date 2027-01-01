@@ -385,6 +385,67 @@ test("ID-06: renamed directory with unchanged content does not transfer policy a
   }
 });
 
+test("ID-06b: matching directory hint cannot bind another worktree", () => {
+  withTempRepo("sha256", { a: "a" }, (source) => {
+    const binding = makeBinding(captureLocalSubject({ startDir: source }).subject);
+    withTempRepo("sha256", { a: "a" }, (other, base) => {
+      const prior = runSuggest({ startDir: other, runId: "id06b-prior" });
+      assert.equal(prior.ok, true);
+      const renamed = join(base, "alpha");
+      const before = runSuggest({ startDir: other, runId: "id06b-before", bootstrap: binding });
+      assert.equal(before.ok, false);
+      renameSync(other, renamed);
+      assert.equal(captureLocalSubject({ startDir: renamed }).subject.manifestDigest, binding.contextDigest);
+      const pinned = runSuggest({
+        startDir: renamed,
+        runId: "id06b-pinned",
+        bootstrap: { ...binding, worktreeRoot: source },
+      });
+      assert.equal(pinned.ok, false);
+      assert.match(pinned.detail, /worktree-root-mismatch/);
+      const after = runSuggest({ startDir: renamed, runId: "id06b-after", bootstrap: binding });
+      assert.equal(after.ok, false);
+      assert.equal(after.activation?.status, "rejected");
+      assert.equal(after.activation?.verified, false);
+      assert.equal(after.activation?.reason, "unbound-hint-identity");
+      assert.equal(existsSync(join(renamed, ".sqf/runs/id06b-after")), false);
+      assert.equal(readAndVerifyLatestRun(renamed).pointer.runId, "id06b-prior");
+    }, { dirName: "beta" });
+  }, { dirName: "alpha" });
+});
+
+test("ID-06c: matching go.mod hint cannot bind another worktree without verified worktreeRoot", () => {
+  withTempRepo("sha256", { "go.mod": "module alpha-mod\n" }, (source) => {
+    const snap = captureLocalSubject({ startDir: source });
+    assert.equal(snap.ok, true);
+    assert.equal(snap.subject.product.id, "alpha-mod");
+    assert.equal(snap.subject.product.source, "go-mod");
+    const binding = makeBinding(snap.subject, {
+      product: "alpha-mod",
+      activationId: "act-alpha-gomod",
+    });
+    withTempRepo("sha256", { "go.mod": "module alpha-mod\n" }, (other) => {
+      const prior = runSuggest({ startDir: other, runId: "id06c-prior" });
+      assert.equal(prior.ok, true);
+      assert.equal(captureLocalSubject({ startDir: other }).subject.manifestDigest, binding.contextDigest);
+      const pinned = runSuggest({
+        startDir: other,
+        runId: "id06c-pinned",
+        bootstrap: { ...binding, worktreeRoot: source },
+      });
+      assert.equal(pinned.ok, false);
+      assert.match(pinned.detail, /worktree-root-mismatch/);
+      const unbound = runSuggest({ startDir: other, runId: "id06c-unbound", bootstrap: binding });
+      assert.equal(unbound.ok, false);
+      assert.equal(unbound.activation?.status, "rejected");
+      assert.equal(unbound.activation?.verified, false);
+      assert.equal(unbound.activation?.reason, "unbound-hint-identity");
+      assert.equal(existsSync(join(other, ".sqf/runs/id06c-unbound")), false);
+      assert.equal(readAndVerifyLatestRun(other).pointer.runId, "id06c-prior");
+    });
+  });
+});
+
 test("ID-07: changing go.mod module A to B with old contextDigest rejects stale context", () => {
   withTempRepo("sha256", { "go.mod": "module example.invalid/mod-a\n" }, (root) => {
     const snapA = captureLocalSubject({ startDir: root });
@@ -517,6 +578,27 @@ test("ID-09: unstable go.mod during read, symlink, and size limit do not elevate
     assert.equal(res.report.activation.status, "unconfirmed");
     assert.equal(res.report.execution, "limited");
   });
+  // Size limit exceeded with valid bootstrap and explicit productId:
+  // activation verification reflects the factory binding + canonical root + manifestDigest
+  // and is independent from discovery completeness (complete=false, execution=limited).
+  withTempRepo("sha256", { "go.mod": `module example.invalid/big\n// ${"x".repeat(200)}\n` }, (root) => {
+    const snap = captureLocalSubject({ startDir: root, productId: "alpha", maxFileBytes: 64 });
+    assert.equal(snap.ok, true);
+    const binding = makeBinding(snap.subject, { product: "alpha" });
+    const res = runSuggest({
+      startDir: root,
+      productId: "alpha",
+      maxFileBytes: 64,
+      runId: "id09-limit-verified",
+      bootstrap: { ...binding, worktreeRoot: realpathSync(root) },
+    });
+    assert.equal(res.ok, true, res.ok ? "" : `${res.reason}: ${res.detail}`);
+    assert.equal(res.report.subject.complete, false);
+    assert.equal(res.report.execution, "limited");
+    assert.equal(res.report.activation.status, "verified");
+    assert.equal(res.report.activation.verified, true);
+    assert.equal(res.report.decision, null);
+  });
 });
 
 test("ID-10: historical sqf-local-subject/1 and replay work for Git SHA-1 and SHA-256", () => {
@@ -634,6 +716,33 @@ test("ID-unit: neutral identity classifier separates hint, declared, and verifie
       verifiedProduct: null,
       reason: "product-mismatch",
       detail: "beta !== alpha",
+    },
+  );
+  assert.deepEqual(
+    verifyIdentityAgainstBootstrap(
+      { kind: "hint", id: "alpha", source: "directory-name" },
+      "alpha",
+      false,
+    ),
+    {
+      kind: "rejected",
+      local: { kind: "hint", id: "alpha", source: "directory-name" },
+      verifiedProduct: null,
+      reason: "unbound-hint-identity",
+      detail: "hint source 'directory-name' cannot bind product 'alpha' without verified worktreeRoot binding",
+    },
+  );
+  assert.deepEqual(
+    verifyIdentityAgainstBootstrap(
+      { kind: "hint", id: "alpha", source: "go-mod" },
+      "alpha",
+      true,
+    ),
+    {
+      kind: "verified",
+      local: { kind: "hint", id: "alpha", source: "go-mod" },
+      verifiedProduct: "alpha",
+      reason: "bootstrap_verified",
     },
   );
 });

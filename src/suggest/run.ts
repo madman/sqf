@@ -86,9 +86,10 @@ export function runSuggest(options: SuggestOptions): SuggestResult {
     });
     // The factory supplies authority. The current capture supplies the worktree.
     const binding = options.bootstrap;
-    if (binding.worktreeRoot !== undefined) {
+    const hasBoundWorktreeRoot = binding.worktreeRoot !== undefined;
+    if (hasBoundWorktreeRoot) {
       try {
-        if (realpathSync(binding.worktreeRoot) !== realpathSync(gitRoot)) {
+        if (realpathSync(binding.worktreeRoot!) !== realpathSync(gitRoot)) {
           return reject("worktree-root-mismatch");
         }
       } catch {
@@ -104,7 +105,11 @@ export function runSuggest(options: SuggestOptions): SuggestResult {
       worktreeRoot: gitRoot,
     });
     if (!bootRes.ok) return reject(bootRes.reason, bootRes.detail);
-    const identityRes = verifyIdentityAgainstBootstrap(localIdentity, bootRes.effective.product);
+    const identityRes = verifyIdentityAgainstBootstrap(
+      localIdentity,
+      bootRes.effective.product,
+      hasBoundWorktreeRoot,
+    );
     if (identityRes.kind !== "verified") {
       return reject(identityRes.reason, identityRes.kind === "rejected" ? identityRes.detail : undefined);
     }

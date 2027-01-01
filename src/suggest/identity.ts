@@ -67,6 +67,7 @@ export function classifySubjectIdentity(
 export function verifyIdentityAgainstBootstrap(
   local: SubjectIdentityState,
   verifiedProduct: string,
+  hasBoundWorktreeRoot = false,
 ): ProductIdentityResolution {
   if (typeof verifiedProduct !== "string" || verifiedProduct.length === 0) {
     return {
@@ -83,6 +84,15 @@ export function verifyIdentityAgainstBootstrap(
       verifiedProduct: null,
       reason: "product-mismatch",
       detail: `${local.id} !== ${verifiedProduct}`,
+    };
+  }
+  if (local.kind === "hint" && !hasBoundWorktreeRoot) {
+    return {
+      kind: "rejected",
+      local,
+      verifiedProduct: null,
+      reason: "unbound-hint-identity",
+      detail: `hint source '${local.source}' cannot bind product '${verifiedProduct}' without verified worktreeRoot binding`,
     };
   }
   return {

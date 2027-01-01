@@ -123,6 +123,42 @@ export type {
   VersionedIdentityRef,
 } from "../evaluation-profile/index.js";
 
+export {
+  COMPLETENESS_ATTESTATION_SCHEMA,
+  computeCompletenessAttestationDigest,
+  computeCoreCriterionDigest,
+  computeCoreReportDigest,
+  CORE_CRITERION_SCHEMA,
+  CORE_CRITERION_VERSION,
+  CORE_EVALUATION_REPORT_SCHEMA,
+  CORE_EVALUATION_REPORT_VERSION,
+  createCompletenessAttestation,
+  evaluateCoreCriterion,
+  findForbiddenAuthorityFields,
+  OPERATOR_ALL_EXPECTED_TARGETS_OBSERVED,
+  replayCoreEvaluationReport,
+  verifyCompletenessAttestation,
+} from "../core-evaluation/index.js";
+
+export type {
+  ApplicabilityStatus,
+  CompletenessAttestation,
+  CoreApplicabilityInput,
+  CoreAuthorizationInput,
+  CoreCompletenessProofRef,
+  CoreContradictionEntry,
+  CoreCriterionParameters,
+  CoreCriterionSpec,
+  CoreEvaluationBindings,
+  CoreEvaluationOutcome,
+  CoreEvaluationReport,
+  CoreEvaluationState,
+  CoreEvidenceRef,
+  EvaluateCoreCriterionInput,
+  ReplayCoreEvaluationRequest,
+  ReplayCoreEvaluationResult,
+} from "../core-evaluation/index.js";
+
 export interface ReplayRecordedEvaluationProfileRequest<TInput = unknown> {
   readonly selection: unknown;
   readonly expectedPlanDigest: string;

@@ -11,6 +11,10 @@
     "./ext-sdk": {
       "types": "./dist/ext-sdk/index.d.ts",
       "import": "./dist/ext-sdk/index.js"
+    },
+    "./factory-host": {
+      "types": "./dist/factory-host/index.d.ts",
+      "import": "./dist/factory-host/index.js"
     }
   },
   "files": [

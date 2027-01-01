@@ -72,7 +72,7 @@ export function isSqfPath(relPath: string): boolean {
   return relPath === ".sqf" || relPath.startsWith(".sqf/");
 }
 
-function isSensitiveExcluded(relPath: string): boolean {
+export function isSensitiveExcluded(relPath: string): boolean {
   const parts = relPath.split("/");
   if (parts.includes(".git")) return true;
   const name = parts[parts.length - 1] ?? "";
@@ -303,6 +303,7 @@ export function discoverFromSubject(params: {
         locator: obs.locator,
         source: obs.source,
         origin: catEntry.origin,
+        ...(catEntry.externalPackage !== undefined ? { externalPackage: catEntry.externalPackage } : {}),
       }),
     );
   }

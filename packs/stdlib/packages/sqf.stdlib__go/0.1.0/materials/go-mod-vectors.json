@@ -1,0 +1,100 @@
+{
+  "schema": "sqf-q03-go-mod-vectors/1",
+  "status": "design-reference-only",
+  "note": "Reference vectors for future Q03 go.mod byte-interpreter boundary. SQF owns path, symlink, regular-file, size-limit, stability, and SHA-256 verification before passing bytes.",
+  "vectors": [
+    {
+      "id": "valid-module",
+      "description": "Valid go.mod with simple module directive",
+      "maxBytes": 65536,
+      "hostCondition": "regular-file-stable",
+      "inputUtf8": "module example.com/app\n\ngo 1.24\n",
+      "stoppedBySqfBeforeInterpreter": false,
+      "expected": {
+        "present": true,
+        "path": "go.mod",
+        "readable": true,
+        "module": "example.com/app",
+        "sha256Required": true
+      }
+    },
+    {
+      "id": "missing-file",
+      "description": "go.mod does not exist (ENOENT)",
+      "maxBytes": 65536,
+      "hostCondition": "ENOENT",
+      "inputBase64": null,
+      "stoppedBySqfBeforeInterpreter": true,
+      "expected": {
+        "present": false,
+        "path": "go.mod",
+        "readable": false,
+        "module": null,
+        "sha256": null
+      }
+    },
+    {
+      "id": "invalid-utf8",
+      "description": "Regular file contains invalid UTF-8 byte sequence",
+      "maxBytes": 65536,
+      "hostCondition": "regular-file-stable",
+      "inputHex": "6d6f64756c6520fffe0a",
+      "stoppedBySqfBeforeInterpreter": false,
+      "expected": {
+        "present": true,
+        "path": "go.mod",
+        "readable": true,
+        "module": null,
+        "sha256Required": true
+      }
+    },
+    {
+      "id": "size-limit-exceeded",
+      "description": "go.mod byte size exceeds maxBytes",
+      "maxBytes": 16,
+      "hostCondition": "size_limit_exceeded",
+      "inputUtf8": "module example.com/exceeds-limit\n",
+      "stoppedBySqfBeforeInterpreter": true,
+      "expected": {
+        "present": true,
+        "path": "go.mod",
+        "readable": false,
+        "module": null,
+        "sha256": null,
+        "reason": "size_limit_exceeded"
+      }
+    },
+    {
+      "id": "symlink",
+      "description": "go.mod is a symbolic link (O_NOFOLLOW / lstatSync)",
+      "maxBytes": 65536,
+      "hostCondition": "symlink_not_followed",
+      "inputBase64": null,
+      "stoppedBySqfBeforeInterpreter": true,
+      "expected": {
+        "present": true,
+        "path": "go.mod",
+        "readable": false,
+        "module": null,
+        "sha256": null,
+        "reason": "symlink_not_followed"
+      }
+    },
+    {
+      "id": "changed-during-read",
+      "description": "File identity or metadata (dev/ino/size/mode/mtimeNs/ctimeNs) changed between lstat and fstat",
+      "maxBytes": 65536,
+      "hostCondition": "changed_during_read",
+      "inputBase64": null,
+      "stoppedBySqfBeforeInterpreter": true,
+      "expected": {
+        "present": true,
+        "path": "go.mod",
+        "readable": false,
+        "module": null,
+        "sha256": null,
+        "reason": "changed_during_read"
+      }
+    }
+  ]
+}

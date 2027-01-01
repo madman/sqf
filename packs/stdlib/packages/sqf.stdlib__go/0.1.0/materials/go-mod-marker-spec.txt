@@ -1,0 +1,34 @@
+SQF Discovery Marker Specification (Draft - Q03.1 Pilot)
+=======================================================
+
+Package path:        sqf.stdlib/go
+Package revision:    0.1.0
+Contract:            1.0.0
+Runtime mode:        declarative-only
+Capability localId:  go-mod
+Capability kind:     discovery-marker
+Capability revision: 0.1.0
+
+Marker Rule (marker/1)
+----------------------
+schema:   marker/1
+type:     sqf.stdlib/go-mod
+revision: 0.1.0
+filename: go.mod
+label:    Go
+operator: regular-file-name
+
+Matching Semantics (Host-Owned)
+-------------------------------
+- Match exact case-sensitive basename equality against "go.mod".
+- Match regular files only (directories, symlinks, FIFOs, sockets excluded).
+- Nested modules (e.g. services/api/go.mod) produce distinct component observations
+  keyed by POSIX dirname ("services/api") with locator "services/api/go.mod".
+- Excluded locations (.sqf/, .git/) are never emitted as observations.
+
+Authority Boundary
+------------------
+This declaration is descriptive metadata only.
+Acceptance of structure confers NO trust, NO execution rights, NO policy
+activation, NO lock modification, and NO normative outcome (Pass/Fail).
+It does NOT replace or reuse the identity of sqf.builtin/go-marker.

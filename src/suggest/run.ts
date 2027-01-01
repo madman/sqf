@@ -3,10 +3,11 @@ import { randomBytes } from "node:crypto";
 import { verifyAndPrepareBootstrap } from "../ext/bootstrap.js";
 import { captureLocalSubject } from "../local-subject/snapshot.js";
 import { isValidRunId, publishLocalRun, readAndVerifyLatestRun } from "../local-subject/publish.js";
-import { buildMarkerCatalog } from "./catalog.js";
+import { buildMarkerCatalog, type ExternalPackageCatalogInput } from "./catalog.js";
 import { discoverFromSubject } from "./discover.js";
 import { formatSuggestJson, formatSuggestMarkdown } from "./format.js";
 import { classifySubjectIdentity, verifyIdentityAgainstBootstrap } from "./identity.js";
+import { selectAndLoadPackagesForSubject } from "./select.js";
 import {
   SUGGEST_CONTEXT_SCHEMA,
   SUGGEST_REPORT_SCHEMA,
@@ -15,6 +16,7 @@ import {
   type SuggestOptions,
   type SuggestReport,
   type SuggestResult,
+  type SuggestSelectionRecord,
 } from "./types.js";
 
 const utf8Encoder = new TextEncoder();
@@ -137,12 +139,49 @@ export function runSuggest(options: SuggestOptions): SuggestResult {
     };
   }
 
+  // Automatic discovery-marker selection across bundled stdlib and enabled user sources.
+  // Never invoked when factory bootstrap or explicit caller-managed catalogs are provided.
+  const hasExplicitCatalog =
+    options.bootstrap !== undefined ||
+    options.includeBuiltinMarkers === false ||
+    (options.trustedMarkers !== undefined && options.trustedMarkers.length > 0) ||
+    (options.trustedMarkerBytes !== undefined && options.trustedMarkerBytes.length > 0);
+  const useAutoSources = !hasExplicitCatalog && options.disableAutoSources !== true;
+
+  let externalPackages: readonly ExternalPackageCatalogInput[] | undefined;
+  let selection: SuggestSelectionRecord | undefined;
+  if (useAutoSources) {
+    const selected = selectAndLoadPackagesForSubject({
+      subject,
+      ...(options.bundledStdlibIndexPath !== undefined
+        ? { bundledStdlibIndexPath: options.bundledStdlibIndexPath }
+        : {}),
+      ...(options.userSourcesConfigPath !== undefined
+        ? { userSourcesConfigPath: options.userSourcesConfigPath }
+        : {}),
+    });
+    if (!selected.ok) {
+      return {
+        ok: false,
+        reason: selected.reason,
+        detail: selected.detail,
+      };
+    }
+    externalPackages = selected.catalogInputs;
+    selection = {
+      mode: "auto",
+      checkedSources: selected.checkedSources,
+      selectedPackages: selected.selectedPackages,
+    };
+  }
+
   // Build validated marker/1 catalog.
   const catalogRes = buildMarkerCatalog({
     includeBuiltin: options.includeBuiltinMarkers ?? true,
     ...(options.trustedMarkers !== undefined ? { trustedMarkers: options.trustedMarkers } : {}),
     ...(options.trustedMarkerBytes !== undefined ? { trustedMarkerBytes: options.trustedMarkerBytes } : {}),
     ...(bootstrapMarkers !== undefined ? { bootstrapMarkers } : {}),
+    ...(externalPackages !== undefined && externalPackages.length > 0 ? { externalPackages } : {}),
   });
   if (!catalogRes.ok) {
     return {
@@ -164,6 +203,14 @@ export function runSuggest(options: SuggestOptions): SuggestResult {
       activationVerified: activation.verified,
       catalogOrigin: catalogRes.origin,
       ...(activation.lockDigest !== undefined ? { lockDigest: activation.lockDigest } : {}),
+      ...(selection !== undefined && selection.selectedPackages.length > 0
+        ? {
+            selectionMode: selection.mode,
+            selectedPackagesDigest: selection.selectedPackages
+              .map((p) => `${p.path}@${p.packageRevision}:${p.manifestDigest}:${p.selectedSourceId}`)
+              .join(","),
+          }
+        : {}),
     },
   });
 
@@ -218,6 +265,7 @@ export function runSuggest(options: SuggestOptions): SuggestResult {
       digest: catalogRes.digest,
       rules: catalogRes.pins,
     },
+    ...(selection !== undefined ? { selection } : {}),
     inputsDigest: discovery.inputsDigest,
     observedAt,
     observations: discovery.observations,

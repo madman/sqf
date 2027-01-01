@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { readBoundedFileNoFollow } from "../collect-ci/storage.js";
-import { computeManifestDigest } from "../local-subject/snapshot.js";
+import { computeManifestDigest } from "../local-subject/inventory.js";
 import type { LocalSubject } from "../local-subject/types.js";
 import { sha256Hex } from "../replay-ci/checks.js";
 import {

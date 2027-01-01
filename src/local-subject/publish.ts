@@ -10,7 +10,7 @@ import {
   writeFileExclusiveAtomic,
 } from "../collect-ci/storage.js";
 import { parseStrictJson } from "../json/parse.js";
-import { computeManifestDigest } from "./snapshot.js";
+import { computeManifestDigest } from "./inventory.js";
 import { sha256Hex } from "../replay-ci/checks.js";
 import {
   LOCAL_SUBJECT_SCHEMA,

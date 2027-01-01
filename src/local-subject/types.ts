@@ -1,98 +1,32 @@
+import type { GoModInfo } from "../standard-library/go/module.js";
+import type { CaptureResult, Inventory, InventoryOptions } from "./inventory-types.js";
+
+export type { GoModInfo };
+export type {
+  GitObjectFormat, HeadState, FileChangeState, ManifestEntryKind, OmissionReason,
+  ManifestEntry, OmittedEntry, ExcludedEntry,
+} from "./inventory-types.js";
+
 export const LOCAL_SUBJECT_SCHEMA = "sqf-local-subject/1" as const;
 export const LOCAL_RUN_COMPLETE_SCHEMA = "sqf-local-run-complete/1" as const;
 export const LOCAL_LATEST_SCHEMA = "sqf-local-latest/1" as const;
-
-export type GitObjectFormat = "sha1" | "sha256";
-export type HeadState = "commit" | "unborn";
-
-export type FileChangeState =
-  | "tracked"
-  | "staged"
-  | "unstaged"
-  | "deleted"
-  | "untracked";
-
-export type ManifestEntryKind = "file" | "symlink" | "missing" | "other";
-
-export type OmissionReason =
-  | "unreadable"
-  | "permission_denied"
-  | "symlink_not_followed"
-  | "non_regular_file"
-  | "size_limit_exceeded"
-  | "changed_during_read"
-  | "disappeared_during_read";
-
-export interface GoModInfo {
-  readonly present: boolean;
-  readonly path: "go.mod";
-  readonly readable: boolean;
-  readonly module: string | null;
-  readonly sha256: string | null;
-  readonly reason?: string;
-}
 
 export interface ProductIdentity {
   readonly id: string;
   readonly source: "caller" | "go-mod" | "directory-name";
 }
 
-export interface ManifestEntry {
-  readonly path: string;
-  readonly state: FileChangeState;
-  readonly kind: ManifestEntryKind;
-  readonly mode: string | null;
-  readonly size: number | null;
-  readonly sha256: string | null;
-}
-
-export interface OmittedEntry {
-  readonly path: string;
-  readonly reason: OmissionReason;
-}
-
-export interface ExcludedEntry {
-  readonly path: string;
-  readonly reason: "service_path" | "local_ignore_file";
-}
-
-export interface LocalSubject {
+export interface LocalSubject extends Inventory {
   readonly schema: typeof LOCAL_SUBJECT_SCHEMA;
   readonly product: ProductIdentity;
-  readonly objectFormat: GitObjectFormat;
-  readonly headState: HeadState;
-  /** Full Git OID matching objectFormat, or null when repository has no commits yet. */
-  readonly headOid: string | null;
-  readonly configPresent: boolean;
   readonly goMod: GoModInfo;
-  readonly clean: boolean;
-  readonly stable: boolean;
-  readonly complete: boolean;
-  readonly manifestDigest: string;
-  readonly entries: readonly ManifestEntry[];
-  readonly omissions: readonly OmittedEntry[];
-  readonly exclusions: readonly ExcludedEntry[];
 }
 
-export interface SnapshotOptions {
-  readonly startDir: string;
+export interface SnapshotOptions extends InventoryOptions {
   readonly productId?: string;
-  readonly maxFileBytes?: number;
-  /** Test hook invoked right before reading each file to simulate concurrent mutation. */
-  readonly beforeFileReadHook?: (relPath: string) => void;
 }
 
-export type SnapshotResult =
-  | {
-      readonly ok: true;
-      readonly gitRoot: string;
-      readonly subject: LocalSubject;
-    }
-  | {
-      readonly ok: false;
-      readonly reason: string;
-      readonly detail?: string;
-    };
+export type SnapshotResult = CaptureResult<LocalSubject>;
 
 export interface RunCompleteFileEntry {
   readonly path: string;

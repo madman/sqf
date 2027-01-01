@@ -11,6 +11,10 @@
  */
 
 import type {
+  EvaluationProfileSelectionRecord,
+  EvaluationProfileSnapshot,
+} from "../evaluation-profile/types.js";
+import type {
   ExcludedEntry,
   FileChangeState,
   GitObjectFormat,
@@ -300,4 +304,8 @@ export interface BuildEvaluationOutput {
   readonly conflicts: readonly string[];
   readonly foreignSubjects: readonly string[];
   readonly uniquePayloadDigests: readonly string[];
+  /** Present only when evaluated through the B-EXT-07.5.5.7 authorized evaluation profile registry. */
+  readonly evaluationProfileSelection?: EvaluationProfileSelectionRecord;
+  /** Present only when evaluated through the B-EXT-07.5.5.7 authorized evaluation profile registry. */
+  readonly evaluationProfileSnapshot?: EvaluationProfileSnapshot;
 }

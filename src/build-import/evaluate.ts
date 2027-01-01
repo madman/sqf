@@ -14,8 +14,14 @@ import {
 } from "../build-success/codec.js";
 import {
   type NormalizedBuildEvidenceItem,
+  type ScoreBuildEvidenceInput,
   scoreBuildEvidenceItems,
 } from "../build-success/evaluate.js";
+import {
+  resolveAndInvokeEvaluationProfile,
+  type EvaluationProfileSelectionRecord,
+  type EvaluationProfileSnapshot,
+} from "../evaluation-profile/index.js";
 import {
   hasMatchingRuleDefinitionDigest,
   indexActivatedBuildObligations,
@@ -39,6 +45,7 @@ import {
 import {
   BUILD_IMPORT_RECORD_SCHEMA,
   BUILD_IMPORT_REPLAY_BUNDLE_SCHEMA,
+  BUILD_IMPORT_REPLAY_BUNDLE_V2_SCHEMA,
   type BuildImportBindingChecks,
   type BuildImportCapabilityGap,
   type BuildImportConflictRecord,
@@ -46,6 +53,7 @@ import {
   type BuildImportInput,
   type BuildImportRefusal,
   type BuildImportReplayBundle,
+  type BuildImportReplayBundleV2,
   type BuildImportResult,
   type BuildImportSummary,
   DEFAULT_BUILD_IMPORT_BUDGETS,
@@ -689,7 +697,7 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
     });
 
     const uniquePayloadDigests = uniqueClaimEntries.map((e) => e.claimDigest);
-    const scored = scoreBuildEvidenceItems({
+    const scoreInput: ScoreBuildEvidenceInput = {
       applicability: task.plan.requirement.applicability,
       activation: task.plan.requirement.activation,
       resolution: task.plan.requirement.resolution,
@@ -703,7 +711,53 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
       conflicts,
       foreignSubjects,
       uniquePayloadDigests,
-    });
+    };
+
+    let scored: ReturnType<typeof scoreBuildEvidenceItems>;
+    let evaluationProfileSelection: EvaluationProfileSelectionRecord | undefined;
+    let evaluationProfileSnapshot: EvaluationProfileSnapshot | undefined;
+    const planDigest = canonicalBuildDigest(task.plan);
+
+    if (input.evaluationProfile === undefined) {
+      scored = scoreBuildEvidenceItems(scoreInput);
+    } else {
+      const ep = input.evaluationProfile;
+      if (ep.expectedPlanDigest !== undefined && ep.expectedPlanDigest !== planDigest) {
+        return refuse(
+          "BINDING_MISMATCH",
+          "plan-digest-mismatch",
+          "evaluationProfile.expectedPlanDigest does not match canonical task.plan digest",
+        );
+      }
+      const invoked = resolveAndInvokeEvaluationProfile<
+        ScoreBuildEvidenceInput,
+        ReturnType<typeof scoreBuildEvidenceItems>
+      >(
+        ep.registry,
+        {
+          triple: ep.triple,
+          planDigest,
+          ...(ep.selectionReason !== undefined ? { selectionReason: ep.selectionReason } : {}),
+          ...(ep.expectedProfile !== undefined ? { expectedProfile: ep.expectedProfile } : {}),
+          ...(ep.expectedImplementationDigest !== undefined
+            ? { expectedImplementationDigest: ep.expectedImplementationDigest }
+            : {}),
+          ...(ep.expectedRegistrySnapshotDigest !== undefined
+            ? { expectedRegistrySnapshotDigest: ep.expectedRegistrySnapshotDigest }
+            : {}),
+          ...(ep.selfAuthorizationAttempt !== undefined
+            ? { selfAuthorizationAttempt: ep.selfAuthorizationAttempt }
+            : {}),
+        },
+        scoreInput,
+      );
+      if (!invoked.ok) {
+        return refuse("EVALUATION_PROFILE_REFUSED", invoked.reason, invoked.detail);
+      }
+      scored = invoked.output;
+      evaluationProfileSelection = invoked.selection;
+      evaluationProfileSnapshot = ep.registry.snapshot;
+    }
 
     const bindingChecks: BuildImportBindingChecks = {
       anchor: true,
@@ -762,13 +816,12 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
       replayLimits,
     };
 
-    const replayBundle: BuildImportReplayBundle = {
-      schema: BUILD_IMPORT_REPLAY_BUNDLE_SCHEMA,
+    const baseReplayBundle = {
       importId: task.importId,
       importedAt: task.importedAt,
       evaluatedAt: task.evaluatedAt,
       purpose: manifest.purpose,
-      historicalOnly: true,
+      historicalOnly: true as const,
       rawManifestDigest,
       structuralManifestDigest,
       fileFingerprints,
@@ -790,6 +843,20 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
       capabilityGap,
       replayLimits,
     };
+
+    const replayBundle: BuildImportReplayBundle | BuildImportReplayBundleV2 =
+      evaluationProfileSelection !== undefined && evaluationProfileSnapshot !== undefined
+        ? {
+            schema: BUILD_IMPORT_REPLAY_BUNDLE_V2_SCHEMA,
+            ...baseReplayBundle,
+            planDigest,
+            evaluationProfileSelection,
+            evaluationProfileSnapshot,
+          }
+        : {
+            schema: BUILD_IMPORT_REPLAY_BUNDLE_SCHEMA,
+            ...baseReplayBundle,
+          };
 
     return {
       ok: true,
@@ -818,6 +885,8 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
       replayLimits,
       summary,
       replayBundle,
+      ...(evaluationProfileSelection !== undefined ? { evaluationProfileSelection } : {}),
+      ...(evaluationProfileSnapshot !== undefined ? { evaluationProfileSnapshot } : {}),
     };
   } catch (err) {
     const typed = fromBuildContractError(err);
@@ -825,6 +894,8 @@ export function evaluateBuildImport(input: BuildImportInput): BuildImportResult 
   }
 }
 
-export function encodeBuildImportReplayBundle(bundle: BuildImportReplayBundle): Uint8Array {
+export function encodeBuildImportReplayBundle(
+  bundle: BuildImportReplayBundle | BuildImportReplayBundleV2,
+): Uint8Array {
   return utf8Encode(JSON.stringify(bundle));
 }

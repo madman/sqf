@@ -42,6 +42,7 @@ export type BuildErrorCode =
   | "DUPLICATE_INSPECTION"
   | "MISSING_INSPECTION"
   | "DUPLICATE_REQUEST"
+  | "EVALUATION_PROFILE_REFUSED"
   | "OUTCOME_RULE";
 
 export class BuildContractError extends Error {

@@ -14,9 +14,21 @@ import {
   encodeBuildUse,
 } from "../build-success/codec.js";
 import {
+  type EvaluationProfileDispatchInput,
   type NormalizedBuildEvidenceItem,
+  type ScoreBuildEvidenceInput,
   scoreBuildEvidenceItems,
 } from "../build-success/evaluate.js";
+import {
+  BUILD_SUCCESS_PROFILE_IDENTITY,
+  BUILD_SUCCESS_PROFILE_IMPLEMENTATION_DIGEST,
+} from "../build-success/evaluation-profile-adapter.js";
+import {
+  resolveAndInvokeEvaluationProfile,
+  verifyRecordedEvaluationProfileSelection,
+  type EvaluationProfileRegistry,
+  type EvaluationProfileSelectionRecord,
+} from "../evaluation-profile/index.js";
 import {
   canonicalBuildDigest,
   sha256PrefixedBytes,
@@ -37,7 +49,9 @@ import type { LocalSubject, PublishRunResult } from "../local-subject/types.js";
 import { encodeBuildImportReplayBundle, evaluateBuildImport } from "./evaluate.js";
 import {
   BUILD_IMPORT_REPLAY_BUNDLE_SCHEMA,
+  BUILD_IMPORT_REPLAY_BUNDLE_V2_SCHEMA,
   type BuildImportReplayBundle,
+  type BuildImportReplayBundleV2,
   type BuildImportResult,
   type BuildImportSuccess,
   type TrustedImportTask,
@@ -62,6 +76,8 @@ export interface PublishBuildImportRunInput {
   readonly roleBytes: Readonly<Record<string, Uint8Array>>;
   /** Independent artifact inspections used to recompute and verify result before publish. */
   readonly review: IndependentBuildReview;
+  /** Optional B-EXT-07.5.5.7 evaluation profile dispatch forwarded during recomputation. */
+  readonly evaluationProfile?: EvaluationProfileDispatchInput;
   readonly beforeLatestUpdateHook?: (runDir: string) => void;
 }
 
@@ -165,6 +181,9 @@ export function publishBuildImportRun(
     manifestBytes: input.manifestBytes,
     roleBytes: input.roleBytes,
     review: input.review,
+    ...(input.evaluationProfile !== undefined
+      ? { evaluationProfile: input.evaluationProfile }
+      : {}),
   });
   if (!recomputed.ok) {
     return {
@@ -223,6 +242,12 @@ export function publishBuildImportRun(
     "import-summary.json": canonicalJsonBytes(res.summary),
     "import-conflicts.json": canonicalJsonBytes(res.conflictRecords),
     "import-replay-bundle.json": bundleBytes,
+    ...(res.evaluationProfileSelection !== undefined
+      ? { "evaluation-profile-selection.json": canonicalJsonBytes(res.evaluationProfileSelection) }
+      : {}),
+    ...(res.evaluationProfileSnapshot !== undefined
+      ? { "evaluation-profile-snapshot.json": canonicalJsonBytes(res.evaluationProfileSnapshot) }
+      : {}),
   };
 
   const published = publishLocalRun({
@@ -258,16 +283,28 @@ export function publishBuildImportRun(
   };
 }
 
+export interface OfflineReplayOptions {
+  /**
+   * Optional current evaluation profile registry for offline replay of v2 bundles.
+   * Used strictly to verify whether the EXACT recorded (triple, profile, implementationDigest)
+   * is still available; NEVER re-evaluates history under a different profile.
+   */
+  readonly evaluationProfileRegistry?: EvaluationProfileRegistry;
+}
+
 export type OfflineReplayResult =
   | {
       readonly ok: true;
       readonly importId: string;
       readonly historicalOnly: true;
+      readonly replayBundleVersion: 1 | 2;
       readonly evaluation: ReturnType<typeof scoreBuildEvidenceItems>;
       readonly reportDigestMatches: boolean;
       readonly replayBundleDigest: string;
       readonly replayLimits: readonly string[];
       readonly capabilityGap: BuildImportReplayBundle["capabilityGap"];
+      readonly evaluationProfileSelection?: EvaluationProfileSelectionRecord;
+      readonly registrySnapshotChanged?: boolean;
     }
   | {
       readonly ok: false;
@@ -277,9 +314,14 @@ export type OfflineReplayResult =
 
 /**
  * Offline replay from a published B-EXT-01 run directory WITHOUT access to the
- * original external source directory. Explicitly returns `replayLimits`.
+ * original external source directory. Explicitly selects decoder by bundle schema
+ * version (v1 legacy vs v2 evaluation-profile-bound) and NEVER falls back from a
+ * missing or corrupted v2 selection to the v1 historical path.
  */
-export function replayBuildImportFromStore(runDir: string): OfflineReplayResult {
+export function replayBuildImportFromStore(
+  runDir: string,
+  options?: OfflineReplayOptions,
+): OfflineReplayResult {
   const verified = verifyPublishedRunDir(runDir);
   if (!verified.ok) {
     return {
@@ -307,14 +349,25 @@ export function replayBuildImportFromStore(runDir: string): OfflineReplayResult 
     return { ok: false, reason: "stored_report_missing", detail: reportRead.reason };
   }
 
-  let bundle: BuildImportReplayBundle;
+  let parsedRaw: unknown;
   try {
-    bundle = JSON.parse(utf8Decoder.decode(bundleRead.bytes)) as BuildImportReplayBundle;
+    parsedRaw = JSON.parse(utf8Decoder.decode(bundleRead.bytes));
   } catch {
     return { ok: false, reason: "replay_bundle_invalid" };
   }
-  if (bundle.schema !== BUILD_IMPORT_REPLAY_BUNDLE_SCHEMA || bundle.historicalOnly !== true) {
+  if (parsedRaw === null || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
     return { ok: false, reason: "replay_bundle_schema_invalid" };
+  }
+  const bundleObj = parsedRaw as Record<string, unknown>;
+  const schema = bundleObj.schema;
+  if (bundleObj.historicalOnly !== true) {
+    return { ok: false, reason: "replay_bundle_schema_invalid" };
+  }
+
+  const isV1 = schema === BUILD_IMPORT_REPLAY_BUNDLE_SCHEMA;
+  const isV2 = schema === BUILD_IMPORT_REPLAY_BUNDLE_V2_SCHEMA;
+  if (!isV1 && !isV2) {
+    return { ok: false, reason: "replay_bundle_schema_invalid", detail: `unsupported schema "${String(schema)}"` };
   }
 
   const planRefRead = readBoundedFileNoFollow(
@@ -326,14 +379,21 @@ export function replayBuildImportFromStore(runDir: string): OfflineReplayResult 
     return { ok: false, reason: "plan_ref_missing" };
   }
   const actualBundleDigest = sha256PrefixedBytes(bundleRead.bytes);
+  let storedPlanDigest: string | undefined;
   try {
-    const planRef = JSON.parse(utf8Decoder.decode(planRefRead.bytes)) as { replayBundleDigest?: string };
+    const planRef = JSON.parse(utf8Decoder.decode(planRefRead.bytes)) as {
+      replayBundleDigest?: string;
+      planDigest?: string;
+    };
     if (planRef.replayBundleDigest !== actualBundleDigest) {
       return { ok: false, reason: "replay_bundle_digest_mismatch" };
     }
+    storedPlanDigest = planRef.planDigest;
   } catch {
     return { ok: false, reason: "plan_ref_invalid" };
   }
+
+  const bundle = parsedRaw as BuildImportReplayBundle | BuildImportReplayBundleV2;
 
   const normalizedItems: NormalizedBuildEvidenceItem[] = bundle.uniqueClaims.map((entry) => {
     const c = entry.claim;
@@ -372,7 +432,7 @@ export function replayBuildImportFromStore(runDir: string): OfflineReplayResult 
     };
   });
 
-  const evaluation = scoreBuildEvidenceItems({
+  const scoreInput: ScoreBuildEvidenceInput = {
     applicability: bundle.applicability,
     activation: bundle.activation,
     resolution: bundle.resolution,
@@ -386,7 +446,113 @@ export function replayBuildImportFromStore(runDir: string): OfflineReplayResult 
     conflicts: bundle.conflicts,
     foreignSubjects: bundle.foreignSubjects,
     uniquePayloadDigests: bundle.uniqueClaims.map((c) => c.claimDigest),
-  });
+  };
+
+  if (isV1) {
+    const evaluation = scoreBuildEvidenceItems(scoreInput);
+    const storedReportText = utf8Decoder.decode(reportRead.bytes);
+    const replayedReportText = utf8Decoder.decode(encodeBuildReport(evaluation.report));
+    return {
+      ok: true,
+      importId: bundle.importId,
+      historicalOnly: true,
+      replayBundleVersion: 1,
+      evaluation,
+      reportDigestMatches: storedReportText === replayedReportText,
+      replayBundleDigest: actualBundleDigest,
+      replayLimits: [
+        ...bundle.replayLimits,
+        "replayed-offline-without-original-source-access",
+      ],
+      capabilityGap: bundle.capabilityGap,
+    };
+  }
+
+  // Explicit v2 decoder: NEVER falls back to v1 on missing/corrupted profile selection or snapshot.
+  const v2 = bundle as BuildImportReplayBundleV2;
+  if (
+    typeof v2.planDigest !== "string" ||
+    v2.evaluationProfileSelection === undefined ||
+    v2.evaluationProfileSnapshot === undefined
+  ) {
+    return {
+      ok: false,
+      reason: "evaluation_profile_v2_invalid",
+      detail: "v2 replay bundle is missing planDigest, evaluationProfileSelection, or evaluationProfileSnapshot",
+    };
+  }
+  if (storedPlanDigest !== undefined && storedPlanDigest !== v2.planDigest) {
+    return {
+      ok: false,
+      reason: "selection_plan_mismatch",
+      detail: "import-plan-ref.json planDigest does not match v2 replay bundle planDigest",
+    };
+  }
+
+  const verifiedSelection = verifyRecordedEvaluationProfileSelection(
+    v2.evaluationProfileSelection,
+    v2.planDigest,
+    v2.evaluationProfileSnapshot,
+  );
+  if (!verifiedSelection.ok) {
+    return {
+      ok: false,
+      reason: verifiedSelection.reason,
+      detail: verifiedSelection.detail,
+    };
+  }
+
+  const recordedSel = verifiedSelection.selection;
+  let evaluation: ReturnType<typeof scoreBuildEvidenceItems>;
+  let registrySnapshotChanged: boolean | undefined;
+
+  if (options?.evaluationProfileRegistry !== undefined) {
+    const reg = options.evaluationProfileRegistry;
+    registrySnapshotChanged = reg.registrySnapshotDigest !== recordedSel.registrySnapshotDigest;
+    const invoked = resolveAndInvokeEvaluationProfile<
+      ScoreBuildEvidenceInput,
+      ReturnType<typeof scoreBuildEvidenceItems>
+    >(
+      reg,
+      {
+        triple: recordedSel.triple,
+        planDigest: recordedSel.planDigest,
+        selectionReason: "offline-replay-exact-recorded-profile",
+        expectedProfile: recordedSel.profile,
+        expectedImplementationDigest: recordedSel.implementationDigest,
+      },
+      scoreInput,
+    );
+    if (!invoked.ok) {
+      return {
+        ok: false,
+        reason: invoked.reason,
+        detail: invoked.detail,
+      };
+    }
+    evaluation = invoked.output;
+  } else {
+    // Offline replay without an external registry: only allow the built-in adapter if
+    // both profile identity AND implementation digest match the recorded selection verbatim.
+    if (
+      recordedSel.profile.profileId !== BUILD_SUCCESS_PROFILE_IDENTITY.profileId ||
+      recordedSel.profile.revision !== BUILD_SUCCESS_PROFILE_IDENTITY.revision
+    ) {
+      return {
+        ok: false,
+        reason: "missing_implementation",
+        detail: `Offline replay requires registry supplying ${recordedSel.profile.profileId}@${recordedSel.profile.revision}`,
+      };
+    }
+    if (recordedSel.implementationDigest !== BUILD_SUCCESS_PROFILE_IMPLEMENTATION_DIGEST) {
+      return {
+        ok: false,
+        reason: "implementation_digest_mismatch",
+        detail: `Built-in implementation digest does not match recorded ${recordedSel.implementationDigest}`,
+      };
+    }
+    evaluation = scoreBuildEvidenceItems(scoreInput);
+  }
 
   const storedReportText = utf8Decoder.decode(reportRead.bytes);
   const replayedReportText = utf8Decoder.decode(encodeBuildReport(evaluation.report));
@@ -396,6 +562,7 @@ export function replayBuildImportFromStore(runDir: string): OfflineReplayResult 
     ok: true,
     importId: bundle.importId,
     historicalOnly: true,
+    replayBundleVersion: 2,
     evaluation,
     reportDigestMatches,
     replayBundleDigest: actualBundleDigest,
@@ -404,5 +571,7 @@ export function replayBuildImportFromStore(runDir: string): OfflineReplayResult 
       "replayed-offline-without-original-source-access",
     ],
     capabilityGap: bundle.capabilityGap,
+    evaluationProfileSelection: recordedSel,
+    ...(registrySnapshotChanged !== undefined ? { registrySnapshotChanged } : {}),
   };
 }

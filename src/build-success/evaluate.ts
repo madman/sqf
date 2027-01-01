@@ -10,6 +10,12 @@
 import type { BootstrapSuccess } from "../ext/bootstrap.js";
 import type { BuildSuccessPolicyObligation } from "../ext/types.js";
 import {
+  resolveAndInvokeEvaluationProfile,
+  type EvaluationProfileIdentity,
+  type EvaluationProfileRegistry,
+  type EvaluationProfileTriple,
+} from "../evaluation-profile/index.js";
+import {
   encodeBuildBinding,
   encodeBuildContext,
   encodeBuildContextBytes,
@@ -18,7 +24,7 @@ import {
   encodeBuildRequirement,
   encodeBuildSubject,
 } from "./codec.js";
-import { BuildContractError, sha256PrefixedBytes, utf8Encode } from "./json.js";
+import { BuildContractError, canonicalBuildDigest, sha256PrefixedBytes, utf8Encode } from "./json.js";
 import {
   hasMatchingRuleDefinitionDigest,
   indexActivatedBuildObligations,
@@ -304,11 +310,29 @@ export function verifyDeliveryAgainstPlanAndReview(
   return verifyAndIndexDeliveries(plan, deliveries, review, bootstrap).summary;
 }
 
+export interface EvaluationProfileDispatchInput {
+  readonly registry: EvaluationProfileRegistry;
+  readonly triple: EvaluationProfileTriple;
+  readonly selectionReason?: string;
+  readonly expectedPlanDigest?: string;
+  readonly expectedProfile?: EvaluationProfileIdentity;
+  readonly expectedImplementationDigest?: string;
+  readonly expectedRegistrySnapshotDigest?: string;
+  readonly selfAuthorizationAttempt?: boolean;
+}
+
 export interface EvaluateBuildSuccessInput {
   readonly plan: TrustedBuildPlan;
   readonly deliveries: readonly BuildDelivery[];
   readonly review: IndependentBuildReview;
   readonly bootstrap?: BootstrapSuccess;
+  /**
+   * Optional B-EXT-07.5.5.7 evaluation profile dispatch. When supplied, the
+   * scoring function is selected strictly by exact triple from the authorized
+   * registry after plan-binding verification. Unknown/ambiguous/revoked triples
+   * refuse without invoking any evaluator or falling back.
+   */
+  readonly evaluationProfile?: EvaluationProfileDispatchInput;
 }
 
 export interface NormalizedBuildEvidenceItem {
@@ -759,7 +783,7 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
     };
   });
 
-  return scoreBuildEvidenceItems({
+  const scoreInput: ScoreBuildEvidenceInput = {
     applicability: plan.requirement.applicability,
     activation: plan.requirement.activation,
     resolution: plan.requirement.resolution,
@@ -774,5 +798,51 @@ export function evaluateBuildSuccess(input: EvaluateBuildSuccessInput): BuildEva
     foreignSubjects: summary.foreignSubjects,
     uniquePayloadDigests: summary.uniquePayloadDigests,
     defaultReconciliation: defaultStopReason(plan),
-  });
+  };
+
+  if (input.evaluationProfile === undefined) {
+    return scoreBuildEvidenceItems(scoreInput);
+  }
+
+  const ep = input.evaluationProfile;
+  const planDigest = canonicalBuildDigest(plan);
+  if (ep.expectedPlanDigest !== undefined && ep.expectedPlanDigest !== planDigest) {
+    throw new BuildContractError(
+      "BINDING_MISMATCH",
+      "evaluationProfile.expectedPlanDigest does not match canonical plan digest",
+    );
+  }
+
+  const invoked = resolveAndInvokeEvaluationProfile<ScoreBuildEvidenceInput, BuildEvaluationOutput>(
+    ep.registry,
+    {
+      triple: ep.triple,
+      planDigest,
+      ...(ep.selectionReason !== undefined ? { selectionReason: ep.selectionReason } : {}),
+      ...(ep.expectedProfile !== undefined ? { expectedProfile: ep.expectedProfile } : {}),
+      ...(ep.expectedImplementationDigest !== undefined
+        ? { expectedImplementationDigest: ep.expectedImplementationDigest }
+        : {}),
+      ...(ep.expectedRegistrySnapshotDigest !== undefined
+        ? { expectedRegistrySnapshotDigest: ep.expectedRegistrySnapshotDigest }
+        : {}),
+      ...(ep.selfAuthorizationAttempt !== undefined
+        ? { selfAuthorizationAttempt: ep.selfAuthorizationAttempt }
+        : {}),
+    },
+    scoreInput,
+  );
+
+  if (!invoked.ok) {
+    throw new BuildContractError(
+      "EVALUATION_PROFILE_REFUSED",
+      `${invoked.reason}: ${invoked.detail}`,
+    );
+  }
+
+  return {
+    ...invoked.output,
+    evaluationProfileSelection: invoked.selection,
+    evaluationProfileSnapshot: ep.registry.snapshot,
+  };
 }

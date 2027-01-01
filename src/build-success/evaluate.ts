@@ -16,10 +16,14 @@ import {
   encodeBuildFact,
   encodeBuildMethod,
   encodeBuildRequirement,
-  encodeBuildRule,
   encodeBuildSubject,
 } from "./codec.js";
 import { BuildContractError, sha256PrefixedBytes, utf8Encode } from "./json.js";
+import {
+  hasMatchingRuleDefinitionDigest,
+  indexActivatedBuildObligations,
+  matchesActivatedBuildObligation,
+} from "./plan-bindings.js";
 import type {
   BuildBinding,
   BuildDelivery,
@@ -58,8 +62,7 @@ export function verifyBuildPlanBindings(
   plan: TrustedBuildPlan,
   bootstrap?: BootstrapSuccess,
 ): void {
-  const ruleDigest = sha256PrefixedBytes(encodeBuildRule(plan.rule));
-  if (plan.requirement.definitionDigest !== ruleDigest) {
+  if (!hasMatchingRuleDefinitionDigest(plan)) {
     throw new BuildContractError("BINDING_MISMATCH", "requirement.definitionDigest does not match rule");
   }
 
@@ -83,13 +86,9 @@ export function verifyBuildPlanBindings(
     }
   }
 
-  const buildObligationsById = new Map<string, BuildSuccessPolicyObligation>();
+  let buildObligationsById = new Map<string, BuildSuccessPolicyObligation>();
   if (bootstrap !== undefined && bootstrap.policyBundle.schema === "policy-bundle/2") {
-    for (const ob of bootstrap.policyBundle.obligations) {
-      if (ob.rule === "build.success") {
-        buildObligationsById.set(ob.id, ob);
-      }
-    }
+    buildObligationsById = indexActivatedBuildObligations(bootstrap.policyBundle);
     if (buildObligationsById.size === 0) {
       throw new BuildContractError("BOOTSTRAP_MISMATCH", "policy-bundle/2 contains no build.success obligations");
     }
@@ -134,25 +133,13 @@ export function verifyBuildPlanBindings(
         );
       }
       if (
-        ob.target !== b.target ||
-        ob.rule !== plan.rule.ruleId ||
-        ob.ruleRevision !== plan.rule.revision ||
-        ob.method !== plan.method.methodId ||
-        ob.methodRevision !== plan.method.revision ||
-        ob.providerBinding !== b.providerBinding ||
-        ob.platform !== req.context.platform ||
-        ob.cgo !== req.context.cgo ||
-        JSON.stringify(ob.tags) !== JSON.stringify(req.context.tags) ||
-        JSON.stringify(ob.flags) !== JSON.stringify(req.context.flags) ||
-        ob.toolchain !== req.context.toolchain ||
-        ob.moduleDigest !== req.context.moduleDigest ||
-        ob.network !== req.context.network ||
-        ob.cache !== req.context.cache ||
-        ob.boundary !== req.context.boundary ||
-        ob.path !== req.context.path ||
-        ob.output !== req.context.output ||
-        ob.requires !== req.context.requires ||
-        ob.limitSeconds !== req.context.limitSeconds
+        !matchesActivatedBuildObligation({
+          obligation: ob,
+          target: b.target,
+          plan,
+          context: req.context,
+        }) ||
+        ob.providerBinding !== b.providerBinding
       ) {
         throw new BuildContractError(
           "BOOTSTRAP_MISMATCH",

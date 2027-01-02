@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Software Quality Factory local demo CLI (PR-001)",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "bin": {
     "sqf": "dist/cli.js"
@@ -20,7 +21,8 @@
   "files": [
     "dist",
     "!dist/publisher-receiver",
-    "packs/stdlib"
+    "packs/stdlib",
+    "LICENSES/sqf.stdlib-go-0.1.0.txt"
   ],
   "engines": {
     "node": ">=24.0.0"

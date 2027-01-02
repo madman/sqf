@@ -156,6 +156,12 @@ export function runSuggest(options: SuggestOptions): SuggestResult {
       ...(options.bundledStdlibIndexPath !== undefined
         ? { bundledStdlibIndexPath: options.bundledStdlibIndexPath }
         : {}),
+      ...(options.bundledStdlibEnabled !== undefined
+        ? { bundledStdlibEnabled: options.bundledStdlibEnabled }
+        : {}),
+      ...(options.bundledStdlibApprovedReplacementIndexDigest !== undefined
+        ? { bundledStdlibApprovedReplacementIndexDigest: options.bundledStdlibApprovedReplacementIndexDigest }
+        : {}),
       ...(options.userSourcesConfigPath !== undefined
         ? { userSourcesConfigPath: options.userSourcesConfigPath }
         : {}),

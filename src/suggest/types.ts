@@ -253,6 +253,10 @@ export interface SuggestOptions {
   readonly disableAutoSources?: boolean;
   /** Override bundled standard library index path (for isolated tests only). */
   readonly bundledStdlibIndexPath?: string;
+  /** Override whether the bundled standard library source is enabled (for isolated tests only). */
+  readonly bundledStdlibEnabled?: boolean;
+  /** Override distribution replacement-index approval for the bundled source (for isolated tests only). */
+  readonly bundledStdlibApprovedReplacementIndexDigest?: string | null;
   /** Override user sources.json path (for isolated tests only; null disables user config). */
   readonly userSourcesConfigPath?: string | null;
   /** Optional recorded observations for conflict/unknown/foreign-context testing. */

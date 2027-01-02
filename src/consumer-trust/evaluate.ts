@@ -178,8 +178,13 @@ function checkExactKeys(
 
 function isDenseArray(value: unknown): value is readonly unknown[] {
   if (!Array.isArray(value)) return false;
+  if (Object.getPrototypeOf(value) !== Array.prototype) return false;
+  if (Object.getOwnPropertySymbols(value).length !== 0) return false;
+  const ownNames = Object.getOwnPropertyNames(value);
+  if (ownNames.length !== value.length + 1) return false;
   for (let i = 0; i < value.length; i += 1) {
-    if (!(i in value)) return false;
+    const desc = Object.getOwnPropertyDescriptor(value, i);
+    if (desc === undefined || !("value" in desc)) return false;
   }
   return true;
 }
@@ -197,8 +202,10 @@ function isNonNegSafeInt(value: unknown): value is number {
   );
 }
 
+const NON_WHITESPACE_RE = /[^\p{White_Space}\u001C-\u001F]/u;
+
 function isNonEmptyStr(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
+  return typeof value === "string" && NON_WHITESPACE_RE.test(value);
 }
 
 /** Strict canonical digest check: no trimming, no trailing LF allowed. */

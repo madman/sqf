@@ -452,3 +452,92 @@ test("negative control: validateVectorSet rejects empty set and duplicate IDs", 
   mutated.expected.code = "denied";
   assert.notDeepEqual(evaluate(mutated.input), mutated.expected);
 });
+
+// ---------------------------------------------------------------------------
+// 4. Q04-RC.22.1 regressions (F01 array shape/own-data & F02 Python strip)
+// ---------------------------------------------------------------------------
+test("F01: rejects extra keys, shadowed methods, accessor elements, custom proto, and inherited indices", () => {
+  // Extra property on non-empty array
+  const extraArr = [allowFrom(baseRequest())];
+  extraArr.extra = 1;
+  assert.equal(evaluate(makeInput({ decisions: extraArr })).code, "invalid-input");
+
+  // Empty array with overridden method (shadowed map)
+  const emptyShadowed = [];
+  Object.defineProperty(emptyShadowed, "map", { value: () => { throw new Error("must not be called"); } });
+  const rEmptyShadowed = evaluate(makeInput({
+    revocation_state: baseState({ revoked_revisions: emptyShadowed }),
+  }));
+  assert.equal(rEmptyShadowed.code, "invalid-input");
+  assert.ok(rEmptyShadowed.reasons.includes("invalid-state-revoked-revisions"));
+
+  // Valid empty array is accepted
+  assert.equal(evaluate(makeInput({
+    revocation_state: baseState({ revoked_revisions: [] }),
+  })).code, "lab-review-only");
+
+  // Symbol property on array
+  const symArr = [];
+  symArr[Symbol("x")] = 1;
+  assert.equal(evaluate(makeInput({
+    revocation_state: baseState({ revoked_decisions: symArr }),
+  })).code, "invalid-input");
+
+  // Accessor/getter element must NOT be invoked and must fail validation
+  let getterCalled = false;
+  const getterArr = [];
+  Object.defineProperty(getterArr, 0, {
+    enumerable: true,
+    get() {
+      getterCalled = true;
+      return allowFrom(baseRequest());
+    },
+  });
+  assert.equal(evaluate(makeInput({ decisions: getterArr })).code, "invalid-input");
+  assert.equal(getterCalled, false);
+
+  // Custom prototype array
+  class SubArray extends Array {}
+  const sub = new SubArray();
+  assert.equal(evaluate(makeInput({
+    revocation_state: baseState({ revoked_mandates: sub }),
+  })).code, "invalid-input");
+
+  // Frozen dense array is accepted
+  const frozenDecs = Object.freeze([Object.freeze(allowFrom(baseRequest()))]);
+  assert.equal(evaluate(makeInput({ decisions: frozenDecs })).code, "lab-review-only");
+});
+
+test("F02: whitespace check matches Python str.strip() semantics without mutating values", () => {
+  const req = baseRequest();
+  const pythonWs = ["\u001C", "\u001D", "\u001E", "\u001F", "\u0085", " \u0085\u001C\t\n"];
+  for (const ws of pythonWs) {
+    // mandate_id composed only of Python whitespace
+    assert.equal(evaluate(makeInput({
+      facts: baseFacts(req, { mandate_id: ws }),
+    })).code, "invalid-input");
+
+    // matching authority_id composed only of Python whitespace
+    assert.equal(evaluate(makeInput({
+      context: { consumer: req.consumer, mode: "personal", authorized_authorities: [authority(ws, "user")] },
+      decisions: [allowFrom(req, { authority_id: ws })],
+    })).code, "invalid-input");
+  }
+
+  // U+FEFF is NOT whitespace in Python str.strip()
+  const bom = "\uFEFF";
+  assert.equal(evaluate(makeInput({
+    facts: baseFacts(req, { mandate_id: bom }),
+  })).code, "lab-review-only");
+
+  // Mixed whitespace with visible char is accepted and NOT trimmed before exact match
+  const padded = "  mandate-1\u0085";
+  assert.equal(evaluate(makeInput({
+    facts: baseFacts(req, { mandate_id: padded }),
+    revocation_state: baseState({ revoked_mandates: ["mandate-1"] }),
+  })).code, "lab-review-only");
+  assert.equal(evaluate(makeInput({
+    facts: baseFacts(req, { mandate_id: padded }),
+    revocation_state: baseState({ revoked_mandates: [padded] }),
+  })).code, "stop-and-review");
+});

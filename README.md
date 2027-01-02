@@ -172,6 +172,10 @@ node dist/cli.js validate-external --control control.json --delivery delivery.js
 npx --offline --yes --ignore-scripts --package /abs/path/to/sqf-0.1.0.tgz sqf demo path/to/B01.json
 ```
 
+## Локальна перевірка компонента
+
+[Приклад для розробника фабрики](examples/local-verification/README.md) показує, як використати звіт `sqf suggest` для окремо дозволеної перевірки через `sqf/factory-host` та відтворити результат без доступу до робочого дерева.
+
 ## Коди завершення
 
 ### `suggest`

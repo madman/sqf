@@ -186,7 +186,11 @@ export function loadUserSourcesConfig(
     readonly readFileFn?: typeof readRegularFileStable;
     readonly beforeFileReadHook?: (absPath: string) => void;
   } = {},
-): { readonly ok: true; readonly sources: readonly SourceConfigEntry[] } | SourceLoadFailure {
+): {
+  readonly ok: true;
+  readonly includeBundledStdlib: boolean;
+  readonly sources: readonly SourceConfigEntry[];
+} | SourceLoadFailure {
   if (configPath.includes("\0") || !isAbsolute(configPath)) {
     return fail("source_invalid_path", `sources config path must be absolute: '${configPath}'`);
   }
@@ -198,7 +202,7 @@ export function loadUserSourcesConfig(
   const parentStat = statNoFollow(parentDir);
   if (parentStat === null) {
     // Missing config directory means no user sources are configured.
-    return { ok: true, sources: [] };
+    return { ok: true, includeBundledStdlib: true, sources: [] };
   }
   if (parentStat.isSymbolicLink()) {
     return fail("source_symlink_rejected", "sources config directory must not be a symlink");
@@ -208,7 +212,7 @@ export function loadUserSourcesConfig(
   }
   const fileStat = statNoFollow(normalizedPath);
   if (fileStat === null) {
-    return { ok: true, sources: [] };
+    return { ok: true, includeBundledStdlib: true, sources: [] };
   }
   if (fileStat.isSymbolicLink()) {
     return fail("source_symlink_rejected", "sources.json must not be a symlink");
@@ -245,10 +249,21 @@ export function loadUserSourcesConfig(
   }
   const root = asMap(parsed.value);
   if (!root) return fail("source_schema_invalid", "sources.json root must be an object");
-  const rootKeyErr = checkExactKeys(root, ["schema", "sources"], "sources.json");
+  const includeBundledKey = "includeBundledStdlib";
+  const rootKeys = ["schema", "sources"];
+  if (root.has(includeBundledKey)) rootKeys.push(includeBundledKey);
+  const rootKeyErr = checkExactKeys(root, rootKeys, "sources.json");
   if (rootKeyErr) return rootKeyErr;
   if (getString(root, "schema") !== EXT_SOURCES_SCHEMA) {
     return fail("source_schema_invalid", `sources.json.schema must be '${EXT_SOURCES_SCHEMA}'`);
+  }
+  let includeBundledStdlib = true;
+  if (root.has(includeBundledKey)) {
+    const rawIncludeBundled = getBoolean(root, includeBundledKey);
+    if (rawIncludeBundled === null) {
+      return fail("source_schema_invalid", `sources.json.${includeBundledKey} must be boolean`);
+    }
+    includeBundledStdlib = rawIncludeBundled;
   }
   const rawSources = getArray(root, "sources");
   if (!rawSources) return fail("source_schema_invalid", "sources.json.sources must be an array");
@@ -295,7 +310,7 @@ export function loadUserSourcesConfig(
     });
   }
 
-  return { ok: true, sources };
+  return { ok: true, includeBundledStdlib, sources };
 }
 
 function validateMarkerDescriptor(

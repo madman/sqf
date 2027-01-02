@@ -1,12 +1,11 @@
 import { join } from "node:path";
 import { compareAscii } from "../ext/canonical.js";
 import type { LocalSubject } from "../local-subject/types.js";
+import { getBundledStdlibSourceConfig } from "./bundled-source.js";
 import type { ExternalPackageCatalogInput } from "./catalog.js";
 import { isSqfPath, isSensitiveExcluded } from "./discover.js";
 import { loadVerifiedPackage } from "./pack-loader.js";
 import {
-  BUNDLED_STDLIB_SOURCE_ID,
-  getBundledStdlibIndexPath,
   getDefaultUserSourcesConfigPath,
   loadSourceIndex,
   loadUserSourcesConfig,
@@ -69,17 +68,32 @@ export type AutoSelectResult = AutoSelectSuccess | AutoSelectFailure;
 export interface AutoSelectOptions {
   readonly subject: LocalSubject;
   readonly bundledStdlibIndexPath?: string;
+  readonly bundledStdlibEnabled?: boolean;
+  readonly bundledStdlibApprovedReplacementIndexDigest?: string | null;
   readonly userSourcesConfigPath?: string | null;
   readonly env?: NodeJS.ProcessEnv;
 }
 
+interface ConfiguredSourceDescriptor {
+  readonly sourceId: string;
+  readonly indexPath: string;
+  readonly kind: "bundled-stdlib" | "user-config";
+  readonly enabled: boolean;
+  readonly requireDetachedSha256: boolean;
+  readonly approvedReplacementIndexDigest?: string | null;
+}
+
 /**
  * Deterministic automatic selection of declarative discovery-marker packages
- * across the bundled standard library source and all enabled user sources.
+ * across all enabled configured sources (initial packaged source and user sources).
  *
  * Guarantees:
+ * - User config is read before accessing the initial bundled source path, so
+ *   disabling `includeBundledStdlib` avoids touching its filesystem path entirely.
  * - Validates all enabled source indexes before choosing any candidate.
- * - Disabled sources are skipped completely (never opened).
+ * - Disabled sources are skipped completely (never opened) and confer no approval.
+ * - No `kind`, `sourceId`, package path, publisher, or `autoSelect` flag grants
+ *   builtin replacement rights; every source uses the exact same approval check.
  * - Irrelevant packages (no matching filename in LocalSubject) are never opened.
  * - Same (path, packageRevision, manifestDigest) across sources is deduplicated as mirrors,
  *   choosing the lexicographically smallest sourceId regardless of config order.
@@ -88,59 +102,75 @@ export interface AutoSelectOptions {
  * - Never records machine-specific absolute paths in provenance output.
  */
 export function selectAndLoadPackagesForSubject(options: AutoSelectOptions): AutoSelectResult {
-  const stdlibPath = options.bundledStdlibIndexPath ?? getBundledStdlibIndexPath();
   const userConfigPath =
     options.userSourcesConfigPath !== undefined
       ? options.userSourcesConfigPath
       : getDefaultUserSourcesConfigPath(options.env);
 
-  const checkedSources: CheckedSourceRecord[] = [];
-  const loadedIndexes: LoadedSourceIndex[] = [];
-
-  // 1. Load bundled standard library index.
-  const stdlibRes = loadSourceIndex({
-    sourceId: BUNDLED_STDLIB_SOURCE_ID,
-    indexPath: stdlibPath,
-    kind: "bundled-stdlib",
-    requireDetachedSha256: true,
-  });
-  if (!stdlibRes.ok) {
-    return { ok: false, reason: stdlibRes.reason, detail: stdlibRes.detail };
-  }
-  loadedIndexes.push(stdlibRes.index);
-  checkedSources.push({
-    sourceId: stdlibRes.index.sourceId,
-    kind: stdlibRes.index.kind,
-    enabled: true,
-    indexDigest: stdlibRes.index.indexDigest,
-  });
-
-  // 2. Load optional user sources config (outside the product repo).
+  // 1. Load optional user sources config (outside the product repo) FIRST,
+  //    so `includeBundledStdlib: false` skips any filesystem access to the bundled source.
   let userEntries: readonly SourceConfigEntry[] = [];
+  let userIncludeBundled = true;
   if (userConfigPath !== null) {
     const cfgRes = loadUserSourcesConfig(userConfigPath);
     if (!cfgRes.ok) {
       return { ok: false, reason: cfgRes.reason, detail: cfgRes.detail };
     }
     userEntries = cfgRes.sources;
+    userIncludeBundled = cfgRes.includeBundledStdlib;
   }
 
-  // Sort user sources deterministically by sourceId before checking.
-  const sortedUserEntries = [...userEntries].sort((a, b) => compareAscii(a.sourceId, b.sourceId));
-  for (const entry of sortedUserEntries) {
-    if (!entry.enabled) {
+  // 2. Assemble one uniform list of source descriptors.
+  //    `kind` is strictly diagnostic provenance and never confers replacement rights.
+  const bundledConfig = getBundledStdlibSourceConfig({
+    ...(options.bundledStdlibIndexPath !== undefined
+      ? { indexPath: options.bundledStdlibIndexPath }
+      : {}),
+    ...(options.bundledStdlibApprovedReplacementIndexDigest !== undefined
+      ? { approvedReplacementIndexDigest: options.bundledStdlibApprovedReplacementIndexDigest }
+      : {}),
+  });
+  const bundledEnabled = options.bundledStdlibEnabled ?? userIncludeBundled;
+
+  const configuredSources: ConfiguredSourceDescriptor[] = [
+    {
+      sourceId: bundledConfig.sourceId,
+      indexPath: bundledConfig.indexPath,
+      kind: "bundled-stdlib" as const,
+      enabled: bundledEnabled,
+      requireDetachedSha256: bundledConfig.requireDetachedSha256,
+      approvedReplacementIndexDigest: bundledConfig.approvedReplacementIndexDigest,
+    },
+    ...userEntries.map((entry): ConfiguredSourceDescriptor => ({
+      sourceId: entry.sourceId,
+      indexPath: entry.indexPath,
+      kind: "user-config",
+      enabled: entry.enabled,
+      requireDetachedSha256: false,
+      ...(entry.approvedReplacementIndexDigest !== undefined
+        ? { approvedReplacementIndexDigest: entry.approvedReplacementIndexDigest }
+        : {}),
+    })),
+  ].sort((a, b) => compareAscii(a.sourceId, b.sourceId));
+
+  const checkedSources: CheckedSourceRecord[] = [];
+  const loadedIndexes: LoadedSourceIndex[] = [];
+  const approvedIndexDigestsBySourceId = new Map<string, string>();
+
+  for (const desc of configuredSources) {
+    if (!desc.enabled) {
       checkedSources.push({
-        sourceId: entry.sourceId,
-        kind: "user-config",
+        sourceId: desc.sourceId,
+        kind: desc.kind,
         enabled: false,
       });
       continue;
     }
     const idxRes = loadSourceIndex({
-      sourceId: entry.sourceId,
-      indexPath: entry.indexPath,
-      kind: "user-config",
-      requireDetachedSha256: false,
+      sourceId: desc.sourceId,
+      indexPath: desc.indexPath,
+      kind: desc.kind,
+      requireDetachedSha256: desc.requireDetachedSha256,
     });
     if (!idxRes.ok) {
       return { ok: false, reason: idxRes.reason, detail: idxRes.detail };
@@ -152,9 +182,13 @@ export function selectAndLoadPackagesForSubject(options: AutoSelectOptions): Aut
       enabled: true,
       indexDigest: idxRes.index.indexDigest,
     });
+    if (
+      typeof desc.approvedReplacementIndexDigest === "string" &&
+      desc.approvedReplacementIndexDigest.length > 0
+    ) {
+      approvedIndexDigestsBySourceId.set(desc.sourceId, desc.approvedReplacementIndexDigest);
+    }
   }
-
-  checkedSources.sort((a, b) => compareAscii(a.sourceId, b.sourceId));
 
   // 3. Intersect snapshot eligible basenames with autoSelect marker descriptors.
   const basenames = collectEligibleBasenames(options.subject);
@@ -274,12 +308,16 @@ export function selectAndLoadPackagesForSubject(options: AutoSelectOptions): Aut
     }
 
     // A source can advertise a replacement, but cannot authorize it itself.
-    // Identical mirrors share the same verified manifest and replacement mapping.
-    if (first.pkg.replaces.length > 0 && !offers.some(({ source }) =>
-      source.kind === "bundled-stdlib" ||
-      userEntries.some(entry => entry.enabled && entry.sourceId === source.sourceId &&
-        entry.approvedReplacementIndexDigest === source.indexDigest)
-    )) {
+    // Every enabled source — bundled or user-configured — must satisfy the exact
+    // same pinned index-digest approval check. Identical mirrors share the same
+    // verified manifest, markers, and replacement mapping.
+    if (
+      first.pkg.replaces.length > 0 &&
+      !offers.some(
+        ({ source }) =>
+          approvedIndexDigestsBySourceId.get(source.sourceId) === source.indexDigest,
+      )
+    ) {
       return {
         ok: false,
         reason: "catalog_unauthorized_replacement",
